@@ -53,6 +53,8 @@ pub struct Transaction {
     policy: WaitPolicy,
     /// The session's statement interrupt: lock waits end when it fires.
     interrupt: Option<Interrupt>,
+    /// When the transaction began (now(), CURRENT_TIMESTAMP).
+    start_time: crate::types::TimestampMicros,
     finished: bool,
     /// Relation files to delete if the transaction commits (DROP).
     drop_on_commit: Vec<RelFileId>,
@@ -81,6 +83,7 @@ impl Transaction {
             snapshot: None,
             policy,
             interrupt: None,
+            start_time: crate::stats::now_micros(),
             finished: false,
             drop_on_commit: Vec::new(),
             drop_on_abort: Vec::new(),
@@ -123,6 +126,11 @@ impl Transaction {
     /// The statement interrupt, if any.
     pub fn interrupt(&self) -> Option<&Interrupt> {
         self.interrupt.as_ref()
+    }
+
+    /// When the transaction began, in microseconds since 2000-01-01 UTC.
+    pub fn start_time(&self) -> crate::types::TimestampMicros {
+        self.start_time
     }
 
     /// Fails if the running statement was canceled or timed out.

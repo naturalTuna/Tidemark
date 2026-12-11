@@ -143,6 +143,23 @@ Chosen by recommendation; to move into `DESIGN.md` once approved.
   tarballs and distro packages with mysqld.service. Tidemark: one static
   file, like CockroachDB or etcd.
 
+### Comparison benchmarks (step 29)
+
+Results and reading in `docs/BENCHMARK.md`, scripts in `bench/`.
+
+- Added for pgbench's TPC-B script: now(), transaction_timestamp(),
+  CURRENT_TIMESTAMP, LOCALTIMESTAMP, all the transaction's start time as
+  in PostgreSQL, of type timestamp (no timestamptz; TimeZone is UTC).
+  statement_timestamp()/clock_timestamp() are not there.
+- Decision needed: the musl static build (`make`, step 28) is up to 5x
+  slower than native on CPU-bound concurrent queries (musl malloc,
+  presumably). Options: (a) make `make` build native and keep `make
+  static` for portability (recommended: speed is what a server is judged
+  by; the static file stays available), (b) a Rust-only global allocator
+  for the static build (a dependency, and still slower than glibc's in
+  general), (c) fewer allocations in the executor (worth doing anyway,
+  does not remove the gap).
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

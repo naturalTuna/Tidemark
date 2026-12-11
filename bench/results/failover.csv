@@ -1,0 +1,10 @@
+scenario,round,rto_s,lease,margin
+tm-manual,1,1.095476313,2s,200ms
+tm-manual,2,.918916295,2s,200ms
+tm-manual,3,1.118563877,2s,200ms
+pg-manual,1,.151930027,2s,200ms
+pg-manual,2,5.230095166,2s,200ms
+pg-manual,3,.141895318,2s,200ms
+tm-auto,1,2.903920301,2s,200ms
+tm-auto,2,3.174646397,2s,200ms
+tm-auto,3,2.847382496,2s,200ms

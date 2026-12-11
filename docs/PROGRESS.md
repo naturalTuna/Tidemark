@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-11 (28번 완료)
+마지막 갱신: 2026-12-12 (29번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 6개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징) |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -22,10 +22,10 @@
 **새 VM에서 재개 순서**
 1. SETUP.md "새 VM 준비"대로 환경을 만들고 `git clone` 후 `make check`(네 가지 완료 조건)가 통과하는지 본다.
 2. 실제 psql 테스트: PG 18을 SETUP.md대로 `~/pg18`에 빌드한 뒤 `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
-3. 다음 작업은 **29번 비교 벤치마크**(아래 0). 시작할 때 측정 설계(부하 종류, 도구, PG 18 설정 맞추기, 처리량·복구 시간·전환 RTO의 측정 방법)를 먼저 제시한다. 빌드는 `make native`(glibc; musl 정적 빌드는 malloc이 느릴 수 있음)로 하고, 같은 VM에서 musl 정적 빌드와의 차이도 한 번 잰다.
-4. DESIGN 반영 대기(사용자 지시가 있으면 r34로): docs/notes.md의 26번(카탈로그 뷰), 27번(문장 취소; r15의 CancelRequest·statement_timeout 문구와 r24의 "문장 취소가 없으므로" 문구 수정 포함), 28번(패키징).
+3. 29번까지 끝났다. 다음 작업은 사용자가 정한다(아래 0). 벤치마크를 다시 돌리려면 `bench/README.md`(make native 후 `bench/throughput.sh` 등, 한 번에 하나씩).
+4. DESIGN 반영 대기(사용자 지시가 있으면 r34로): docs/notes.md의 26번(카탈로그 뷰), 27번(문장 취소; r15의 CancelRequest·statement_timeout 문구와 r24의 "문장 취소가 없으므로" 문구 수정 포함), 28번(패키징), 29번(now() 함수). 결정 필요: musl 정적 빌드가 동시 조회에서 최대 5배 느림 → `make` 기본을 native로 바꿀지(추천) 등 (docs/notes.md "Comparison benchmarks").
 
-0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → **29 비교 벤치마크(다음)**. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
+0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → 29 비교 벤치마크(완료). **다음은 정해지지 않음**: docs/BENCHMARK.md 요약의 개선 순서 제안(카탈로그 캐시·계획 재사용, 페이지 접근 시 pruning, TPC-B 동시성 분석, 정적 빌드 할당기) 중에서 사용자가 고른다. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 로드맵 22번과 로드맵 이후 28번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
@@ -33,6 +33,17 @@
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
 6. 원격 저장: origin은 GitHub(SSH). 커밋과 push는 사용자가 요청할 때 세션에서 하거나, 사용자가 `git push origin main`으로 올린다. `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
+## 완료: 29번 (비교 벤치마크)
+
+결과와 해석은 docs/BENCHMARK.md, 스크립트는 bench/(README.md, lib.sh, throughput.sh, recovery.sh, failover.sh, pgbench 스크립트 tpcb/select/insert.sql), 원본 수치는 bench/results/*.csv.
+
+완료한 단위:
+- (이 문서와 같은 커밋) sql: pgbench TPC-B 스크립트용 now()/transaction_timestamp()/CURRENT_TIMESTAMP/LOCALTIMESTAMP(트랜잭션 시작 시각, timestamp 타입; 테스트 `sql::tests::now_is_the_transaction_start`). 측정 도구와 PG 18.3 대비 측정(같은 VM, 같은 설정): 처리량(TPC-B·점 조회·INSERT, simple/prepared, 1/4/8 클라이언트, scale 1/10), 크래시 복구(2만 트랜잭션 후 kill -9, 잔액 일관성 확인), 전환 RTO(수동 양쪽, Tidemark witness 자동 lease 2초·10초), musl 대 native.
+
+핵심 결과: 처리량은 PG의 30~60%(문장당 고정 비용, 갱신 몰림 시 죽은 버전, 동시 갱신 확장성), 단일 클라이언트 커밋은 Tidemark가 1.8배, 크래시 복구는 비슷(양쪽 데이터 무손실), 수동 승격은 PG 0.15초 대 Tidemark 약 1초, 자동 전환은 Tidemark만(lease 2초에서 약 3초), musl 정적 빌드는 동시 조회에서 최대 5배 느림.
+
+남은 한계: 측정은 회전 디스크로 표시되는 VM 하나에서만, 각 조건 1회(처리량) 또는 3회, TPC-B 동시성 저하의 원인 미확인, 전환 시 데이터 손실은 이번 측정에서 재지 않음.
 
 ## 완료: 28번 (패키징)
 
@@ -99,7 +110,8 @@
 | 2-17 | sync / sync_strict 복제 모드: 커밋의 대기 사본 flush 대기, sync의 강등과 복귀, sync_strict의 차단, pg_stat_replication.sync_state | `7ef33b5` |
 | 2-16 | 수동 전환 + timeline: history 파일, history를 따르는 WAL 읽기·쓰기, `tidemark promote`, 새 timeline을 따라가는 대기 사본, `make-standby` | `8b12619`..`421fe15` |
 | 2-15 | WAL 전송 + 대기 사본 재생(async): 세그먼트 hold와 WAL 바이트 읽기/이어 붙이기, 복제 프레임과 HMAC 상호 인증, WAL sender(주소 검사, max_wal_senders, keepalive/피드백, 연결 중 hold, timeout, 종료 시 남은 WAL), 운영 노드 복제 설정, WAL 수신기(재접속), 대기 사본 모드(control 복구 요청 Standby, 재생 스레드), restartpoint(next_oid/next_xid 포함), `restore --standby`와 대기 사본 기동(57P03 거절), pg_stat_replication, 두 프로세스 통합 테스트 | `0ca92cd`..(이 커밋) |
-| 28 | 패키징: Makefile(musl 정적 바이너리, native, install/uninstall/dist/check), systemd 유닛 예시 | (이 커밋) |
+| 29 | 비교 벤치마크: bench/(pgbench 기반 처리량, 크래시 복구, 전환 RTO, musl 대 native), docs/BENCHMARK.md, now()/CURRENT_TIMESTAMP | (이 커밋) |
+| 28 | 패키징: Makefile(musl 정적 바이너리, native, install/uninstall/dist/check), systemd 유닛 예시 | `44214ae` |
 | 27 | 문장 취소: 세션별 Interrupt(취소 플래그, 문장 deadline), 실행기·잠금 대기·CREATE INDEX·VACUUM의 검사 지점, statement_timeout, pg_sleep, CancelRequest(랜덤 키, 상수 시간 비교), pg_cancel_backend, 동기 복제 커밋 대기의 취소(WARNING), 실제 psql Ctrl+C 확인 | `924c282`..`ec8d13c` |
 | 26 | 카탈로그 조회: tm_tables/tm_columns/tm_indexes/tm_constraints/tm_users 뷰, 시스템 뷰 이름 예약, SHOW TABLES, DESCRIBE, SHOW COLUMNS | `1b3c469`..(이 커밋) |
 | 25 | SCRAM-SHA-256 인증: auth 모듈(base64, PBKDF2, PG 형식 verifier, 서버 교환), sys_user와 부트스트랩 superuser, CREATE/ALTER/DROP ROLE·USER와 superuser 검사, access.conf(첫 일치, 자동 다시 읽기), mock 교환으로 사용자 이름 숨김, 실제 psql 확인 | `3d27943`..(이 커밋) |
@@ -140,10 +152,11 @@ src/replication protocol(복제 프레임), auth(HMAC 상호 인증, 비밀 파�
 src/cluster   fence(Lease, FencedBackend, LeaseFlush), failpoint, witness(판단 로직, 상태 파일, 리스너), client(WitnessClient), node(lease 받기, 갱신 스레드)
 tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 격리 수준 시나리오, vacuum, 카탈로그, SQL 크래시, 베이스 백업, PITR(바이너리),
               sqllogictest(tests/slt/*.slt, 기대값은 PostgreSQL 18 C locale이 생성; docs/SETUP.md)
-docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
+docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항), BENCHMARK.md(PG 18 대비 측정 결과)
+bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 ```
 
-테스트: 541개 통과 (단위·통합·sqllogictest 9개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 542개 통과 (단위·통합·sqllogictest 9개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 

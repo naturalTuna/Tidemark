@@ -2823,6 +2823,7 @@ impl<'a> Binder<'a> {
         if let Some(v) = self.session_function(&name, &f.args) {
             let ty = match v {
                 Value::Int4(_) => DataType::Int4,
+                Value::Timestamp(_) => DataType::Timestamp,
                 _ => DataType::Text,
             };
             return Ok(BExpr::known(Expr::Const(v), ty));
@@ -3005,7 +3006,8 @@ impl<'a> Binder<'a> {
 
     /// Functions answered from the session: version(), current_database(),
     /// current_schema[()], pg_backend_pid(), pg_current_wal_lsn() (text:
-    /// there is no pg_lsn type), and current_user /
+    /// there is no pg_lsn type), now() / transaction_timestamp() /
+    /// CURRENT_TIMESTAMP / LOCALTIMESTAMP, and current_user /
     /// session_user / user.
     fn session_function(&self, name: &str, args: &ast::FunctionArguments) -> Option<Value> {
         let no_parens = matches!(args, ast::FunctionArguments::None);
@@ -3025,6 +3027,15 @@ impl<'a> Binder<'a> {
                     .map_or(crate::storage::page::Lsn::INVALID, |e| e.wal_lsn)
                     .to_string(),
             )),
+            // The transaction's start, as PostgreSQL (the same value for
+            // every statement of the transaction). Type timestamp, not
+            // timestamptz: there is no time zone type and TimeZone is UTC.
+            "now" | "transaction_timestamp" if empty => {
+                Some(Value::Timestamp(self.txn.start_time()))
+            }
+            "current_timestamp" | "localtimestamp" if no_parens => {
+                Some(Value::Timestamp(self.txn.start_time()))
+            }
             "pg_backend_pid" if empty => Some(Value::Int4(
                 self.env
                     .map_or(0, |e| i32::try_from(e.pid).unwrap_or(i32::MAX)),

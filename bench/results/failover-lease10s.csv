@@ -1,0 +1,4 @@
+scenario,round,rto_s,lease,margin
+tm-auto,1,12.470855615,10s,2s
+tm-auto,2,11.892054117,10s,2s
+tm-auto,3,11.928348438,10s,2s

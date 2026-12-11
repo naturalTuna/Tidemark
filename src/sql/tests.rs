@@ -1885,6 +1885,27 @@ fn pg_cancel_backend_function() {
 }
 
 #[test]
+fn now_is_the_transaction_start() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE h (t timestamp)");
+    ok(&mut s, "BEGIN");
+    let a = q(
+        &mut s,
+        "SELECT now(), CURRENT_TIMESTAMP, transaction_timestamp(), LOCALTIMESTAMP",
+    );
+    assert!(a[0].iter().all(|v| *v == a[0][0]), "{a:?}");
+    std::thread::sleep(Duration::from_millis(5));
+    ok(&mut s, "INSERT INTO h VALUES (CURRENT_TIMESTAMP)");
+    assert_eq!(q(&mut s, "SELECT t FROM h"), vec![vec![a[0][0].clone()]]);
+    ok(&mut s, "COMMIT");
+    std::thread::sleep(Duration::from_millis(5));
+    let b = q(&mut s, "SELECT now() > t FROM h");
+    assert_eq!(b, rows(&[&["t"]]));
+    assert!(a[0][0].starts_with("20"), "{a:?}");
+}
+
+#[test]
 fn session_functions() {
     let db = db();
     let mut s = db.session();

@@ -1,0 +1,5 @@
+system,scale,script,mode,clients,tps,latency_ms,failed,load_s
+tidemark,1,select,simple,1,2347.465110,0.426,0,5.655576135
+tidemark,1,select,simple,8,3201.834113,2.499,0,5.655576135
+tidemark,1,tpcb,simple,1,93.726451,10.669,0,5.655576135
+tidemark,1,tpcb,simple,8,122.098852,65.521,0,5.655576135

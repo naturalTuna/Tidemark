@@ -1,0 +1,33 @@
+# Comparison benchmarks (DESIGN tasks 29)
+
+Tidemark against PostgreSQL 18 on the same machine, with matching settings.
+Results and their reading are in `docs/BENCHMARK.md`; raw CSV files go to
+`bench/results/`.
+
+Requirements: a release build (`make native`, or `TIDEMARK=` pointing at a
+binary), PostgreSQL 18 binaries with pgbench (`PGBIN`, default
+`~/pg18/bin`), `bc`. Data directories go under `target/bench` (`WORK`), which
+must be on an O_DIRECT-capable file system. Run one script at a time on an
+otherwise idle machine.
+
+| Script | Measures |
+|---|---|
+| `throughput.sh` | pgbench TPS and latency: TPC-B-like (`tpcb.sql`) and point SELECT (`select.sql`), simple and prepared protocol, 1/4/8 clients, scale 1 (fits in the buffers) and 10 (does not) |
+| `recovery.sh` | crash recovery: the same number of TPC-B transactions after a checkpoint, kill -9, time until the server takes connections; balances checked afterwards |
+| `failover.sh` | failover RTO under load with synchronous replication: kill -9 of the primary until the standby commits a write; manual promote on both, and Tidemark's witness |
+
+Common settings (`bench/lib.sh`): shared_buffers 128MB, fsync and
+synchronous commit on, full-page writes, checkpoints every 5min or 256MB of
+WAL (recovery: held off), autovacuum on, PostgreSQL initdb with `--locale=C`
+(Tidemark compares bytes). Both load the same `INSERT` file (1000 rows per
+statement): `pgbench -i` needs COPY and `char(n)`, which Tidemark lacks, so
+the schema uses `varchar`.
+
+Knobs are environment variables, e.g.
+
+```sh
+SCALES=1 CLIENTS="1 8" SECS=60 bench/throughput.sh
+TIDEMARK=target/x86_64-unknown-linux-musl/release/tidemark SYSTEMS=tidemark TAG=musl bench/throughput.sh
+SCALE=10 TXNS=5000 ROUNDS=3 bench/recovery.sh
+LEASE=10s MARGIN=2s SCENARIOS=tm-auto bench/failover.sh
+```

@@ -117,14 +117,14 @@ and "statement_timeout (0 only)").
 
 Chosen by recommendation; to move into `DESIGN.md` once approved.
 
-- `make` builds a fully static binary for x86_64-unknown-linux-musl
+- `make static` (in step 28: `make`) builds a fully static binary for x86_64-unknown-linux-musl
   (static-pie, no shared libraries; runs on any x86_64 Linux whatever its
   glibc). The only C in the build is psm's assembly (sqlparser's stack
   guard), assembled by the host gcc (`CC_x86_64_unknown_linux_musl=gcc`),
   so no musl toolchain is needed beyond `rustup target add`.
   Rejected: static glibc (`+crt-static` on the gnu target) needs
   glibc-static and glibc warns about static NSS use.
-- `make native` builds against the host glibc. musl's malloc is slower
+- `make` (= `make native`, the default since step 29) builds against the host glibc. musl's malloc is slower
   under many threads; the comparison benchmarks (step 29) use native. No
   custom allocator (jemalloc/mimalloc would need a C toolchain for musl
   and a dependency).
@@ -151,7 +151,9 @@ Results and reading in `docs/BENCHMARK.md`, scripts in `bench/`.
   CURRENT_TIMESTAMP, LOCALTIMESTAMP, all the transaction's start time as
   in PostgreSQL, of type timestamp (no timestamptz; TimeZone is UTC).
   statement_timestamp()/clock_timestamp() are not there.
-- Decision needed: the musl static build (`make`, step 28) is up to 5x
+- Decided by recommendation (2026-12-12): `make` builds native, `make
+  static`/`install-static`/`dist` the static file. Was: the musl static
+  build (`make`, step 28) is up to 5x
   slower than native on CPU-bound concurrent queries (musl malloc,
   presumably). Options: (a) make `make` build native and keep `make
   static` for portability (recommended: speed is what a server is judged

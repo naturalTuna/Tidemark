@@ -1,13 +1,14 @@
 # Tidemark build and install (DESIGN tasks 28).
 #
-#   make                  static binary (musl, no shared libraries)
-#   make native           dynamic binary against the host glibc (faster
-#                         allocator; use it for benchmarks)
-#   make install          install the static binary and the systemd unit
-#   make install-native   install the native binary instead
+#   make                  release binary against the host glibc (= make native)
+#   make static           static binary (musl, no shared libraries): runs on
+#                         any x86_64 Linux, but musl's malloc makes it up to
+#                         5x slower on concurrent queries (docs/BENCHMARK.md)
+#   make install          install the native binary and the systemd unit
+#   make install-static   install the static binary instead
 #   make uninstall
 #   make check            the four completion checks (build, test, clippy, fmt)
-#   make dist             tarball: binary, unit, docs
+#   make dist             portable tarball: static binary, unit, docs
 #
 # PREFIX (default /usr/local) and DESTDIR (staging root for packagers)
 # work as usual: make install PREFIX=/opt/tidemark DESTDIR=/tmp/pkg
@@ -33,9 +34,9 @@ UNIT_BINDIR ?= $(BINDIR)
 # host gcc assembles x86_64 for musl as well, so no musl-gcc is needed.
 MUSL_CC ?= gcc
 
-.PHONY: all static native install install-native uninstall check dist clean
+.PHONY: all static native install install-static install-native uninstall check dist clean
 
-all: static
+all: native
 
 static:
 	@rustup target list --installed 2>/dev/null | grep -qx $(MUSL) || { \
@@ -48,12 +49,15 @@ native:
 # Install from what was built: 'make install' runs no cargo, so it can be
 # run as root after building as a user.
 install:
-	@test -x $(STATIC) || { echo "build first: make"; exit 1; }
-	$(MAKE) --no-print-directory install-files BIN=$(STATIC)
-
-install-native:
-	@test -x $(NATIVE) || { echo "build first: make native"; exit 1; }
+	@test -x $(NATIVE) || { echo "build first: make"; exit 1; }
 	$(MAKE) --no-print-directory install-files BIN=$(NATIVE)
+
+# Kept from step 28.
+install-native: install
+
+install-static:
+	@test -x $(STATIC) || { echo "build first: make static"; exit 1; }
+	$(MAKE) --no-print-directory install-files BIN=$(STATIC)
 
 .PHONY: install-files
 install-files:

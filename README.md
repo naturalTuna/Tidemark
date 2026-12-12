@@ -11,3 +11,7 @@ Rust로 구현하는 학습용 OLTP 데이터베이스. PostgreSQL 와이어 프
 ```sh
 cargo build && cargo test
 ```
+
+## 라이선스
+
+MIT. [`LICENSE`](LICENSE) 참고.

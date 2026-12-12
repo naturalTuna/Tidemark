@@ -66,11 +66,12 @@ install-files:
 	sed 's|@BINDIR@|$(UNIT_BINDIR)|g' packaging/tidemark.service > $(DESTDIR)$(DATADIR)/tidemark.service
 	chmod 0644 $(DESTDIR)$(DATADIR)/tidemark.service
 	install -m 0644 docs/SETUP.md $(DESTDIR)$(DOCDIR)/SETUP.md
+	install -m 0644 LICENSE $(DESTDIR)$(DOCDIR)/LICENSE
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/tidemark
 	rm -f $(DESTDIR)$(DATADIR)/tidemark.service
-	rm -f $(DESTDIR)$(DOCDIR)/SETUP.md
+	rm -f $(DESTDIR)$(DOCDIR)/SETUP.md $(DESTDIR)$(DOCDIR)/LICENSE
 	-rmdir $(DESTDIR)$(DATADIR) $(DESTDIR)$(DOCDIR) 2>/dev/null
 
 check:

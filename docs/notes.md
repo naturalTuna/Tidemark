@@ -143,6 +143,43 @@ Chosen by recommendation; to move into `DESIGN.md` once approved.
   tarballs and distro packages with mysqld.service. Tidemark: one static
   file, like CockroachDB or etcd.
 
+### Catalog cache and plan reuse (step 30, proposed for DESIGN)
+
+Chosen by recommendation (first item of the improvement order in
+`docs/BENCHMARK.md`); to move into `DESIGN.md` once approved. Replaces
+r10's "no catalog cache".
+
+- Unit 1, shared catalog cache (`catalog::cache`): one cache per writer
+  node, shared by all sessions, of relation by name and by OID, the
+  indexes, constraints and referencing foreign keys of a table, and users.
+  Entries are the latest committed definitions, read on a miss with a
+  fresh catalog snapshot (PostgreSQL's catalog snapshot), not the
+  transaction's snapshot. Negative entries too (no such name).
+- Invalidation is coarse: a generation counter. A transaction that writes
+  a catalog row marks itself; when it ends (commit or abort) it advances
+  the counter after its outcome is visible and before its locks are
+  released, so a session that waited on its lock never reads a definition
+  from before it. A lookup under a newer generation empties the cache; a
+  load that began before a change stores nothing. 10,000 entries empty
+  it too (bound on negative entries).
+- A transaction that has changed the catalogs bypasses the cache and reads
+  with its own snapshot (sees its own uncommitted DDL). Reader nodes have
+  no cache yet: replay does not tell which commits changed catalogs.
+- Behavior change: a Snapshot Isolation transaction now sees tables
+  created or dropped after its snapshot (as PostgreSQL does; before, it
+  saw the catalogs as of its snapshot, and a dropped table's file could be
+  gone). The data in them is still read with its snapshot.
+- Comparison: PostgreSQL keeps a catcache/relcache per backend and
+  invalidates single entries with shared-invalidation messages processed
+  at lock acquisition; Oracle's dictionary cache (row cache) is shared in
+  the SGA with per-object invalidation. Tidemark: shared like Oracle,
+  whole-cache invalidation (simpler; DDL is rare).
+- Effect (point SELECT, scale 1, 10s, native release): simple 1/4
+  clients 3,572/23,675 -> 4,388/35,553 TPS, prepared 4,285/16,211 ->
+  5,584/26,785 TPS.
+- Next unit: plan reuse for prepared statements (today parameters are
+  substituted as literals and every Bind binds and plans again, r15).
+
 ### Comparison benchmarks (step 29)
 
 Results and reading in `docs/BENCHMARK.md`, scripts in `bench/`.

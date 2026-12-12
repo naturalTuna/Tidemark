@@ -3,11 +3,15 @@
 //! The catalogs are ordinary MVCC heap tables with B+Tree indexes, so DDL
 //! is transactional: creating or dropping a relation inserts or deletes
 //! catalog rows inside the user's transaction, and relation files follow
-//! the transaction outcome (pending deletes). Lookups read the catalogs
-//! with the transaction's snapshot through the catalog indexes (no cache
-//! yet), so a transaction sees its own uncommitted DDL.
+//! the transaction outcome (pending deletes). Lookups of definitions go
+//! through a shared cache of the latest committed catalogs (`cache`, step
+//! 30); a transaction that has changed the catalogs reads them with its own
+//! snapshot instead, so it sees its own uncommitted DDL.
 
+mod cache;
 pub mod schema;
+
+pub use cache::CacheStats;
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -21,9 +25,11 @@ use crate::access::visibility::Me;
 use crate::buffer::{BufferPool, FlushControl};
 use crate::lock::LockMode;
 use crate::storage::backend::{FenceSource, RelFileId, StorageBackend};
-use crate::txn::{CommandId, Transaction, TransactionError, TransactionManager, Xid};
+use crate::txn::{CommandId, Snapshot, Transaction, TransactionError, TransactionManager, Xid};
+
 use crate::types::{DataType, Value};
 use crate::wal::{Engine, RecoveryError, WalConfig};
+use cache::{CatalogCache, Entry, Key};
 
 use schema::*;
 
@@ -522,6 +528,28 @@ pub struct Catalog {
     constraint: HeapFile,
     user: HeapFile,
     indexes: Vec<(SysIndex, BTree)>,
+    /// `None` on a reader node: replayed catalog changes do not advance a
+    /// generation there.
+    cache: Option<CatalogCache>,
+}
+
+/// What a catalog read sees: a snapshot and the reading transaction.
+struct View {
+    snap: Snapshot,
+    me: Me,
+}
+
+impl View {
+    /// The transaction's own view (its snapshot and uncommitted changes).
+    fn of(txn: &mut Transaction) -> Self {
+        Self {
+            snap: txn.snapshot(),
+            me: Me {
+                xid: txn.xid(),
+                cid: txn.command_id(),
+            },
+        }
+    }
 }
 
 impl Catalog {
@@ -553,6 +581,7 @@ impl Catalog {
             constraint: HeapFile::open(SYS_CONSTRAINT, pool.clone())?,
             user: HeapFile::open(SYS_USER, pool.clone())?,
             indexes,
+            cache: engine.as_ref().map(|_| CatalogCache::default()),
             pool,
             tm,
             engine,
@@ -627,6 +656,17 @@ impl Catalog {
         prefix_types: &[DataType],
         prefix: &[Value],
     ) -> Result<Vec<(Tid, Vec<Value>)>> {
+        self.lookup_in(&View::of(txn), idx, prefix_types, prefix)
+    }
+
+    /// [`Catalog::lookup`] as `v` sees the catalogs.
+    fn lookup_in(
+        &self,
+        v: &View,
+        idx: RelFileId,
+        prefix_types: &[DataType],
+        prefix: &[Value],
+    ) -> Result<Vec<(Tid, Vec<Value>)>> {
         let tree = self.sys_index(idx)?;
         let table = SYS_INDEXES
             .iter()
@@ -637,18 +677,13 @@ impl Catalog {
         let desc = desc_of(table)?;
         let mut key = Vec::new();
         encode_key(prefix_types, prefix, &mut key)?;
-        let snap = txn.snapshot();
-        let me = Me {
-            xid: txn.xid(),
-            cid: txn.command_id(),
-        };
         let mut out = Vec::new();
         for e in tree.scan(Bound::Included(key.clone()), Bound::Unbounded)? {
             let (k, tid) = e?;
             if !k.starts_with(&key) {
                 break;
             }
-            if let Some(row) = heap.fetch_visible(tid, &snap, &me, txn.tm())? {
+            if let Some(row) = heap.fetch_visible(tid, &v.snap, &v.me, self.tm.as_ref())? {
                 out.push((tid, deform_tuple(&desc, &row)?));
             }
         }
@@ -666,6 +701,7 @@ impl Catalog {
         what: &str,
     ) -> Result<Tid> {
         let xid = txn.write_xid()?;
+        self.mark_changed(txn);
         let t = form_tuple(&desc_of(table)?, row, xid, txn.command_id())?;
         let heap = self.heap(table)?;
         let tid = heap.insert(&t)?;
@@ -841,8 +877,17 @@ impl Catalog {
 
     /// Constraints of the table with OID `table`, by OID.
     pub fn constraints_of(&self, txn: &mut Transaction, table: u32) -> Result<Vec<ConstraintInfo>> {
-        let rows = self.lookup(
-            txn,
+        match self.cached(txn, Key::Constraints(table), |v| {
+            Ok(Entry::Constraints(self.load_constraints(v, table)?))
+        })? {
+            Entry::Constraints(c) => Ok(c),
+            _ => Err(CatalogError::Corrupt("catalog cache entry of another kind")),
+        }
+    }
+
+    fn load_constraints(&self, v: &View, table: u32) -> Result<Vec<ConstraintInfo>> {
+        let rows = self.lookup_in(
+            v,
             SYS_CONSTRAINT_CONRELID_INDEX,
             &[DataType::Int8],
             &[Value::Int8(i64::from(table))],
@@ -869,13 +914,20 @@ impl Catalog {
     /// `parent`, by OID. (sys_constraint has no index on confrelid; it is
     /// scanned.)
     pub fn referencing(&self, txn: &mut Transaction, parent: u32) -> Result<Vec<ConstraintInfo>> {
-        let snap = txn.snapshot();
-        let me = Me {
-            xid: txn.xid(),
-            cid: txn.command_id(),
-        };
+        match self.cached(txn, Key::Referencing(parent), |v| {
+            Ok(Entry::Constraints(self.load_referencing(v, parent)?))
+        })? {
+            Entry::Constraints(c) => Ok(c),
+            _ => Err(CatalogError::Corrupt("catalog cache entry of another kind")),
+        }
+    }
+
+    fn load_referencing(&self, v: &View, parent: u32) -> Result<Vec<ConstraintInfo>> {
         let mut out = Vec::new();
-        for r in self.heap(SYS_CONSTRAINT)?.scan_mvcc(snap, me, txn.tm())? {
+        for r in self
+            .heap(SYS_CONSTRAINT)?
+            .scan_mvcc(v.snap.clone(), v.me, self.tm.as_ref())?
+        {
             let r = deform_tuple(&constraint_desc(), &r?.1)?;
             let Some(foreign) = foreign_of(&r)? else {
                 continue;
@@ -1343,6 +1395,7 @@ impl Catalog {
     }
 
     fn delete_row(&self, txn: &mut Transaction, table: RelFileId, tid: Tid) -> Result<()> {
+        self.mark_changed(txn);
         match self.heap(table)?.delete_waiting(tid, txn)? {
             TmResult::Ok(_) => {
                 txn.count_delete(table.0);
@@ -1392,9 +1445,10 @@ impl Catalog {
                 rows.push(row);
             }
         }
+        let v = View::of(txn);
         let mut out = rows
             .iter()
-            .map(|r| self.relation_from_row(txn, r))
+            .map(|r| self.relation_from_row(&v, r))
             .collect::<Result<Vec<_>>>()?;
         out.sort_by_key(|r| r.oid);
         Ok(out)
@@ -1406,35 +1460,91 @@ impl Catalog {
         txn: &mut Transaction,
         name: &str,
     ) -> Result<Option<RelationInfo>> {
-        let rows = self.lookup(
-            txn,
-            SYS_CLASS_RELNAME_INDEX,
-            &[DataType::Text],
-            &[Value::Text(name.to_owned())],
-        )?;
-        match rows.as_slice() {
-            [] => Ok(None),
-            [(_, row)] => Ok(Some(self.relation_from_row(txn, row)?)),
-            _ => Err(CatalogError::Corrupt("two visible relations with one name")),
+        match self.cached(txn, Key::RelationByName(name.to_owned()), |v| {
+            let rows = self.lookup_in(
+                v,
+                SYS_CLASS_RELNAME_INDEX,
+                &[DataType::Text],
+                &[Value::Text(name.to_owned())],
+            )?;
+            Ok(Entry::Relation(match rows.as_slice() {
+                [] => None,
+                [(_, row)] => Some(self.relation_from_row(v, row)?),
+                _ => return Err(CatalogError::Corrupt("two visible relations with one name")),
+            }))
+        })? {
+            Entry::Relation(r) => Ok(r),
+            _ => Err(CatalogError::Corrupt("catalog cache entry of another kind")),
         }
     }
 
     /// The relation with OID `oid`.
     pub fn lookup_oid(&self, txn: &mut Transaction, oid: u32) -> Result<Option<RelationInfo>> {
-        let rows = self.lookup(
-            txn,
+        match self.cached(txn, Key::RelationByOid(oid), |v| {
+            Ok(Entry::Relation(self.load_oid(v, oid)?))
+        })? {
+            Entry::Relation(r) => Ok(r),
+            _ => Err(CatalogError::Corrupt("catalog cache entry of another kind")),
+        }
+    }
+
+    fn load_oid(&self, v: &View, oid: u32) -> Result<Option<RelationInfo>> {
+        let rows = self.lookup_in(
+            v,
             SYS_CLASS_OID_INDEX,
             &[DataType::Int8],
             &[Value::Int8(i64::from(oid))],
         )?;
         match rows.as_slice() {
             [] => Ok(None),
-            [(_, row)] => Ok(Some(self.relation_from_row(txn, row)?)),
+            [(_, row)] => Ok(Some(self.relation_from_row(v, row)?)),
             _ => Err(CatalogError::Corrupt("two visible relations with one oid")),
         }
     }
 
-    fn relation_from_row(&self, txn: &mut Transaction, row: &[Value]) -> Result<RelationInfo> {
+    /// Reads a definition through the shared cache: the latest committed
+    /// one, read with a fresh catalog snapshot on a miss. A transaction
+    /// that has changed the catalogs (and a reader node) reads with its own
+    /// snapshot and bypasses the cache.
+    fn cached(
+        &self,
+        txn: &mut Transaction,
+        key: Key,
+        load: impl FnOnce(&View) -> Result<Entry>,
+    ) -> Result<Entry> {
+        let Some(cache) = &self.cache else {
+            return load(&View::of(txn));
+        };
+        if txn.changed_catalog() {
+            return load(&View::of(txn));
+        }
+        let generation = cache.current();
+        if let Some(e) = cache.get(generation, &key) {
+            return Ok(e);
+        }
+        // The transaction's registered snapshot is no newer than the
+        // catalog snapshot, so vacuum keeps what the load reads.
+        let mut v = View::of(txn);
+        v.snap = self.tm.snapshot();
+        let e = load(&v)?;
+        cache.put(generation, key, e.clone());
+        Ok(e)
+    }
+
+    /// Records that `txn` changes the catalogs (the cache's generation
+    /// advances when it ends).
+    fn mark_changed(&self, txn: &mut Transaction) {
+        if let Some(cache) = &self.cache {
+            txn.mark_catalog_changed(cache.generation());
+        }
+    }
+
+    /// Hits and misses of the shared catalog cache (zero on a reader).
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.as_ref().map(|c| c.stats()).unwrap_or_default()
+    }
+
+    fn relation_from_row(&self, v: &View, row: &[Value]) -> Result<RelationInfo> {
         let oid = int(row, 0)? as u32;
         let kind = match text(row, 2)?.as_str() {
             RELKIND_TABLE => RelKind::Table,
@@ -1443,8 +1553,8 @@ impl Catalog {
         };
         let mut columns = Vec::new();
         if kind == RelKind::Table {
-            let mut attrs = self.lookup(
-                txn,
+            let mut attrs = self.lookup_in(
+                v,
                 SYS_ATTRIBUTE_RELID_ATTNUM_INDEX,
                 &[DataType::Int8],
                 &[Value::Int8(i64::from(oid))],
@@ -1470,12 +1580,21 @@ impl Catalog {
 
     /// The user named `name`, as `txn` sees the catalogs.
     pub fn lookup_user(&self, txn: &mut Transaction, name: &str) -> Result<Option<UserInfo>> {
-        Ok(self.user_row(txn, name)?.map(|(_, u)| u))
+        match self.cached(txn, Key::User(name.to_owned()), |v| {
+            Ok(Entry::User(self.user_row_in(v, name)?.map(|(_, u)| u)))
+        })? {
+            Entry::User(u) => Ok(u),
+            _ => Err(CatalogError::Corrupt("catalog cache entry of another kind")),
+        }
     }
 
     fn user_row(&self, txn: &mut Transaction, name: &str) -> Result<Option<(Tid, UserInfo)>> {
-        let rows = self.lookup(
-            txn,
+        self.user_row_in(&View::of(txn), name)
+    }
+
+    fn user_row_in(&self, v: &View, name: &str) -> Result<Option<(Tid, UserInfo)>> {
+        let rows = self.lookup_in(
+            v,
             SYS_USER_NAME_INDEX,
             &[DataType::Text],
             &[Value::Text(name.to_owned())],
@@ -1569,8 +1688,17 @@ impl Catalog {
 
     /// Indexes of the table with OID `table`.
     pub fn indexes_of(&self, txn: &mut Transaction, table: u32) -> Result<Vec<IndexInfo>> {
-        let rows = self.lookup(
-            txn,
+        match self.cached(txn, Key::Indexes(table), |v| {
+            Ok(Entry::Indexes(self.load_indexes(v, table)?))
+        })? {
+            Entry::Indexes(i) => Ok(i),
+            _ => Err(CatalogError::Corrupt("catalog cache entry of another kind")),
+        }
+    }
+
+    fn load_indexes(&self, v: &View, table: u32) -> Result<Vec<IndexInfo>> {
+        let rows = self.lookup_in(
+            v,
             SYS_INDEX_INDRELID_INDEX,
             &[DataType::Int8],
             &[Value::Int8(i64::from(table))],
@@ -1579,7 +1707,7 @@ impl Catalog {
         for (_, r) in rows {
             let oid = int(&r, 0)? as u32;
             let rel = self
-                .lookup_oid(txn, oid)?
+                .load_oid(v, oid)?
                 .ok_or(CatalogError::Corrupt("index without sys_class row"))?;
             out.push(IndexInfo {
                 oid,

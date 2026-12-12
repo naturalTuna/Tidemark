@@ -885,3 +885,81 @@ fn concurrent_user_changes() {
     });
     assert!(matches!(r, Err(CatalogError::ConcurrentUpdate)), "{r:?}");
 }
+
+#[test]
+fn cache_serves_the_latest_committed_definitions() {
+    let e = fresh();
+    let mut t = e.begin();
+    let info = e.cat.create_table(&mut t, "c", &cols()).unwrap();
+    t.commit().unwrap();
+
+    let mut r = e.begin();
+    assert_eq!(e.cat.lookup_relation(&mut r, "c").unwrap().unwrap(), info);
+    let before = e.cat.cache_stats();
+    assert_eq!(e.cat.lookup_relation(&mut r, "c").unwrap().unwrap(), info);
+    assert!(e.cat.indexes_of(&mut r, info.oid).unwrap().is_empty());
+    assert!(e.cat.indexes_of(&mut r, info.oid).unwrap().is_empty());
+    let after = e.cat.cache_stats();
+    assert_eq!(after.hits - before.hits, 2, "repeated lookups hit");
+
+    // Uncommitted DDL: its own transaction sees it, others do not.
+    let mut ddl = e.begin();
+    let idx = e
+        .cat
+        .create_index(&mut ddl, "c_id", "c", &["id"], false)
+        .unwrap();
+    assert_eq!(
+        e.cat.indexes_of(&mut ddl, info.oid).unwrap(),
+        std::slice::from_ref(&idx)
+    );
+    assert!(e.cat.indexes_of(&mut r, info.oid).unwrap().is_empty());
+    ddl.commit().unwrap();
+    assert_eq!(e.cat.indexes_of(&mut r, info.oid).unwrap(), [idx]);
+
+    // Rolled back DDL leaves the cached definitions as they were.
+    let mut ddl = e.begin();
+    e.cat.drop_table(&mut ddl, "c").unwrap();
+    assert!(e.cat.lookup_relation(&mut ddl, "c").unwrap().is_none());
+    ddl.abort().unwrap();
+    assert_eq!(e.cat.lookup_relation(&mut r, "c").unwrap().unwrap(), info);
+
+    // A Snapshot Isolation transaction reads the latest committed catalogs
+    // (PostgreSQL's catalog snapshot), not its transaction snapshot.
+    let mut si = e.begin();
+    assert!(si.set_isolation(Isolation::SnapshotIsolation));
+    si.statement_snapshot();
+    let mut ddl = e.begin();
+    e.cat.create_table(&mut ddl, "later", &cols()).unwrap();
+    ddl.commit().unwrap();
+    assert!(e.cat.lookup_relation(&mut si, "later").unwrap().is_some());
+}
+
+#[test]
+fn a_lock_waiter_reads_the_definition_committed_before_it() {
+    let e = fresh();
+    let mut t = e.begin();
+    let info = e.cat.create_table(&mut t, "w", &cols()).unwrap();
+    t.commit().unwrap();
+    let mut warm = e.begin();
+    assert!(e.cat.lookup_relation(&mut warm, "w").unwrap().is_some());
+    drop(warm);
+
+    let mut ddl = e.begin();
+    e.cat.drop_table(&mut ddl, "w").unwrap();
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let mut r = e.begin();
+            assert!(e.cat.lookup_relation(&mut r, "w").unwrap().is_some());
+            r.lock_relation(RelFileId(info.oid), LockMode::AccessShare)
+                .unwrap();
+            r.statement_snapshot();
+            e.cat.lookup_relation(&mut r, "w").unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        ddl.commit().unwrap();
+        assert!(
+            waiter.join().unwrap().is_none(),
+            "the drop is seen once its lock is granted"
+        );
+    });
+}

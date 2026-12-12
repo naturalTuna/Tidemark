@@ -2,6 +2,7 @@
 //! snapshots per isolation level, command ids, and lock ownership.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{CommandId, Snapshot, TransactionManager, TxnError, TxnId, Xid};
 use crate::interrupt::{Interrupt, Interrupted};
@@ -63,6 +64,9 @@ pub struct Transaction {
     /// Where this transaction's table counts go when it ends.
     stats: Option<Arc<StatsCollector>>,
     counts: XactCounts,
+    /// Set once the transaction changes the system catalogs: the catalog
+    /// cache generation to advance when it ends.
+    catalog_gen: Option<Arc<AtomicU64>>,
 }
 
 impl Transaction {
@@ -89,6 +93,7 @@ impl Transaction {
             drop_on_abort: Vec::new(),
             stats: None,
             counts: XactCounts::new(),
+            catalog_gen: None,
         }
     }
 
@@ -257,6 +262,21 @@ impl Transaction {
         self.drop_on_commit.push(rel);
     }
 
+    /// Records that this transaction changed the system catalogs: `gen`
+    /// advances when it ends, after its outcome is visible and before its
+    /// locks go, so a session that waited on one of its locks never reads
+    /// a cached definition from before it.
+    pub fn mark_catalog_changed(&mut self, counter: &Arc<AtomicU64>) {
+        if self.catalog_gen.is_none() {
+            self.catalog_gen = Some(counter.clone());
+        }
+    }
+
+    /// Whether this transaction has changed the system catalogs.
+    pub fn changed_catalog(&self) -> bool {
+        self.catalog_gen.is_some()
+    }
+
     pub fn commit(mut self) -> Result<()> {
         self.finish(true)
     }
@@ -280,6 +300,9 @@ impl Transaction {
         };
         if let Some(stats) = &self.stats {
             stats.apply(&self.counts, commit && res.is_ok());
+        }
+        if let Some(g) = self.catalog_gen.take() {
+            g.fetch_add(1, Ordering::AcqRel);
         }
         // Locks go after the outcome is recorded, so waiters see it.
         self.locks.release_all(self.id);

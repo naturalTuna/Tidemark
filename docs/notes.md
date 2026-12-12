@@ -177,8 +177,44 @@ r10's "no catalog cache".
 - Effect (point SELECT, scale 1, 10s, native release): simple 1/4
   clients 3,572/23,675 -> 4,388/35,553 TPS, prepared 4,285/16,211 ->
   5,584/26,785 TPS.
-- Next unit: plan reuse for prepared statements (today parameters are
-  substituted as literals and every Bind binds and plans again, r15).
+- Unit 2, plan reuse for prepared statements (replaces r15's "parameters
+  substituted as literals" for queries and DML; utility statements still
+  get literals). Parse classifies the statement; the first Execute binds
+  it with `$n` as `Expr::Param` and caches the bound form with the
+  prepared statement (`params::PlanCache`, shared with its portals), with
+  the catalog generation read before binding and the relation locks
+  binding took (`Transaction::record_locks`, which also catches the FK
+  tables locked for the rules). Later executions retake those locks,
+  retake the statement snapshot, check the generation again, replace the
+  parameters by constants (`params::instantiate`) and optimize. A changed
+  generation, or a transaction that has changed the catalogs, binds again.
+- Parameter typing: a declared type converts the value at Execute; an
+  unspecified type is text, converted where the parameter is used
+  (`CAST(param)` folded at instantiation), exactly as the literal it used
+  to be. So `$1` may still be used in two contexts of different types
+  (PostgreSQL fixes one type per parameter at Parse and would refuse).
+  Input errors now come from Execute (they did before too: binding ran at
+  Execute), not from Bind as in PostgreSQL.
+- Not cached (bound again each time, as before): LIMIT/OFFSET with a
+  parameter (the plan holds the count), now()/CURRENT_TIMESTAMP and
+  pg_current_wal_lsn() (folded to constants at bind), system views and
+  SHOW TABLES/DESCRIBE (rows computed at bind), reader nodes (no
+  generation). pgbench's TPC-B is therefore not helped (CURRENT_TIMESTAMP
+  in its INSERT); a runtime now() would fix that.
+- Describe of a prepared statement or portal answers from the cache while
+  its generation holds (libpq sends Describe portal with every
+  PQexecPrepared); otherwise it binds a probe as before.
+- Comparison: PostgreSQL's plancache keeps the analyzed query and builds
+  custom plans for the first five executions, then a generic plan if it is
+  not costlier; invalidation per relation by sinval. Oracle shares cursors
+  in the library cache across sessions (bind peeking, adaptive cursor
+  sharing). Tidemark: per-session cache of the bound statement, always a
+  custom plan (the planner is rule-based and cheap, and sees the values),
+  whole-cache invalidation by the catalog generation.
+- Effect (point SELECT, prepared, scale 1, 10s, native release, same VM,
+  old and new binaries alternated twice): 1 client 4,185/4,935 ->
+  5,707/7,801 TPS; 4 clients 20,012/28,671 -> 27,896/25,875 (within the
+  noise). `bench/results/throughput-plancache-ab.csv`.
 
 ### Comparison benchmarks (step 29)
 

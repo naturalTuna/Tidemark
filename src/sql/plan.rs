@@ -6,6 +6,7 @@
 
 use std::ops::Bound;
 
+use super::error::Result;
 use super::expr::Expr;
 use crate::catalog::{IndexInfo, RelationInfo};
 use crate::types::DataType;
@@ -135,6 +136,64 @@ impl Plan {
                 left.width() + right.width()
             }
             Plan::Aggregate { group_by, aggs, .. } => group_by.len() + aggs.len(),
+        }
+    }
+    /// Calls `f` on every expression of this plan and its inputs.
+    pub fn for_each_expr(&mut self, f: &mut dyn FnMut(&mut Expr) -> Result<()>) -> Result<()> {
+        let opt = |e: &mut Option<Expr>, f: &mut dyn FnMut(&mut Expr) -> Result<()>| match e {
+            Some(e) => f(e),
+            None => Ok(()),
+        };
+        match self {
+            Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => opt(filter, f),
+            Plan::Values { rows, .. } => rows.iter_mut().flatten().try_for_each(f),
+            Plan::Filter { input, pred } => {
+                f(pred)?;
+                input.for_each_expr(f)
+            }
+            Plan::Project { input, exprs } => {
+                exprs.iter_mut().try_for_each(&mut *f)?;
+                input.for_each_expr(f)
+            }
+            Plan::NestedLoop {
+                left, right, on, ..
+            } => {
+                opt(on, f)?;
+                left.for_each_expr(f)?;
+                right.for_each_expr(f)
+            }
+            Plan::HashJoin {
+                left,
+                right,
+                left_keys,
+                right_keys,
+                residual,
+                ..
+            } => {
+                left_keys.iter_mut().try_for_each(&mut *f)?;
+                right_keys.iter_mut().try_for_each(&mut *f)?;
+                opt(residual, f)?;
+                left.for_each_expr(f)?;
+                right.for_each_expr(f)
+            }
+            Plan::Aggregate {
+                input,
+                group_by,
+                aggs,
+            } => {
+                group_by.iter_mut().try_for_each(&mut *f)?;
+                for a in aggs {
+                    opt(&mut a.arg, f)?;
+                }
+                input.for_each_expr(f)
+            }
+            Plan::Sort { input, keys } => {
+                for k in keys {
+                    f(&mut k.expr)?;
+                }
+                input.for_each_expr(f)
+            }
+            Plan::Distinct { input } | Plan::Limit { input, .. } => input.for_each_expr(f),
         }
     }
 }

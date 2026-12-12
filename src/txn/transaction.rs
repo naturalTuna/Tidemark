@@ -1,6 +1,7 @@
 //! A transaction as seen by one session: identity, lazily assigned xid,
 //! snapshots per isolation level, command ids, and lock ownership.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -67,6 +68,8 @@ pub struct Transaction {
     /// Set once the transaction changes the system catalogs: the catalog
     /// cache generation to advance when it ends.
     catalog_gen: Option<Arc<AtomicU64>>,
+    /// Relation locks taken while recording (see [`Transaction::record_locks`]).
+    lock_log: RefCell<Option<Vec<(RelFileId, LockMode)>>>,
 }
 
 impl Transaction {
@@ -94,6 +97,7 @@ impl Transaction {
             stats: None,
             counts: XactCounts::new(),
             catalog_gen: None,
+            lock_log: RefCell::new(None),
         }
     }
 
@@ -230,13 +234,29 @@ impl Transaction {
 
     /// Takes a table lock until the transaction ends.
     pub fn lock_relation(&self, rel: RelFileId, mode: LockMode) -> Result<()> {
-        Ok(self.locks.acquire_interruptible(
+        self.locks.acquire_interruptible(
             self.id,
             LockTag::Relation(rel),
             mode,
             self.policy,
             self.interrupt.as_ref(),
-        )?)
+        )?;
+        if let Some(log) = self.lock_log.borrow_mut().as_mut() {
+            log.push((rel, mode));
+        }
+        Ok(())
+    }
+
+    /// Starts recording the relation locks this transaction takes (a
+    /// prepared statement's cached plan retakes them before it runs).
+    pub fn record_locks(&self) {
+        *self.lock_log.borrow_mut() = Some(Vec::new());
+    }
+
+    /// Stops recording and returns the relation locks taken since
+    /// [`Transaction::record_locks`].
+    pub fn recorded_locks(&self) -> Vec<(RelFileId, LockMode)> {
+        self.lock_log.borrow_mut().take().unwrap_or_default()
     }
 
     /// Locks a key value of unique index `index` until the transaction

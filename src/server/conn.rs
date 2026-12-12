@@ -2,9 +2,11 @@
 //! simple and extended query protocols on a blocking socket. Messages are
 //! encoded and decoded with pgwire's codec; the loop itself is ours.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -36,9 +38,10 @@ use super::access::Method;
 use super::log::log;
 use crate::auth::scram::{ScramError, ServerExchange, Verifier};
 use crate::catalog::UserInfo;
+use crate::sql::binder::{Kind, classify};
 use crate::sql::datum::format_value;
 use crate::sql::error::{SqlError, code};
-use crate::sql::params::{self, ParamType};
+use crate::sql::params::{self, ParamType, PlanCache};
 use crate::sql::plan::OutCol;
 use crate::sql::settings::SERVER_VERSION;
 use crate::sql::{Database, QueryResult, Session};
@@ -64,11 +67,18 @@ type Result<T> = std::result::Result<T, ConnError>;
 
 /// A prepared statement (Parse).
 struct Prepared {
-    sql: String,
+    sql: Rc<str>,
     /// `None` for an empty query string.
-    stmt: Option<ast::Statement>,
+    stmt: Option<Rc<ast::Statement>>,
     /// Parameter type OIDs (0: unspecified), one per parameter.
     types: Vec<u32>,
+    params: Rc<[ParamType]>,
+    /// A query or DML statement: bound once and cached in `cache`
+    /// (utility statements get their parameters substituted at Bind).
+    plannable: bool,
+    /// Shared with its portals, which may outlive it (Close, or the
+    /// unnamed statement parsed again).
+    cache: Rc<RefCell<PlanCache>>,
 }
 
 /// Rows of a portal not sent yet (Execute with a row limit).
@@ -79,10 +89,23 @@ struct Pending {
 
 /// A bound statement (Bind).
 struct Portal {
-    sql: String,
-    stmt: Option<ast::Statement>,
+    sql: Rc<str>,
+    /// `None` once run to completion (or for an empty query string).
+    stmt: Option<PortalStmt>,
     formats: Vec<i16>,
     pending: Option<Pending>,
+}
+
+enum PortalStmt {
+    /// A utility statement with its parameters substituted.
+    Substituted(Box<ast::Statement>),
+    /// A query or DML statement and its parameter values.
+    Prepared {
+        stmt: Rc<ast::Statement>,
+        types: Rc<[ParamType]>,
+        values: Vec<Option<String>>,
+        cache: Rc<RefCell<PlanCache>>,
+    },
 }
 
 /// Serves one client until it disconnects.
@@ -712,12 +735,18 @@ impl Conn {
         if types.len() < count {
             types.resize(count, 0);
         }
+        let plannable = stmt
+            .as_ref()
+            .is_some_and(|s| matches!(classify(s), Ok(Kind::Plannable(_))));
         statements.insert(
             name,
             Prepared {
-                sql: p.query,
-                stmt,
+                sql: p.query.into(),
+                stmt: stmt.map(Rc::new),
+                params: types.iter().map(|&o| ParamType::from_oid(o)).collect(),
                 types,
+                plannable,
+                cache: Rc::default(),
             },
         );
         self.send(B::ParseComplete(ParseComplete::new()))
@@ -754,7 +783,7 @@ impl Conn {
                 ),
             ));
         }
-        let types: Vec<ParamType> = p.types.iter().map(|&o| ParamType::from_oid(o)).collect();
+        let types = &p.params;
         let mut values = Vec::with_capacity(b.parameters.len());
         for (i, v) in b.parameters.iter().enumerate() {
             values.push(match v {
@@ -771,7 +800,15 @@ impl Conn {
             });
         }
         let stmt = match &p.stmt {
-            Some(s) => Some(params::substitute(s, &values, &types)?),
+            Some(s) if p.plannable => Some(PortalStmt::Prepared {
+                stmt: s.clone(),
+                types: p.params.clone(),
+                values,
+                cache: p.cache.clone(),
+            }),
+            Some(s) => Some(PortalStmt::Substituted(Box::new(params::substitute(
+                s, &values, types,
+            )?))),
             None => None,
         };
         portals.insert(
@@ -795,7 +832,7 @@ impl Conn {
         d: &Describe,
     ) -> std::result::Result<(), SqlError> {
         let name = d.name.clone().unwrap_or_default();
-        let (stmt, formats) = if d.target_type == b'S' {
+        let (cols, formats) = if d.target_type == b'S' {
             let Some(p) = statements.get(&name) else {
                 return Err(SqlError::new(
                     code::INVALID_SQL_STATEMENT_NAME,
@@ -810,12 +847,15 @@ impl Conn {
                 .collect();
             self.send(B::ParameterDescription(ParameterDescription::new(oids)))
                 .map_err(io_to_sql)?;
-            let types: Vec<ParamType> = p.types.iter().map(|&o| ParamType::from_oid(o)).collect();
-            let probe = match &p.stmt {
-                Some(s) => Some(params::substitute(s, &vec![None; types.len()], &types)?),
+            let types = &p.params;
+            let nulls = vec![None; types.len()];
+            let cols = match &p.stmt {
+                Some(s) => session.describe_prepared(&p.cache.borrow(), || {
+                    params::substitute(s, &nulls, types)
+                })?,
                 None => None,
             };
-            (probe, Vec::new())
+            (cols, Vec::new())
         } else {
             let Some(p) = portals.get(&name) else {
                 return Err(SqlError::new(
@@ -823,11 +863,19 @@ impl Conn {
                     format!("portal \"{name}\" does not exist"),
                 ));
             };
-            (p.stmt.clone(), p.formats.clone())
-        };
-        let cols = match &stmt {
-            Some(s) => session.describe(s)?,
-            None => None,
+            let cols = match &p.stmt {
+                Some(PortalStmt::Substituted(s)) => session.describe(s)?,
+                Some(PortalStmt::Prepared {
+                    stmt,
+                    types,
+                    values,
+                    cache,
+                }) => session.describe_prepared(&cache.borrow(), || {
+                    params::substitute(stmt, values, types)
+                })?,
+                None => None,
+            };
+            (cols, p.formats.clone())
         };
         let m = match cols {
             Some(c) => B::RowDescription(row_description(&c, &formats)),
@@ -851,14 +899,27 @@ impl Conn {
         };
         let limit = usize::try_from(e.max_rows).ok().filter(|&n| n > 0);
         if p.pending.is_none() {
-            let Some(stmt) = &p.stmt else {
+            let Some(stmt) = &mut p.stmt else {
                 return self
                     .send(B::EmptyQueryResponse(EmptyQueryResponse::new()))
                     .map_err(io_to_sql);
             };
             session.begin_statement(&p.sql);
             session.begin_group(false);
-            let r = session.run(stmt);
+            let r = match stmt {
+                PortalStmt::Substituted(s) => session.run(s),
+                PortalStmt::Prepared {
+                    stmt,
+                    types,
+                    values,
+                    cache,
+                } => session.run_prepared(
+                    stmt,
+                    types,
+                    std::mem::take(values),
+                    &mut cache.borrow_mut(),
+                ),
+            };
             session.end_statement();
             let r = r?;
             for n in &r.notices {

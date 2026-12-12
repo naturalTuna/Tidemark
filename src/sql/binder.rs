@@ -10,6 +10,7 @@ use sqlparser::ast;
 use super::datum::parse_value;
 use super::error::{Result, SqlError, code};
 use super::expr::{BinOp, CastMode, Expr, Func, cast};
+use super::params::{self, ParamType};
 use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, SortKey};
 use super::sysviews;
 use crate::catalog::schema::SYS_USER;
@@ -26,7 +27,7 @@ use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 const AGG_MARK: usize = 1 << 40;
 
 /// A bound statement.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Bound {
     Query {
         plan: Plan,
@@ -1178,6 +1179,13 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
     match &b.ty {
         Ty::Unknown => match b.expr {
             Expr::Const(Value::Null) => Ok(Expr::Const(Value::Null)),
+            // An unspecified-type parameter is text converted like an
+            // unknown literal when the value is known (params::instantiate).
+            Expr::Param(_) => Ok(Expr::Cast {
+                arg: Box::new(b.expr),
+                to,
+                mode: cast_mode,
+            }),
             Expr::Const(Value::Text(s)) => {
                 let base = match to {
                     DataType::Varchar(_) => DataType::Text,
@@ -1347,6 +1355,13 @@ pub struct Binder<'a> {
     /// The session and database the statement runs in (none: system
     /// views are empty and session functions return defaults).
     env: Option<Env<'a>>,
+    /// A prepared statement's parameter types and this execution's values:
+    /// `$n` is bound to `Expr::Param` (none: `$n` is not allowed).
+    params: Option<(&'a [ParamType], &'a [Value])>,
+    /// Whether the bound statement may be reused with other parameter
+    /// values while the catalogs do not change: false once binding folded
+    /// something that depends on the transaction or on the values.
+    reusable: bool,
 }
 
 /// What a statement may see of its session and database.
@@ -1373,7 +1388,22 @@ impl<'a> Binder<'a> {
             aggs: Vec::new(),
             in_agg: false,
             env: None,
+            params: None,
+            reusable: true,
         }
+    }
+
+    /// Binds `$n` to parameter n of `types`, whose values for this
+    /// execution are `values` (`params::values`).
+    pub fn with_params(mut self, types: &'a [ParamType], values: &'a [Value]) -> Self {
+        self.params = Some((types, values));
+        self
+    }
+
+    /// Whether the last bound statement can be cached and run again with
+    /// other parameter values (`params::instantiate`).
+    pub fn reusable(&self) -> bool {
+        self.reusable
     }
 
     /// Gives queries the session's view of the database.
@@ -1427,6 +1457,7 @@ impl<'a> Binder<'a> {
     /// SHOW TABLES: the names of the user tables (tm_tables without the
     /// system tables), sorted.
     fn bind_show_tables(&mut self) -> Result<Bound> {
+        self.reusable = false;
         let mut names: Vec<String> = self
             .cat
             .tables(self.txn)?
@@ -1443,6 +1474,7 @@ impl<'a> Binder<'a> {
     /// the columns of a system view), in position order. The table is
     /// locked as SELECT locks it, so a concurrent DROP waits.
     fn bind_describe(&mut self, name: &ast::ObjectName) -> Result<Bound> {
+        self.reusable = false;
         let name = object_name(name)?;
         let rows = match sysviews::view(&name, self.cat, self.txn, None)? {
             Some(v) => v
@@ -1613,6 +1645,8 @@ impl<'a> Binder<'a> {
             } if with_hints.is_empty() => {
                 let tname = object_name(name)?;
                 if let Some(v) = sysviews::view(&tname, self.cat, self.txn, self.env)? {
+                    // A snapshot of the system state, taken now.
+                    self.reusable = false;
                     return view_factor(&tname, alias.as_ref(), v);
                 }
                 let table = self.open_table(&tname, LockMode::AccessShare)?;
@@ -1713,7 +1747,16 @@ impl<'a> Binder<'a> {
         let eval = |b: &mut Self, e: Option<&ast::Expr>, what: &str| -> Result<Option<u64>> {
             let Some(e) = e else { return Ok(None) };
             let be = b.bind_expr(e, &Scope::default(), Clause::Limit)?;
-            let x = coerce(be, DataType::Int8, Coercion::Assignment)?;
+            let mut x = coerce(be, DataType::Int8, Coercion::Assignment)?;
+            if let Some((_, values)) = b.params {
+                let mut has_param = false;
+                x.walk(&mut |e| has_param |= matches!(e, Expr::Param(_)));
+                if has_param {
+                    // The plan holds the count itself.
+                    b.reusable = false;
+                    x = params::instantiate_expr(&x, values)?;
+                }
+            }
             match x.eval(&[])? {
                 Value::Null => Ok(None),
                 Value::Int8(n) if n < 0 => Err(err(
@@ -2534,7 +2577,27 @@ impl<'a> Binder<'a> {
                 self.resolve_column(&p, scope)?
             }
             E::Nested(inner) => self.bind_expr(inner, scope, clause)?,
-            E::Value(v) => literal(&v.value, false)?,
+            E::Value(v) => match (&v.value, self.params) {
+                (ast::Value::Placeholder(p), Some((types, _))) => {
+                    let i = params::placeholder_index(p)
+                        .filter(|&n| n <= types.len())
+                        .ok_or_else(|| {
+                            err(
+                                code::UNDEFINED_PARAMETER,
+                                format!("there is no parameter {p}"),
+                            )
+                        })?
+                        - 1;
+                    match types[i].bound_type() {
+                        Some(t) => BExpr::known(Expr::Param(i), t),
+                        None => BExpr {
+                            expr: Expr::Param(i),
+                            ty: Ty::Unknown,
+                        },
+                    }
+                }
+                (v, _) => literal(v, false)?,
+            },
             E::TypedString(ts) => {
                 let ty = data_type(&ts.data_type)?;
                 let s = match &ts.value.value {
@@ -2821,6 +2884,11 @@ impl<'a> Binder<'a> {
     fn bind_function(&mut self, f: &ast::Function, scope: &Scope, clause: Clause) -> Result<BExpr> {
         let name = object_name(&f.name)?;
         if let Some(v) = self.session_function(&name, &f.args) {
+            // The transaction's start and the WAL position change between
+            // executions; the session's user, database and pid do not.
+            if matches!(v, Value::Timestamp(_)) || name == "pg_current_wal_lsn" {
+                self.reusable = false;
+            }
             let ty = match v {
                 Value::Int4(_) => DataType::Int4,
                 Value::Timestamp(_) => DataType::Timestamp,

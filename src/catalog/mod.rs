@@ -1539,6 +1539,13 @@ impl Catalog {
         }
     }
 
+    /// The catalog cache's generation (`None` on a reader node, which has
+    /// no cache). A prepared statement's cached plan is valid while it is
+    /// unchanged.
+    pub fn cache_generation(&self) -> Option<u64> {
+        self.cache.as_ref().map(|c| c.current())
+    }
+
     /// Hits and misses of the shared catalog cache (zero on a reader).
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.as_ref().map(|c| c.stats()).unwrap_or_default()

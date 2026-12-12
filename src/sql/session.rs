@@ -7,6 +7,7 @@
 //! transaction until COMMIT/ROLLBACK; an error puts the block in the failed
 //! state where everything but COMMIT/ROLLBACK is refused (25P02).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -24,6 +25,7 @@ use super::binder::{
 use super::error::{Result, SqlError, code};
 use super::exec::{self, ExecEnv};
 use super::expr::{Expr, is_true};
+use super::params::{self, CachedPlan, ParamType, PlanCache};
 use super::plan::{OutCol, Plan};
 use super::planner;
 use super::settings::{self, Settings};
@@ -301,6 +303,7 @@ impl Database {
             group: None,
             interrupt,
             cancel_key,
+            params: RefCell::new(None),
         }
     }
 
@@ -442,6 +445,16 @@ pub struct Session {
     interrupt: Interrupt,
     /// The secret a cancel request must show (BackendKeyData).
     cancel_key: i32,
+    /// The prepared statement being run by [`Session::run_prepared`].
+    params: RefCell<Option<ParamCtx>>,
+}
+
+/// A prepared statement's execution: its parameters and cached plan.
+#[derive(Debug)]
+struct ParamCtx {
+    types: Vec<ParamType>,
+    raw: Vec<Option<String>>,
+    cache: PlanCache,
 }
 
 /// A random cancel key. /dev/urandom should not fail; if it does, a
@@ -915,6 +928,51 @@ impl Session {
         r
     }
 
+    /// Runs a prepared query or DML statement with the text values `raw`
+    /// of its parameters (`None`: NULL), reusing and refreshing `cache`
+    /// (see [`params`]). Utility statements go through [`Session::run`]
+    /// with the values substituted.
+    pub fn run_prepared(
+        &mut self,
+        stmt: &ast::Statement,
+        types: &[ParamType],
+        raw: Vec<Option<String>>,
+        cache: &mut PlanCache,
+    ) -> Result<QueryResult> {
+        *self.params.borrow_mut() = Some(ParamCtx {
+            types: types.to_vec(),
+            raw,
+            cache: std::mem::take(cache),
+        });
+        let r = self.run(stmt);
+        if let Some(ctx) = self.params.borrow_mut().take() {
+            *cache = ctx.cache;
+        }
+        r
+    }
+
+    /// The result columns of a prepared statement: from its cached plan
+    /// while that is valid, otherwise by binding `probe()` (the statement
+    /// with its parameters substituted) as [`Session::describe`] does.
+    pub fn describe_prepared(
+        &mut self,
+        cache: &PlanCache,
+        probe: impl FnOnce() -> Result<ast::Statement>,
+    ) -> Result<Option<Vec<OutCol>>> {
+        let own_ddl = match &self.state {
+            State::Block(t) | State::Implicit(t) => t.changed_catalog(),
+            State::Failed => true,
+            State::Idle => false,
+        };
+        if !own_ddl
+            && let Some(c) = &cache.entry
+            && self.db.catalog.cache_generation() == Some(c.generation)
+        {
+            return Ok(c.columns().map(<[OutCol]>::to_vec));
+        }
+        self.describe(&probe()?)
+    }
+
     /// Warnings left after the last statement's result: a group's
     /// implicit commit that stopped waiting for a standby.
     pub fn take_warnings(&self) -> Vec<String> {
@@ -1384,12 +1442,65 @@ impl Session {
         match kind {
             Kind::Utility(u) => self.utility(txn, u),
             Kind::Plannable(stmt) => {
-                let bound = Binder::new(&self.db.catalog, txn)
-                    .with_env(self.env_for_binder())
-                    .bind(stmt)?;
+                let ctx = self.params.borrow_mut().take();
+                let bound = match ctx {
+                    None => Binder::new(&self.db.catalog, txn)
+                        .with_env(self.env_for_binder())
+                        .bind(stmt)?,
+                    Some(mut ctx) => {
+                        let r = self.bind_prepared(txn, stmt, &mut ctx);
+                        *self.params.borrow_mut() = Some(ctx);
+                        r?
+                    }
+                };
                 self.execute_bound(txn, bound)
             }
         }
+    }
+
+    /// A prepared statement bound for this execution: its cached form if
+    /// the catalogs have not changed since it was bound (checked after
+    /// retaking the locks binding took, as a DDL advances the generation
+    /// before it releases its locks), otherwise bound again (and cached if
+    /// it can be reused). A transaction that has changed the catalogs
+    /// neither uses nor fills the cache.
+    fn bind_prepared(
+        &self,
+        txn: &mut Transaction,
+        stmt: &ast::Statement,
+        ctx: &mut ParamCtx,
+    ) -> Result<Bound> {
+        let values = params::values(&ctx.types, &ctx.raw)?;
+        let cat = &self.db.catalog;
+        let generation = cat.cache_generation().filter(|_| !txn.changed_catalog());
+        if let (Some(g), Some(c)) = (generation, &ctx.cache.entry)
+            && c.generation == g
+        {
+            for &(rel, mode) in &c.locks {
+                txn.lock_relation(rel, mode)?;
+            }
+            txn.statement_snapshot();
+            if cat.cache_generation() == Some(g) {
+                return params::instantiate(c.bound.clone(), &values);
+            }
+        }
+        ctx.cache.entry = None;
+        txn.record_locks();
+        let mut binder = Binder::new(cat, txn)
+            .with_env(self.env_for_binder())
+            .with_params(&ctx.types, &values);
+        let r = binder.bind(stmt);
+        let reusable = binder.reusable();
+        let locks = txn.recorded_locks();
+        let bound = r?;
+        if reusable && let Some(generation) = generation {
+            ctx.cache.entry = Some(CachedPlan {
+                generation,
+                bound: bound.clone(),
+                locks,
+            });
+        }
+        params::instantiate(bound, &values)
     }
 
     fn utility(&self, txn: &mut Transaction, u: &Utility) -> Result<QueryResult> {

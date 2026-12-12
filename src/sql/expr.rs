@@ -100,6 +100,11 @@ pub enum Expr {
     Const(Value),
     /// Input column by position.
     Column(usize),
+    /// Parameter `$n` of a prepared statement (index n - 1). Replaced by a
+    /// constant before the plan runs (see `params::instantiate`): the value
+    /// of an unspecified-type parameter is text, of a declared one that
+    /// type.
+    Param(usize),
     Neg(Box<Expr>),
     Binary {
         op: BinOp,
@@ -400,6 +405,7 @@ impl Expr {
     pub fn eval(&self, row: &[Value]) -> Result<Value> {
         Ok(match self {
             Expr::Const(v) => v.clone(),
+            Expr::Param(_) => return Err(SqlError::internal("unbound parameter")),
             Expr::Column(i) => row
                 .get(*i)
                 .cloned()
@@ -568,7 +574,7 @@ impl Expr {
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Const(_) | Expr::Column(_) => {}
+            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) => {}
             Expr::Neg(a) | Expr::Not(a) => a.walk(f),
             Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => arg.walk(f),
             Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
@@ -617,7 +623,7 @@ impl Expr {
     pub fn rebuild(&self, f: &mut dyn FnMut(&Expr) -> Result<Expr>) -> Result<Expr> {
         let mut b = |e: &Expr| -> Result<Box<Expr>> { Ok(Box::new(f(e)?)) };
         Ok(match self {
-            Expr::Const(_) | Expr::Column(_) => self.clone(),
+            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) => self.clone(),
             Expr::Neg(a) => Expr::Neg(b(a)?),
             Expr::Not(a) => Expr::Not(b(a)?),
             Expr::IsNull { arg, negated } => Expr::IsNull {

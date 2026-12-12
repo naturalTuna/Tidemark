@@ -1,17 +1,28 @@
-//! Parameters of the extended query protocol (DESIGN r15): `$n` in a
-//! statement is replaced by a literal when the statement is bound. A text
-//! value becomes a string literal, which takes its type from the context
-//! as PostgreSQL's unknown-typed literals do; a parameter whose type the
-//! client declared is cast to that type.
+//! Parameters of the extended query protocol (DESIGN r15).
+//!
+//! A query or DML statement is bound once with `$n` as `Expr::Param` and
+//! the result cached with the prepared statement ([`PlanCache`]); each
+//! execution replaces the parameters by constants ([`instantiate`]) and
+//! plans that, so index choice sees the values (PostgreSQL's custom plan
+//! without the parse and analysis). A value of an unspecified type is text
+//! converted where it is used, as PostgreSQL's unknown-typed literals are;
+//! one of a declared type is converted to that type.
+//!
+//! Other statements (utility commands) get `$n` replaced by a literal
+//! ([`substitute`]).
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast;
 
-use super::binder::parse_expr;
-use super::datum::{format_float8, format_timestamp};
+use super::binder::{Bound, parse_expr};
+use super::datum::{format_float8, format_timestamp, parse_value};
 use super::error::{Result, SqlError, code};
-use crate::types::{DataType, Numeric};
+use super::expr::{Expr, cast};
+use super::plan::OutCol;
+use crate::lock::LockMode;
+use crate::storage::backend::RelFileId;
+use crate::types::{DataType, Numeric, Value};
 
 /// A parameter's declared type (from Parse), as far as it maps to ours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +51,11 @@ impl ParamType {
             1700 => ParamType::Known(DataType::Numeric(None)),
             _ => ParamType::Unknown,
         }
+    }
+
+    /// The type of the parameter's value (`None`: unknown, text).
+    pub fn bound_type(self) -> Option<DataType> {
+        self.cast_to()
     }
 
     /// The type the value is cast to, if any.
@@ -82,7 +98,7 @@ pub fn param_count(stmt: &ast::Statement) -> Result<usize> {
 }
 
 /// `$3` → 3.
-fn placeholder_index(p: &str) -> Option<usize> {
+pub(super) fn placeholder_index(p: &str) -> Option<usize> {
     p.strip_prefix('$')?.parse().ok().filter(|&n| n > 0)
 }
 
@@ -177,6 +193,96 @@ pub fn substitute(
     match err {
         Some(e) => Err(e),
         None => Ok(out),
+    }
+}
+
+/// The values of one execution from the text of a Bind (`None`: NULL):
+/// text for an unspecified type, otherwise the declared type.
+pub fn values(types: &[ParamType], raw: &[Option<String>]) -> Result<Vec<Value>> {
+    raw.iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            None => Ok(Value::Null),
+            Some(s) => {
+                let ty = types.get(i).copied().unwrap_or(ParamType::Unknown);
+                parse_value(ty.cast_to().unwrap_or(DataType::Text), s)
+            }
+        })
+        .collect()
+}
+
+fn value(values: &[Value], i: usize) -> Result<Value> {
+    values.get(i).cloned().ok_or_else(|| {
+        SqlError::new(
+            code::UNDEFINED_PARAMETER,
+            format!("there is no parameter ${}", i + 1),
+        )
+    })
+}
+
+/// `e` with each parameter replaced by its value, and a conversion of a
+/// parameter applied to the value (so the planner sees `column = constant`).
+pub fn instantiate_expr(e: &Expr, values: &[Value]) -> Result<Expr> {
+    match e {
+        Expr::Param(i) => Ok(Expr::Const(value(values, *i)?)),
+        Expr::Cast { arg, to, mode } if matches!(**arg, Expr::Param(_)) => {
+            let Expr::Param(i) = **arg else {
+                return Err(SqlError::internal("parameter cast"));
+            };
+            Ok(Expr::Const(cast(value(values, i)?, *to, *mode)?))
+        }
+        e => e.rebuild(&mut |c| instantiate_expr(c, values)),
+    }
+}
+
+/// `bound` (from a binder with parameters) with the parameters replaced by
+/// `values`.
+pub fn instantiate(mut bound: Bound, values: &[Value]) -> Result<Bound> {
+    let mut f = |e: &mut Expr| -> Result<()> {
+        *e = instantiate_expr(e, values)?;
+        Ok(())
+    };
+    match &mut bound {
+        Bound::Query { plan, .. } => plan.for_each_expr(&mut f)?,
+        Bound::Insert { source, .. } => source.for_each_expr(&mut f)?,
+        Bound::Update {
+            scan, assignments, ..
+        } => {
+            scan.for_each_expr(&mut f)?;
+            for (_, e) in assignments {
+                f(e)?;
+            }
+        }
+        Bound::Delete { scan, .. } => scan.for_each_expr(&mut f)?,
+    }
+    Ok(bound)
+}
+
+/// A prepared statement's bound form, kept between executions while the
+/// catalogs do not change (empty until the first execution, or when the
+/// statement cannot be reused).
+#[derive(Debug, Default)]
+pub struct PlanCache {
+    pub(super) entry: Option<CachedPlan>,
+}
+
+#[derive(Debug)]
+pub(super) struct CachedPlan {
+    /// The catalog cache generation read before binding.
+    pub generation: u64,
+    /// Bound with `Expr::Param` for the parameters.
+    pub bound: Bound,
+    /// The relation locks binding took, retaken before each execution.
+    pub locks: Vec<(RelFileId, LockMode)>,
+}
+
+impl CachedPlan {
+    /// The result columns (`None`: the statement returns no rows).
+    pub fn columns(&self) -> Option<&[OutCol]> {
+        match &self.bound {
+            Bound::Query { columns, .. } => Some(columns),
+            _ => None,
+        }
     }
 }
 

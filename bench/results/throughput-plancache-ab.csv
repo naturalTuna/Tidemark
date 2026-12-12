@@ -1,0 +1,9 @@
+build,round,system,scale,script,mode,clients,tps,latency_ms,failed,load_s
+base,1,tidemark,1,select,prepared,1,4184.701806,0.239,0,2.587810024
+base,1,tidemark,1,select,prepared,4,20012.485045,0.200,0,2.587810024
+base,2,tidemark,1,select,prepared,1,4934.740464,0.203,0,2.737710453
+base,2,tidemark,1,select,prepared,4,28670.868730,0.140,0,2.737710453
+new,1,tidemark,1,select,prepared,1,5706.692971,0.175,0,2.862557444
+new,1,tidemark,1,select,prepared,4,27895.825241,0.143,0,2.862557444
+new,2,tidemark,1,select,prepared,1,7801.420935,0.128,0,2.572095806
+new,2,tidemark,1,select,prepared,4,25874.868979,0.155,0,2.572095806

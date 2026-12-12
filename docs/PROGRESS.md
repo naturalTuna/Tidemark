@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-12 (30번 완료)
+마지막 갱신: 2026-12-12 (30번 완료, 원인 미확인 문제와 다음 순서 정리)
 
 ## 진행률
 
@@ -18,12 +18,12 @@
 
 ## 다음에 이어서 할 일 (재개 지점)
 
-작업 트리는 깨끗하고 모든 작업이 커밋되어 origin/main에 올라가 있다(2026-12-11, 28번까지; VM을 내리기 전 정리). 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`의 "새 VM 준비": git, gcc, rustup stable, rustfmt·clippy, `rustup target add x86_64-unknown-linux-musl`, sqllogictest와 psql 테스트용 PG 18은 `~/pg18`).
+작업 트리는 깨끗하고 모든 작업이 커밋되어 origin/main에 올라가 있다(2026-12-12, 30번까지; VM을 내리기 전 정리). 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`의 "새 VM 준비": git, gcc, rustup stable, rustfmt·clippy, `rustup target add x86_64-unknown-linux-musl`, sqllogictest와 psql 테스트용 PG 18은 `~/pg18`).
 
 **새 VM에서 재개 순서**
 1. SETUP.md "새 VM 준비"대로 환경을 만들고 `git clone` 후 `make check`(네 가지 완료 조건)가 통과하는지 본다.
 2. 실제 psql 테스트: PG 18을 SETUP.md대로 `~/pg18`에 빌드한 뒤 `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
-3. 30번(카탈로그 캐시 + 계획 재사용) 완료. 다음은 정해지지 않음: docs/BENCHMARK.md 요약의 개선 순서 2번(페이지 접근 시 pruning)이 추천. 벤치마크를 다시 돌리려면 `bench/README.md`(make native 후 `bench/throughput.sh` 등, 한 번에 하나씩).
+3. 30번(카탈로그 캐시 + 계획 재사용) 완료. 다음은 아래 "원인 미확인 문제와 다음 순서"의 추천 순서(간헐 테스트 실패 → TPC-B 동시성 프로파일링 → 페이지 접근 시 pruning)를 사용자가 확정하면 시작한다. 벤치마크를 다시 돌리려면 `bench/README.md`(make native 후 `bench/throughput.sh` 등, 한 번에 하나씩).
 4. DESIGN 반영 대기(사용자 지시가 있으면 r34로): docs/notes.md의 26번(카탈로그 뷰), 27번(문장 취소; r15의 CancelRequest·statement_timeout 문구와 r24의 "문장 취소가 없으므로" 문구 수정 포함), 28번(패키징), 29번(now() 함수). 결정 필요: musl 정적 빌드가 동시 조회에서 최대 5배 느림 → `make` 기본을 native로 바꿀지(추천) 등 (docs/notes.md "Comparison benchmarks").
 
 0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → 29 비교 벤치마크(완료). **다음은 정해지지 않음**: docs/BENCHMARK.md 요약의 개선 순서 제안(카탈로그 캐시·계획 재사용, 페이지 접근 시 pruning, TPC-B 동시성 분석, 정적 빌드 할당기) 중에서 사용자가 고른다. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
@@ -35,6 +35,32 @@
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
    2026-12-12 30번 마무리 중 전체 `cargo test` 3회 중 2회에서 `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 "no promotion"(20초 안에 승격 없음)으로 실패했다(단독 5회와 나머지 전체 실행은 통과, 측정 직후 VM이 3시간 멈췄던 뒤). witness가 닫힌 연결을 후보에서 빼는 시점이 부하에 따라 늦어지는 것으로 추정; 원인은 확인하지 않았다.
 6. 원격 저장: origin은 GitHub(SSH). 커밋과 push는 사용자가 요청할 때 세션에서 하거나, 사용자가 `git push origin main`으로 올린다. `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
+## 원인 미확인 문제와 다음 순서 (2026-12-12 정리)
+
+원인을 모른 채 느리거나 실패하는 것:
+
+| # | 증상 | 수치·상황 | 추정 (확인 안 됨) |
+|---|---|---|---|
+| 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | lock manager 전역 mutex 하나 + condvar 전부 깨우기. INSERT만은 8 클라이언트까지 늘어 그룹 커밋은 아님 |
+| 2 | scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 모름. 측정 1회라 다시 재서 확인부터 |
+| 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
+| 4 | 간헐 테스트 실패 | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
+| 5 | 측정 중 VM이 3시간 멈춤 | 30번 재측정 중. 4번 실패가 그 직후 | 모름 (VM/호스트 쪽일 수 있음) |
+| 6 | 수동 승격 약 1초 (PG 0.15초) | 후보: promote 파일 100ms 폴링, restartpoint, timeline 생성 | 단계별 시간 미측정 |
+| 7 | 같은 작업의 WAL이 PG보다 13~40% 많음 | | 64비트 xid 헤더, HOT 없어 갱신마다 인덱스 레코드 |
+
+확인하지 않은 정합성 의심: reader에서 CREATE INDEX가 죽은 버전을 빠뜨릴 수 있음(indcheckxmin 없음), 종료 체크포인트 뒤 running-xacts 기록.
+원인을 아는 것(참고): 갱신이 한 행에 몰리면 느려짐(scale 1 TPC-B 약 3배) — HOT·페이지 접근 시 pruning 없음.
+
+다음 순서 (추천, 사용자 확정 전):
+1. 간헐 테스트 실패(4) 수정 — 작고, 완료 조건의 신뢰가 걸림.
+2. TPC-B 동시성 프로파일링(1) — perf로 잠금 대기 확인. 결과에 따라 lock manager 분할이 3보다 앞설 수 있음.
+3. 페이지 접근 시 pruning, 이어서 HOT 갱신.
+4. 문서: 26~30번 DESIGN r34 반영(사용자 지시 필요), CLAUDE.md 현재 단계 갱신.
+5. 그 뒤 후보: COPY, 서브쿼리/CTE/EXPLAIN, savepoint, SSL, pg_rewind.
+
+상용 DB와 비교한 장단점과 강점은 docs/BENCHMARK.md 끝 "상용 DB와 비교: 강점과 약점".
 
 ## 완료: 30번 (카탈로그 캐시 + 계획 재사용)
 

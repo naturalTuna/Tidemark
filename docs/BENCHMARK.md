@@ -135,3 +135,23 @@ TPC-B 유사:
   2. 페이지 접근 시 pruning(HOT는 그다음)
   3. TPC-B 동시성 원인 분석(프로파일링)
   4. 정적 빌드의 할당기
+
+## 상용 DB와 비교: 강점과 약점 (2026-12-12 정리)
+
+강점 (어필할 점):
+1. **HA 내장 + fencing 보장 자동 전환.** witness·lease·epoch로 split-brain을 막고, 외부 도구 없이 lease 2초에서 약 3초에 쓰기 재개(3절). PG는 Patroni+etcd 필요. 가장 가까운 상용 기능은 Oracle Data Guard Fast-Start Failover(observer). 가장 큰 차별점.
+2. **공유 스토리지 위 다중 reader.** writer 1 + reader N, WAL 인덱스와 지연 재생, reader 승격까지(19~22번). Aurora·AlloyDB·Neon 계열 구조로, 오픈소스 PG에는 없다.
+3. **64비트 xid: wraparound와 강제 freeze 없음.** PG 운영의 고질적 장애 원인을 설계에서 제거(DESIGN 근거).
+4. **PG 와이어 프로토콜 호환.** psql·JDBC·pgbench가 그대로 붙고 SCRAM 인증 지원. 도입 장벽이 낮다.
+5. **정합성·복구는 PG와 같은 수준.** kill -9 뒤 복구 3~4초, 크래시·전환 뒤 커밋 유실 0, 잔액 일치(2절).
+6. **단일 클라이언트 커밋 지연은 PG보다 낫다.** O_DIRECT WAL + 커밋당 fsync 하나, INSERT 1 클라이언트 1.8배. OS 캐시를 쓰지 않아 메모리 사용이 예측 가능.
+7. **Rust 약 5.4만 줄에 MVCC·WAL·복제·HA·공유 스토리지.** 메모리 안전, 동기 I/O, 바이너리 하나 배포. 커밋 186개, 테스트 552개 (2026-12-12). 끝까지 읽을 수 있는 구조라 학습·연구 가치가 크다.
+
+약점:
+- 처리량: 갱신 중심 부하에서 PG의 30~60%(HOT·pruning 없음, 동시 갱신이 늘지 않음). 점 조회는 PG의 57~105%.
+- SQL 범위: 서브쿼리, CTE, 윈도 함수, UNION, RIGHT/FULL JOIN, RETURNING, EXPLAIN, savepoint, COPY 없음.
+- 저장 엔진: TOAST 없음(행은 한 페이지 이내), 통계 없는 규칙 기반 플래너, 결과를 문장 단위로 모두 모음, CLOG 잘라내기 없음.
+- 운영: SSL·pg_rewind·복제 슬롯 없음, 통계는 재시작하면 사라짐, 수동 승격은 PG보다 약 6배 느림.
+- 생태계·검증: 운영 이력, 도구, 확장, 지원 없음. 상용 DB와의 가장 큰 차이.
+
+한 줄 포지셔닝: "PG 드라이버 그대로, Patroni 없이 바이너리 하나로 fencing 보장 자동 전환(약 3초)과 Aurora식 공유 스토리지 읽기 확장, xid wraparound 없는 DB." 처리량 경쟁보다 운영 단순성과 HA 구조로 어필하고, 3절의 RTO 표와 2절의 복구 정합성이 근거다.

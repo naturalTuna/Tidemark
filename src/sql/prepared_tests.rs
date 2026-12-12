@@ -114,9 +114,6 @@ fn statements_that_depend_on_the_execution_are_not_cached() {
     assert_eq!(run(&mut s, &mut lim, &[Some("1")]), rows(&[&["1"]]));
     assert!(lim.cache.entry.is_none());
     assert_eq!(run(&mut s, &mut lim, &[Some("2")]), rows(&[&["1"], &["2"]]));
-    let mut now = prepare("SELECT now() > $1", &[1114]);
-    run(&mut s, &mut now, &[Some("2000-01-01 00:00:00")]);
-    assert!(now.cache.entry.is_none());
     let mut view = prepare("SELECT count(*) FROM pg_stat_activity WHERE pid > $1", &[0]);
     run(&mut s, &mut view, &[Some("0")]);
     assert!(view.cache.entry.is_none());
@@ -186,4 +183,40 @@ fn cached_statements_take_their_locks() {
         h.join().unwrap()
     });
     assert_eq!(r.unwrap_err().code, code::UNDEFINED_TABLE);
+}
+
+#[test]
+fn cached_statements_take_each_transactions_start() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE h (n int, t timestamp)");
+    let mut ins = prepare("INSERT INTO h VALUES ($1, CURRENT_TIMESTAMP)", &[0]);
+    let mut now = prepare(
+        "SELECT now() = transaction_timestamp(), now() > $1",
+        &[1114],
+    );
+    assert_eq!(
+        run(&mut s, &mut now, &[Some("2000-01-01 00:00:00")]),
+        rows(&[&["t", "t"]])
+    );
+    assert!(now.cache.entry.is_some());
+    run(&mut s, &mut ins, &[Some("1")]);
+    assert!(ins.cache.entry.is_some());
+    std::thread::sleep(Duration::from_millis(5));
+    run(&mut s, &mut ins, &[Some("2")]);
+
+    // Each implicit transaction stored its own start.
+    let t = q(&mut s, "SELECT t FROM h ORDER BY n");
+    assert_eq!(t.len(), 2);
+    assert_ne!(t[0], t[1]);
+    // Within one transaction, every execution gets the same start.
+    ok(&mut s, "BEGIN");
+    run(&mut s, &mut ins, &[Some("3")]);
+    std::thread::sleep(Duration::from_millis(5));
+    run(&mut s, &mut ins, &[Some("4")]);
+    assert_eq!(
+        q(&mut s, "SELECT count(*) FROM h WHERE t = now()"),
+        rows(&[&["2"]])
+    );
+    ok(&mut s, "COMMIT");
 }

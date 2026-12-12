@@ -22,7 +22,7 @@ use super::expr::{Expr, cast};
 use super::plan::OutCol;
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
-use crate::types::{DataType, Numeric, Value};
+use crate::types::{DataType, Numeric, TimestampMicros, Value};
 
 /// A parameter's declared type (from Parse), as far as it maps to ours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,24 +222,25 @@ fn value(values: &[Value], i: usize) -> Result<Value> {
 
 /// `e` with each parameter replaced by its value, and a conversion of a
 /// parameter applied to the value (so the planner sees `column = constant`).
-pub fn instantiate_expr(e: &Expr, values: &[Value]) -> Result<Expr> {
+pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Result<Expr> {
     match e {
         Expr::Param(i) => Ok(Expr::Const(value(values, *i)?)),
+        Expr::TxnStart => Ok(Expr::Const(Value::Timestamp(now))),
         Expr::Cast { arg, to, mode } if matches!(**arg, Expr::Param(_)) => {
             let Expr::Param(i) = **arg else {
                 return Err(SqlError::internal("parameter cast"));
             };
             Ok(Expr::Const(cast(value(values, i)?, *to, *mode)?))
         }
-        e => e.rebuild(&mut |c| instantiate_expr(c, values)),
+        e => e.rebuild(&mut |c| instantiate_expr(c, values, now)),
     }
 }
 
 /// `bound` (from a binder with parameters) with the parameters replaced by
-/// `values`.
-pub fn instantiate(mut bound: Bound, values: &[Value]) -> Result<Bound> {
+/// `values` and the transaction's start by `now`.
+pub fn instantiate(mut bound: Bound, values: &[Value], now: TimestampMicros) -> Result<Bound> {
     let mut f = |e: &mut Expr| -> Result<()> {
-        *e = instantiate_expr(e, values)?;
+        *e = instantiate_expr(e, values, now)?;
         Ok(())
     };
     match &mut bound {

@@ -196,11 +196,13 @@ r10's "no catalog cache".
   Input errors now come from Execute (they did before too: binding ran at
   Execute), not from Bind as in PostgreSQL.
 - Not cached (bound again each time, as before): LIMIT/OFFSET with a
-  parameter (the plan holds the count), now()/CURRENT_TIMESTAMP and
-  pg_current_wal_lsn() (folded to constants at bind), system views and
-  SHOW TABLES/DESCRIBE (rows computed at bind), reader nodes (no
-  generation). pgbench's TPC-B is therefore not helped (CURRENT_TIMESTAMP
-  in its INSERT); a runtime now() would fix that.
+  parameter (the plan holds the count), pg_current_wal_lsn() (folded to a
+  constant at bind), system views and SHOW TABLES/DESCRIBE (rows computed
+  at bind), reader nodes (no generation).
+- Unit 3: now()/CURRENT_TIMESTAMP and synonyms in a prepared statement
+  bind to `Expr::TxnStart`, replaced by the transaction's start at each
+  instantiation like a parameter, so pgbench's TPC-B (CURRENT_TIMESTAMP
+  in its INSERT) is cached too. Simple queries still fold it at bind.
 - Describe of a prepared statement or portal answers from the cache while
   its generation holds (libpq sends Describe portal with every
   PQexecPrepared); otherwise it binds a probe as before.

@@ -1750,11 +1750,11 @@ impl<'a> Binder<'a> {
             let mut x = coerce(be, DataType::Int8, Coercion::Assignment)?;
             if let Some((_, values)) = b.params {
                 let mut has_param = false;
-                x.walk(&mut |e| has_param |= matches!(e, Expr::Param(_)));
+                x.walk(&mut |e| has_param |= matches!(e, Expr::Param(_) | Expr::TxnStart));
                 if has_param {
                     // The plan holds the count itself.
                     b.reusable = false;
-                    x = params::instantiate_expr(&x, values)?;
+                    x = params::instantiate_expr(&x, values, b.txn.start_time())?;
                 }
             }
             match x.eval(&[])? {
@@ -2885,7 +2885,14 @@ impl<'a> Binder<'a> {
         let name = object_name(&f.name)?;
         if let Some(v) = self.session_function(&name, &f.args) {
             // The transaction's start and the WAL position change between
-            // executions; the session's user, database and pid do not.
+            // executions; the session's user, database and pid do not. A
+            // prepared statement takes the start at each execution.
+            if let Value::Timestamp(_) = v
+                && self.params.is_some()
+            {
+                // Filled in for each execution (params::instantiate).
+                return Ok(BExpr::known(Expr::TxnStart, DataType::Timestamp));
+            }
             if matches!(v, Value::Timestamp(_)) || name == "pg_current_wal_lsn" {
                 self.reusable = false;
             }

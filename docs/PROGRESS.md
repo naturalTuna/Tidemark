@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-12 (30번 단위 2)
+마지막 갱신: 2026-12-12 (30번 완료)
 
 ## 진행률
 
@@ -8,7 +8,7 @@
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
-| 30번(카탈로그 캐시 + 계획 재사용) | 진행 중: 단위 1(공유 카탈로그 캐시), 단위 2(prepared 계획 재사용) 완료, 다음은 측정과 BENCHMARK.md 갱신 |
+| 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -23,7 +23,7 @@
 **새 VM에서 재개 순서**
 1. SETUP.md "새 VM 준비"대로 환경을 만들고 `git clone` 후 `make check`(네 가지 완료 조건)가 통과하는지 본다.
 2. 실제 psql 테스트: PG 18을 SETUP.md대로 `~/pg18`에 빌드한 뒤 `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
-3. 30번(카탈로그 캐시 + 계획 재사용) 진행 중: 아래 "진행 중: 30번"의 남은 단위부터. 벤치마크를 다시 돌리려면 `bench/README.md`(make native 후 `bench/throughput.sh` 등, 한 번에 하나씩).
+3. 30번(카탈로그 캐시 + 계획 재사용) 완료. 다음은 정해지지 않음: docs/BENCHMARK.md 요약의 개선 순서 2번(페이지 접근 시 pruning)이 추천. 벤치마크를 다시 돌리려면 `bench/README.md`(make native 후 `bench/throughput.sh` 등, 한 번에 하나씩).
 4. DESIGN 반영 대기(사용자 지시가 있으면 r34로): docs/notes.md의 26번(카탈로그 뷰), 27번(문장 취소; r15의 CancelRequest·statement_timeout 문구와 r24의 "문장 취소가 없으므로" 문구 수정 포함), 28번(패키징), 29번(now() 함수). 결정 필요: musl 정적 빌드가 동시 조회에서 최대 5배 느림 → `make` 기본을 native로 바꿀지(추천) 등 (docs/notes.md "Comparison benchmarks").
 
 0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → 29 비교 벤치마크(완료). **다음은 정해지지 않음**: docs/BENCHMARK.md 요약의 개선 순서 제안(카탈로그 캐시·계획 재사용, 페이지 접근 시 pruning, TPC-B 동시성 분석, 정적 빌드 할당기) 중에서 사용자가 고른다. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
@@ -33,9 +33,10 @@
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
+   2026-12-12 30번 마무리 중 전체 `cargo test` 3회 중 2회에서 `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 "no promotion"(20초 안에 승격 없음)으로 실패했다(단독 5회와 나머지 전체 실행은 통과, 측정 직후 VM이 3시간 멈췄던 뒤). witness가 닫힌 연결을 후보에서 빼는 시점이 부하에 따라 늦어지는 것으로 추정; 원인은 확인하지 않았다.
 6. 원격 저장: origin은 GitHub(SSH). 커밋과 push는 사용자가 요청할 때 세션에서 하거나, 사용자가 `git push origin main`으로 올린다. `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
 
-## 진행 중: 30번 (카탈로그 캐시 + 계획 재사용)
+## 완료: 30번 (카탈로그 캐시 + 계획 재사용)
 
 docs/BENCHMARK.md 개선 순서의 1번을 추천대로 골랐다. 설계는 docs/notes.md "Catalog cache and plan reuse" (DESIGN 반영 대기: r34 후보, r10의 "캐시 없음" 대체).
 
@@ -44,7 +45,11 @@ docs/BENCHMARK.md 개선 순서의 1번을 추천대로 골랐다. 설계는 doc
 
 - 단위 2 (이 문서와 같은 커밋) sql: prepared 문장의 바인딩 결과 재사용(`params::PlanCache`). 질의·DML은 첫 Execute에서 `$n`을 `Expr::Param`으로 두고 바인딩해 카탈로그 세대, 바인딩 중 잡은 relation 잠금(`Transaction::record_locks`)과 함께 저장한다. 다음 실행은 잠금을 다시 잡고 세대를 확인한 뒤 파라미터를 상수로 바꿔(`params::instantiate`) 매번 최적화한다(PG의 custom plan, 분석 단계는 생략). Describe도 캐시에서 답한다. 캐시하지 않는 것: LIMIT/OFFSET 파라미터, now()류와 pg_current_wal_lsn(), 시스템 뷰, reader 노드. 유틸리티 문장은 예전처럼 리터럴 치환. 효과(점 조회 prepared, scale 1, 10초, 옛/새 바이너리 교대 2회): 1 클라이언트 4,185/4,935 → 5,707/7,801 TPS, 4 클라이언트는 잡음 범위. 테스트: `sql::prepared_tests` 4개(값 바꿔 재사용·타입 규칙·DML, 캐시 안 하는 문장, 다른 세션 DDL 뒤 재바인딩과 자기 DDL, 캐시 경로가 잠금을 기다림).
 
-남은 단위: 측정과 BENCHMARK.md 갱신(PG 대비 다시 측정; TPC-B는 INSERT의 CURRENT_TIMESTAMP 때문에 캐시되지 않으므로 실행 시 now()를 계산하는 Expr을 넣을지 함께 본다).
+- 단위 3 (이 문서와 같은 커밋) sql: prepared 문장의 now()/CURRENT_TIMESTAMP류를 `Expr::TxnStart`로 바인딩해 실행마다 트랜잭션 시작 시각으로 바꾼다(`params::instantiate`). TPC-B의 INSERT도 캐시된다. simple query는 예전처럼 바인딩 시 상수. 테스트 `sql::prepared_tests::cached_statements_take_each_transactions_start`. PG 18 대비 처리량 다시 측정(docs/BENCHMARK.md 5절, `bench/results/throughput-step30.csv`): prepared 점 조회가 PG의 34~50% → 57~105%, TPC-B는 거의 그대로(갱신 몰림과 동시 갱신 확장성이 지배).
+
+남은 단위: 없음. 남은 한계: reader 노드는 캐시 없음, 무효화가 전체 단위(DDL마다 모든 계획 다시 바인딩), 4~8 클라이언트 점 조회가 PG의 57~84%(원인 미확인), scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림(원인 미확인), DESIGN 반영 대기(r34 후보).
+
+같은 날 별도 커밋: MIT 라이선스(`LICENSE`, 저작권자 naturalTuna; Cargo.toml `license`, `make install`/`dist`가 문서 디렉터리에 설치). 바이너리 배포용 의존성 고지문(THIRD_PARTY_LICENSES)은 아직 없다.
 
 ## 완료: 29번 (비교 벤치마크)
 
@@ -122,6 +127,7 @@ docs/BENCHMARK.md 개선 순서의 1번을 추천대로 골랐다. 설계는 doc
 | 2-17 | sync / sync_strict 복제 모드: 커밋의 대기 사본 flush 대기, sync의 강등과 복귀, sync_strict의 차단, pg_stat_replication.sync_state | `7ef33b5` |
 | 2-16 | 수동 전환 + timeline: history 파일, history를 따르는 WAL 읽기·쓰기, `tidemark promote`, 새 timeline을 따라가는 대기 사본, `make-standby` | `8b12619`..`421fe15` |
 | 2-15 | WAL 전송 + 대기 사본 재생(async): 세그먼트 hold와 WAL 바이트 읽기/이어 붙이기, 복제 프레임과 HMAC 상호 인증, WAL sender(주소 검사, max_wal_senders, keepalive/피드백, 연결 중 hold, timeout, 종료 시 남은 WAL), 운영 노드 복제 설정, WAL 수신기(재접속), 대기 사본 모드(control 복구 요청 Standby, 재생 스레드), restartpoint(next_oid/next_xid 포함), `restore --standby`와 대기 사본 기동(57P03 거절), pg_stat_replication, 두 프로세스 통합 테스트 | `0ca92cd`..(이 커밋) |
+| 30 | 카탈로그 캐시 + 계획 재사용: 노드 공유 카탈로그 캐시(세대 번호 무효화), prepared 문장의 바인딩 결과 재사용, 실행마다 now(), PG 대비 다시 측정 | `7f854ec`..(이 커밋) |
 | 29 | 비교 벤치마크: bench/(pgbench 기반 처리량, 크래시 복구, 전환 RTO, musl 대 native), docs/BENCHMARK.md, now()/CURRENT_TIMESTAMP | (이 커밋) |
 | 28 | 패키징: Makefile(musl 정적 바이너리, native, install/uninstall/dist/check), systemd 유닛 예시 | `44214ae` |
 | 27 | 문장 취소: 세션별 Interrupt(취소 플래그, 문장 deadline), 실행기·잠금 대기·CREATE INDEX·VACUUM의 검사 지점, statement_timeout, pg_sleep, CancelRequest(랜덤 키, 상수 시간 비교), pg_cancel_backend, 동기 복제 커밋 대기의 취소(WARNING), 실제 psql Ctrl+C 확인 | `924c282`..`ec8d13c` |

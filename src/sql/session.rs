@@ -1481,7 +1481,7 @@ impl Session {
             }
             txn.statement_snapshot();
             if cat.cache_generation() == Some(g) {
-                return params::instantiate(c.bound.clone(), &values);
+                return params::instantiate(c.bound.clone(), &values, txn.start_time());
             }
         }
         ctx.cache.entry = None;
@@ -1500,7 +1500,7 @@ impl Session {
                 locks,
             });
         }
-        params::instantiate(bound, &values)
+        params::instantiate(bound, &values, txn.start_time())
     }
 
     fn utility(&self, txn: &mut Transaction, u: &Utility) -> Result<QueryResult> {

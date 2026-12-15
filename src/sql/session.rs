@@ -24,7 +24,7 @@ use super::binder::{
     classify, parse_expr,
 };
 use super::copy;
-use super::datum::parse_value;
+use super::datum::{format_value, parse_value};
 use super::error::{Result, SqlError, code};
 use super::exec::{self, ExecEnv};
 use super::explain;
@@ -363,6 +363,7 @@ impl Database {
 /// One boolean row.
 fn bool_result(column: String, v: bool) -> QueryResult {
     QueryResult {
+        copy_out: None,
         columns: vec![OutCol {
             name: column,
             ty: crate::types::DataType::Bool,
@@ -409,11 +410,23 @@ pub struct QueryResult {
     pub notices: Vec<String>,
     /// Reported parameters whose value changed (ParameterStatus).
     pub reports: Vec<(String, String)>,
+    /// COPY TO STDOUT: the data, sent as CopyData messages in place of
+    /// rows.
+    pub copy_out: Option<CopyOut>,
+}
+
+/// The output of COPY TO STDOUT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyOut {
+    pub columns: usize,
+    /// One formatted line per row (a header line first if asked for).
+    pub lines: Vec<Vec<u8>>,
 }
 
 impl QueryResult {
     fn tag(tag: impl Into<String>) -> Self {
         Self {
+            copy_out: None,
             columns: Vec::new(),
             rows: Vec::new(),
             tag: tag.into(),
@@ -744,6 +757,7 @@ impl Session {
                 let iso = txn.as_ref().map(|t| t.isolation());
                 let (n, v) = self.settings.show(name, iso, self.db.max_connections())?;
                 QueryResult {
+                    copy_out: None,
                     columns: vec![OutCol {
                         name: n.to_ascii_lowercase(),
                         ty: crate::types::DataType::Text,
@@ -1343,6 +1357,7 @@ impl Session {
         };
         let row = vec![Value::Text(lsn.to_string()); columns.len()];
         Ok(QueryResult {
+            copy_out: None,
             columns: text_columns(columns),
             rows: vec![row],
             ..QueryResult::tag("SELECT 1")
@@ -1357,6 +1372,7 @@ impl Session {
         let d = Duration::try_from_secs_f64(seconds.max(0.0)).map_or(max, |d| d.min(max));
         self.interrupt.sleep(d)?;
         Ok(QueryResult {
+            copy_out: None,
             columns: text_columns([column]),
             rows: vec![vec![Value::Text(String::new())]],
             ..QueryResult::tag("SELECT 1")
@@ -1427,6 +1443,7 @@ impl Session {
             .map(|(i, _)| Value::Text(all[*i].clone()))
             .collect();
         Ok(QueryResult {
+            copy_out: None,
             columns: text_columns(columns.into_iter().map(|(_, n)| n)),
             rows: vec![row],
             ..QueryResult::tag("SELECT 1")
@@ -1957,7 +1974,7 @@ impl Session {
         };
         let fmt = copy::format(options, legacy_options)?;
         if *to {
-            return Err(SqlError::unsupported("COPY TO"));
+            return self.copy_to(txn, source, target, &fmt);
         }
         let ast::CopySource::Table {
             table_name,
@@ -1969,10 +1986,23 @@ impl Session {
                 "COPY FROM needs a table, not a query",
             ));
         };
-        match target {
-            ast::CopyTarget::Stdin => {}
+        let file;
+        let input = match target {
+            ast::CopyTarget::Stdin => input,
+            ast::CopyTarget::File { filename } => {
+                self.check_copy_file(txn, filename, "from")?;
+                file = FileSource(RefCell::new(std::fs::File::open(filename).map_err(
+                    |e| {
+                        file_error(
+                            &e,
+                            &format!("could not open file \"{filename}\" for reading"),
+                        )
+                    },
+                )?));
+                Some(&file as &dyn CopySource)
+            }
             other => return Err(SqlError::unsupported(format!("COPY FROM {other}"))),
-        }
+        };
         let t = Binder::new(&self.db.catalog, txn)
             .with_env(self.env_for_binder())
             .copy_target(table_name, columns)?;
@@ -2020,6 +2050,101 @@ impl Session {
         Ok(QueryResult::tag(format!("COPY {n}")))
     }
 
+    /// COPY TO STDOUT: the table's rows (the columns named, or all) or
+    /// the query's, formatted. The whole output is built before it is
+    /// sent, as a query's rows are.
+    fn copy_to(
+        &self,
+        txn: &mut Transaction,
+        source: &ast::CopySource,
+        target: &ast::CopyTarget,
+        fmt: &copy::CopyFormat,
+    ) -> Result<QueryResult> {
+        let path = match target {
+            ast::CopyTarget::Stdout => None,
+            ast::CopyTarget::File { filename } => {
+                self.check_copy_file(txn, filename, "to")?;
+                Some(filename)
+            }
+            other => return Err(SqlError::unsupported(format!("COPY TO {other}"))),
+        };
+        let query = match source {
+            ast::CopySource::Table {
+                table_name,
+                columns,
+            } => {
+                let cols = if columns.is_empty() {
+                    "*".to_owned()
+                } else {
+                    columns
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let sql = format!("SELECT {cols} FROM {table_name}");
+                Parser::parse_sql(&PostgreSqlDialect {}, &sql)
+                    .map_err(|e| SqlError::new(code::SYNTAX_ERROR, e.to_string()))?
+                    .pop()
+                    .ok_or_else(|| SqlError::internal("COPY query"))?
+            }
+            ast::CopySource::Query(q) => ast::Statement::Query(q.clone()),
+        };
+        let bound = Binder::new(&self.db.catalog, txn)
+            .with_env(self.env_for_binder())
+            .bind(&query)?;
+        if !matches!(bound, Bound::Query { .. }) {
+            return Err(SqlError::internal("COPY source bound as DML"));
+        }
+        let r = self.execute_bound(txn, bound)?;
+        let mut lines = Vec::with_capacity(r.rows.len() + 1);
+        if fmt.header {
+            let names: Vec<Option<&str>> =
+                r.columns.iter().map(|c| Some(c.name.as_str())).collect();
+            let mut line = Vec::new();
+            copy::write_line(fmt, &names, &mut line);
+            lines.push(line);
+        }
+        for row in &r.rows {
+            self.interrupt.check()?;
+            let text: Vec<Option<String>> = row.iter().map(format_value).collect();
+            let fields: Vec<Option<&str>> = text.iter().map(Option::as_deref).collect();
+            let mut line = Vec::new();
+            copy::write_line(fmt, &fields, &mut line);
+            lines.push(line);
+        }
+        let mut out = QueryResult::tag(format!("COPY {}", r.rows.len()));
+        out.notices = r.notices;
+        match path {
+            None => {
+                out.copy_out = Some(CopyOut {
+                    columns: r.columns.len(),
+                    lines,
+                });
+            }
+            Some(path) => write_copy_file(path, &lines)?,
+        }
+        Ok(out)
+    }
+
+    /// COPY to or from a file of the server: superusers only (PostgreSQL:
+    /// pg_read/write_server_files), absolute paths only.
+    fn check_copy_file(&self, txn: &mut Transaction, path: &str, dir: &str) -> Result<()> {
+        if !self.is_superuser(txn)? {
+            return Err(SqlError::new(
+                code::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied to COPY {dir} a file"),
+            ));
+        }
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(SqlError::new(
+                code::INVALID_NAME,
+                format!("relative path not allowed for COPY {dir} file"),
+            ));
+        }
+        Ok(())
+    }
+
     fn execute_bound(&self, txn: &mut Transaction, bound: Bound) -> Result<QueryResult> {
         if let Bound::Explain {
             inner,
@@ -2049,6 +2174,7 @@ impl Session {
                 .map(|l| vec![Value::Text(l)])
                 .collect();
             return Ok(QueryResult {
+                copy_out: None,
                 tag: "EXPLAIN".to_owned(),
                 columns,
                 rows,
@@ -2060,6 +2186,7 @@ impl Session {
         let outcome = self.run_optimized(txn, &mut bound, None)?;
         Ok(match (bound, outcome) {
             (Bound::Query { columns, .. }, Outcome::Rows(rows)) => QueryResult {
+                copy_out: None,
                 tag: format!("SELECT {}", rows.len()),
                 columns,
                 rows,
@@ -2274,6 +2401,66 @@ impl Session {
 enum Outcome {
     Rows(Vec<exec::Row>),
     Count(u64),
+}
+
+/// COPY FROM a server file: read in pieces as a client's data would come.
+#[derive(Debug)]
+struct FileSource(RefCell<std::fs::File>);
+
+impl CopySource for FileSource {
+    fn start(&self, _columns: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn read(&self) -> Result<Option<bytes::Bytes>> {
+        use std::io::Read;
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = self
+            .0
+            .borrow_mut()
+            .read(&mut buf)
+            .map_err(|e| file_error(&e, "could not read from COPY file"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.truncate(n);
+        Ok(Some(buf.into()))
+    }
+}
+
+/// Writes COPY TO output to the server file `path` (created with mode
+/// 0644, or truncated).
+fn write_copy_file(path: &str, lines: &[Vec<u8>]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let what = format!("could not open file \"{path}\" for writing");
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(path)
+        .map_err(|e| file_error(&e, &what))?;
+    let mut w = std::io::BufWriter::new(f);
+    for l in lines {
+        w.write_all(l)
+            .map_err(|e| file_error(&e, "could not write to COPY file"))?;
+    }
+    w.flush()
+        .map_err(|e| file_error(&e, "could not write to COPY file"))
+}
+
+/// A file error as PostgreSQL reports it: `<what>: <reason>`, 58P01 for
+/// a missing file.
+fn file_error(e: &std::io::Error, what: &str) -> SqlError {
+    let reason = e.to_string();
+    let reason = reason.split(" (os error").next().unwrap_or(&reason);
+    let c = if e.kind() == std::io::ErrorKind::NotFound {
+        code::UNDEFINED_FILE
+    } else {
+        code::IO_ERROR
+    };
+    SqlError::new(c, format!("{what}: {reason}"))
 }
 
 /// The table row of a COPY FROM record read at `line`: its fields in the

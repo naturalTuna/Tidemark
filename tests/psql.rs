@@ -1,6 +1,6 @@
 //! The server with a real psql (libpq): SCRAM-SHA-256 login, simple and
 //! extended protocol, role management, SHOW TABLES/DESCRIBE, COPY FROM
-//! STDIN, cancel (Ctrl-C). Ignored by default: run with the
+//! STDIN and TO STDOUT, cancel (Ctrl-C). Ignored by default: run with the
 //! path of a PostgreSQL 18 psql, e.g.
 //! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
@@ -35,6 +35,7 @@ COPY acct (id, owner) FROM STDIN WITH (FORMAT csv);
 5,dup
 \\.
 SELECT count(*) FROM acct;
+COPY (SELECT id, owner, bal FROM acct ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER);
 ";
 
 /// Runs `script` through psql as `user` with `password`; returns the
@@ -200,7 +201,12 @@ fn psql_session() {
             "acct_bal_check|CHECK (bal >= 0)",
             "acct_pkey|PRIMARY KEY (id)",
             "COPY 2",
-            "4"
+            "4",
+            "id,owner,bal",
+            "1,kim,100",
+            "2,lee,50",
+            "3,park,30",
+            "4,choi,"
         ],
         "stderr: {alice_err}"
     );

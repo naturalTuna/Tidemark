@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use pgwire::messages::cancel::CancelRequest;
-use pgwire::messages::copy::CopyInResponse;
+use pgwire::messages::copy::{CopyData, CopyDone, CopyInResponse, CopyOutResponse};
 use pgwire::messages::data::{
     DataRow, FieldDescription, NoData, ParameterDescription, RowDescription,
 };
@@ -45,7 +45,7 @@ use crate::sql::error::{SqlError, code};
 use crate::sql::params::{self, ParamType, PlanCache};
 use crate::sql::plan::OutCol;
 use crate::sql::settings::SERVER_VERSION;
-use crate::sql::{Database, QueryResult, Session};
+use crate::sql::{CopyOut, Database, QueryResult, Session};
 use crate::types::{DataType, Value};
 
 /// The only SASL mechanism offered (no -PLUS: no TLS to bind to).
@@ -691,6 +691,9 @@ impl Conn {
         for row in &r.rows {
             self.send(B::DataRow(data_row(row, formats)?))?;
         }
+        if let Some(c) = &r.copy_out {
+            self.copy_out(c)?;
+        }
         self.send(B::CommandComplete(CommandComplete::new(r.tag.clone())))?;
         for (n, v) in &r.reports {
             self.send(B::ParameterStatus(ParameterStatus::new(
@@ -699,6 +702,22 @@ impl Conn {
             )))?;
         }
         Ok(())
+    }
+
+    /// The data of a COPY TO STDOUT: CopyOutResponse, a CopyData per
+    /// line, CopyDone (CommandComplete follows).
+    fn copy_out(&mut self, c: &CopyOut) -> Result<()> {
+        let n = i16::try_from(c.columns)
+            .map_err(|_| ConnError::Protocol("too many columns for COPY".into()))?;
+        self.send(B::CopyOutResponse(CopyOutResponse::new(
+            0,
+            n,
+            vec![0; c.columns],
+        )))?;
+        for line in &c.lines {
+            self.send(B::CopyData(CopyData::new(Bytes::copy_from_slice(line))))?;
+        }
+        self.send(B::CopyDone(CopyDone::new()))
     }
 
     fn notice(&mut self, n: &str) -> Result<()> {
@@ -942,6 +961,15 @@ impl Conn {
                     v.clone(),
                 )))
                 .map_err(io_to_sql)?;
+            }
+            if let Some(c) = &r.copy_out {
+                // COPY TO STDOUT runs to the end whatever max_rows says,
+                // as in PostgreSQL.
+                self.copy_out(c).map_err(io_to_sql)?;
+                p.stmt = None;
+                return self
+                    .send(B::CommandComplete(CommandComplete::new(r.tag)))
+                    .map_err(io_to_sql);
             }
             p.pending = Some(Pending {
                 rows: r.rows.into(),

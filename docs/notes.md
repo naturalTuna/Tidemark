@@ -27,7 +27,7 @@ rN once reviewed.
 
 - Scope by unit: 1 `COPY table [(cols)] FROM STDIN` in text and CSV
   formats; 2 `COPY table|(query) TO STDOUT`; 3 server-side files
-  (superuser only). Binary format, `PROGRAM`, `FORCE_QUOTE`/`FORCE_NULL`/
+  (superuser only). All three done 2026-12-16. Binary format, `PROGRAM`, `FORCE_QUOTE`/`FORCE_NULL`/
   `FORCE_NOT_NULL`, `HEADER MATCH`, `ON_ERROR`, and `WHERE` are 0A000.
   `FREEZE` is accepted and has no effect; `ENCODING` accepts UTF8 only.
 - Options are checked as PostgreSQL's ProcessCopyOptions does (defaults:
@@ -59,6 +59,21 @@ rN once reviewed.
   it as the payload), which tests use; a script sending
   `COPY ... FROM STDIN;` and another statement on the next line in one
   Query message would have that statement read as data.
+- COPY TO STDOUT (unit 2): a table (`COPY t [(cols)]`, read as
+  `SELECT cols FROM t`, views included where PG refuses them) or a query
+  `COPY (SELECT ...)`. The output is built whole before it is sent, as a
+  query's rows are (no streaming), one CopyData per line; text escapes as
+  CopyAttributeOutText (`\b \f \n \r \t \v`, backslash, delimiter),
+  CSV quotes a field holding the delimiter, quote, CR/LF, equal to the
+  NULL text, or starting `\.`. HEADER writes the column names. Over the
+  extended protocol Execute's max_rows is ignored (PG likewise).
+- Server files (unit 3): `COPY ... FROM|TO '/abs/path'` for superusers
+  only (PG: pg_read/write_server_files roles; 42501 `permission denied to
+  COPY from a file`). Relative paths are refused both ways (42602; PG
+  reads a relative FROM path against the data directory). TO creates or
+  truncates with mode 0644 and does not fsync (PG likewise). Errors as
+  PG words them: `could not open file "x" for reading: <reason>`, 58P01
+  for a missing file, 58030 otherwise.
 - Errors carry a context (`SqlError::context`, ErrorResponse field W):
   `COPY t, line n, column c: "text"` for input errors, `COPY t, line n`
   otherwise, as PostgreSQL words it.

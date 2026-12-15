@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 0/4 (35번 COPY 진행 중: 단위 1/3, 다음 36번 SSL/TLS) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 1/4 (35번 COPY 완료, 다음 36번 SSL/TLS) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -88,8 +88,11 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    남은 한계(DESIGN r35): 상관 서브쿼리의 semi-join 변환·결과 캐시 없음(바깥 행마다 계획 복사와 실행), 상관 서브쿼리 안의 서브쿼리는 ANALYZE에서 시간 없음, 집계 안의 바깥 컬럼만 읽는 집계는 안쪽 질의의 것(PG와 다름), 재귀 참조의 외부 조인·집계 검사 없음.
    다음 추천: COPY(대량 적재, pg_dump/psql \copy 호환), 이어서 SSL, savepoint, pg_rewind.
 
-11. (진행 중, 2026-12-16) 35번 COPY. 사용자 지시: COPY와 SSL/TLS를 진행하고, 원인 미확인 문제와 기능 한계는 아래 "보류 목록"에 기록만 한다. 설계는 docs/notes.md [COPY](추천대로 정함, DESIGN 반영 대기). 단위 순서: 1 FROM STDIN(text, CSV), 2 TO STDOUT(테이블, 질의), 3 서버 파일(superuser).
-   단위 1(완료, 커밋 대기): `COPY t [(cols)] FROM STDIN`. 옵션 검사는 PG ProcessCopyOptions와 같음(9.0 전 문법 포함), 파싱은 copyfromparse.c(`sql::copy::Reader`, 조각으로 온 입력 버퍼링, `\.` 끝 표시), 행은 INSERT 경로(`Writer::insert`, 빠진 컬럼은 행마다 DEFAULT). 오류 하나면 COPY 전체가 롤백. 프로토콜: 바인딩 뒤 CopyInResponse, `CopySource`(연결)를 `Kind::Copy`에 실어 기존 트랜잭션 처리를 그대로 탐, CopyFail은 57014, 실패 뒤 남은 CopyData는 버림. 오류에 CONTEXT(`SqlError::context`, ErrorResponse W 필드, `COPY t, line n, column c: "..."`). 테스트: `sql::copy` 단위 5개, `sql::copy_tests` 4개, tests/psql.rs에 COPY 성공·중간 실패(CONTEXT 확인)·이후 세션 정상. 같은 날 전체 `cargo test`(2 vCPU)에서 `replication::sender::tests::refusals`가 1회 실패(max_wal_senders 거절): 앞서 거절된 세션의 자리가 스레드 종료 때 비는데 다음 접속이 먼저 옴. 테스트가 자리가 빌 때까지 기다리게 고침(5회 통과). 한계: 행마다 삽입(PG의 1000행 묶음 삽입 없음), binary·PROGRAM·FORCE_*·ON_ERROR·WHERE는 0A000, pg_dump 출력 복원은 COPY 외 문장(SET, ALTER TABLE ONLY 등) 때문에 그대로는 안 됨.
+11. (완료, 2026-12-16) 35번 COPY. 사용자 지시: COPY와 SSL/TLS를 진행하고, 원인 미확인 문제와 기능 한계는 아래 "보류 목록"에 기록만 한다. 설계는 docs/notes.md [COPY](추천대로 정함, DESIGN 반영 대기). 단위 순서: 1 FROM STDIN(text, CSV), 2 TO STDOUT(테이블, 질의), 3 서버 파일(superuser).
+   단위 1(완료, a3d6bf8): `COPY t [(cols)] FROM STDIN`. 옵션 검사는 PG ProcessCopyOptions와 같음(9.0 전 문법 포함), 파싱은 copyfromparse.c(`sql::copy::Reader`, 조각으로 온 입력 버퍼링, `\.` 끝 표시), 행은 INSERT 경로(`Writer::insert`, 빠진 컬럼은 행마다 DEFAULT). 오류 하나면 COPY 전체가 롤백. 프로토콜: 바인딩 뒤 CopyInResponse, `CopySource`(연결)를 `Kind::Copy`에 실어 기존 트랜잭션 처리를 그대로 탐, CopyFail은 57014, 실패 뒤 남은 CopyData는 버림. 오류에 CONTEXT(`SqlError::context`, ErrorResponse W 필드, `COPY t, line n, column c: "..."`). 테스트: `sql::copy` 단위 5개, `sql::copy_tests` 4개, tests/psql.rs에 COPY 성공·중간 실패(CONTEXT 확인)·이후 세션 정상. 같은 날 전체 `cargo test`(2 vCPU)에서 `replication::sender::tests::refusals`가 1회 실패(max_wal_senders 거절): 앞서 거절된 세션의 자리가 스레드 종료 때 비는데 다음 접속이 먼저 옴. 테스트가 자리가 빌 때까지 기다리게 고침(5회 통과). 한계: 행마다 삽입(PG의 1000행 묶음 삽입 없음), binary·PROGRAM·FORCE_*·ON_ERROR·WHERE는 0A000, pg_dump 출력 복원은 COPY 외 문장(SET, ALTER TABLE ONLY 등) 때문에 그대로는 안 됨.
+   단위 2(완료): `COPY t [(cols)] | (질의) TO STDOUT`, text/CSV, HEADER. 결과를 다 만든 뒤 보냄(`QueryResult::copy_out`, 줄마다 CopyData), 확장 프로토콜은 max_rows 무시(PG와 같음). 테스트 `copy_to_stdout_from_tables_and_queries`(COPY TO 출력을 COPY FROM으로 되읽는 왕복 포함), psql 스크립트에 COPY (SELECT ...) TO STDOUT CSV HEADER. psql `\copy` 파일 양방향과 `COPY ... \bind \g`는 수동 확인.
+   단위 3(완료): 서버 파일 `COPY ... FROM|TO '/절대경로'`, superuser만(42501), 상대 경로 거절(42602), 없는 파일 58P01. 테스트 `copy_with_server_files_needs_a_superuser`.
+   다음: 36번 SSL/TLS(rustls). COPY 처리량(COPY 대 INSERT, PG 대비)은 아직 안 쟀다.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

@@ -161,7 +161,7 @@ fn copy_from_inside_a_block_and_unsupported_forms() {
 
     let e = fails(&mut s, "COPY t (nope) FROM STDIN");
     assert_eq!(e.code, code::UNDEFINED_COLUMN);
-    let e = fails(&mut s, "COPY t FROM '/tmp/x'");
+    let e = fails(&mut s, "COPY t FROM PROGRAM 'cat'");
     assert_eq!(e.code, code::FEATURE_NOT_SUPPORTED);
     let e = fails(&mut s, "COPY t FROM STDIN WITH (FORMAT binary)");
     assert_eq!(e.code, code::FEATURE_NOT_SUPPORTED);
@@ -170,4 +170,119 @@ fn copy_from_inside_a_block_and_unsupported_forms() {
     assert_eq!(e.code, code::FEATURE_NOT_SUPPORTED);
     let e = fails(&mut s, "COPY sys_class FROM STDIN;\n\\.\n");
     assert_eq!(e.code, code::INSUFFICIENT_PRIVILEGE);
+}
+
+fn copy_out(s: &mut Session, sql: &str) -> (String, String) {
+    let r = s
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .pop()
+        .unwrap();
+    let c = r.copy_out.expect("COPY output");
+    let text = c.lines.concat();
+    (r.tag, String::from_utf8(text).unwrap())
+}
+
+#[test]
+fn copy_to_stdout_from_tables_and_queries() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (id int, name text, x numeric)");
+    ok(
+        &mut s,
+        "INSERT INTO t VALUES (1, 'a\tb', 1.50), (2, NULL, NULL), (3, 'q\"x,y', 0)",
+    );
+    assert_eq!(
+        copy_out(&mut s, "COPY t TO STDOUT"),
+        (
+            "COPY 3".to_owned(),
+            "1\ta\\tb\t1.50\n2\t\\N\t\\N\n3\tq\"x,y\t0\n".to_owned()
+        )
+    );
+    assert_eq!(
+        copy_out(
+            &mut s,
+            "COPY public.t (name, id) TO STDOUT WITH (FORMAT csv, HEADER)"
+        )
+        .1,
+        "name,id\na\tb,1\n,2\n\"q\"\"x,y\",3\n"
+    );
+    assert_eq!(
+        copy_out(
+            &mut s,
+            "COPY (SELECT id * 10 AS ten FROM t WHERE id > 1 ORDER BY id DESC) TO STDOUT"
+        ),
+        ("COPY 2".to_owned(), "30\n20\n".to_owned())
+    );
+
+    // What COPY TO writes, COPY FROM reads back.
+    ok(&mut s, "CREATE TABLE u (id int, name text, x numeric)");
+    for format in ["text", "csv"] {
+        ok(&mut s, "DELETE FROM u");
+        let (_, data) = copy_out(&mut s, &format!("COPY t TO STDOUT (FORMAT {format})"));
+        assert_eq!(
+            ok(
+                &mut s,
+                &format!("COPY u FROM STDIN (FORMAT {format});\n{data}\\.\n")
+            ),
+            "COPY 3"
+        );
+        assert_eq!(
+            q(&mut s, "SELECT * FROM u ORDER BY id"),
+            q(&mut s, "SELECT * FROM t ORDER BY id")
+        );
+    }
+
+    assert_eq!(
+        fails(&mut s, "COPY nope TO STDOUT").code,
+        code::UNDEFINED_TABLE
+    );
+    assert_eq!(
+        fails(&mut s, "COPY t (nope) TO STDOUT").code,
+        code::UNDEFINED_COLUMN
+    );
+}
+
+#[test]
+fn copy_with_server_files_needs_a_superuser() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.csv");
+    let p = path.display();
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (id int, name text)");
+    ok(&mut s, "INSERT INTO t VALUES (1, 'one'), (2, NULL)");
+    assert_eq!(ok(&mut s, &format!("COPY t TO '{p}' CSV HEADER")), "COPY 2");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "id,name\n1,one\n2,\n"
+    );
+    assert_eq!(
+        ok(&mut s, &format!("COPY t FROM '{p}' CSV HEADER")),
+        "COPY 2"
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), rows(&[&["4"]]));
+
+    let missing = dir.path().join("none");
+    let e = fails(&mut s, &format!("COPY t FROM '{}'", missing.display()));
+    assert_eq!(e.code, code::UNDEFINED_FILE);
+    assert!(
+        e.message
+            .ends_with("for reading: No such file or directory"),
+        "{}",
+        e.message
+    );
+    assert_eq!(
+        fails(&mut s, "COPY t TO 'rel.txt'").code,
+        code::INVALID_NAME
+    );
+
+    ok(&mut s, "CREATE USER bob");
+    let mut bob = db.session();
+    bob.set_identity("bob", "tidemark");
+    for sql in [format!("COPY t TO '{p}'"), format!("COPY t FROM '{p}'")] {
+        assert_eq!(fails(&mut bob, &sql).code, code::INSUFFICIENT_PRIVILEGE);
+    }
+    // STDIN and STDOUT need no privilege.
+    assert_eq!(ok(&mut bob, "COPY t FROM STDIN;\n5\tfive\n\\.\n"), "COPY 1");
 }

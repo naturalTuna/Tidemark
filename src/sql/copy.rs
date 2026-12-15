@@ -1,5 +1,5 @@
-//! COPY data formats: PostgreSQL's text and CSV formats (copyfromparse.c).
-//! The binary format is not supported.
+//! COPY data formats: PostgreSQL's text and CSV formats (copyfromparse.c,
+//! copyto.c). The binary format is not supported.
 //!
 //! [`Reader`] splits the input of COPY FROM into records and fields. Input
 //! arrives in chunks that need not end at a record boundary (CopyData
@@ -421,6 +421,66 @@ impl Reader {
     }
 }
 
+/// Appends one output line for `fields` (`None`: NULL), as COPY TO
+/// writes it (CopyOneRowTo).
+pub fn write_line(fmt: &CopyFormat, fields: &[Option<&str>], out: &mut Vec<u8>) {
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(fmt.delimiter);
+        }
+        match field {
+            None => out.extend_from_slice(fmt.null.as_bytes()),
+            Some(v) if fmt.csv => write_csv(fmt, v, out),
+            Some(v) => write_text(fmt, v, out),
+        }
+    }
+    out.push(b'\n');
+}
+
+/// CopyAttributeOutText: backslash escapes for the bytes that would read
+/// back differently.
+fn write_text(fmt: &CopyFormat, v: &str, out: &mut Vec<u8>) {
+    for &b in v.as_bytes() {
+        match b {
+            8 => out.extend_from_slice(b"\\b"),
+            12 => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            11 => out.extend_from_slice(b"\\v"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            _ if b == fmt.delimiter => {
+                out.push(b'\\');
+                out.push(b);
+            }
+            _ => out.push(b),
+        }
+    }
+}
+
+/// CopyAttributeOutCSV: quoted when it holds the delimiter, the quote, a
+/// newline or carriage return, equals the NULL text, or starts the
+/// end-of-data marker `\.`; quotes and escapes inside are escaped.
+fn write_csv(fmt: &CopyFormat, v: &str, out: &mut Vec<u8>) {
+    let b = v.as_bytes();
+    let quote = v == fmt.null
+        || v.starts_with("\\.")
+        || b.iter()
+            .any(|&c| c == fmt.delimiter || c == fmt.quote || c == b'\n' || c == b'\r');
+    if !quote {
+        out.extend_from_slice(b);
+        return;
+    }
+    out.push(fmt.quote);
+    for &c in b {
+        if c == fmt.quote || c == fmt.escape {
+            out.push(fmt.escape);
+        }
+        out.push(c);
+    }
+    out.push(fmt.quote);
+}
+
 /// A text-format field from its raw bytes and de-escaped bytes `out`
 /// (taken). NULL is recognized on the raw bytes, as in PostgreSQL.
 fn text_field(raw: &[u8], null: &[u8], out: &mut Vec<u8>) -> Result<Option<String>> {
@@ -578,6 +638,51 @@ mod tests {
         assert_eq!(
             read_all(e, &[b"\"a\\\"b\",NULL,\"NULL\"\n"]).unwrap(),
             vec![vec![s("a\"b"), None, s("NULL")]]
+        );
+    }
+
+    #[test]
+    fn output_reads_back() {
+        let line = |f: &CopyFormat, fields: &[Option<&str>]| {
+            let mut out = Vec::new();
+            write_line(f, fields, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let text = fmt_of("COPY t TO STDOUT").unwrap();
+        let fields = [Some("a\tb\\c\nd"), None, Some(""), Some("\\N")];
+        let l = line(&text, &fields);
+        assert_eq!(l, "a\\tb\\\\c\\nd\t\\N\t\t\\\\N\n");
+        let back = read_all(text, &[l.as_bytes()]).unwrap();
+        assert_eq!(
+            back,
+            vec![
+                fields
+                    .iter()
+                    .map(|f| f.map(str::to_owned))
+                    .collect::<Vec<_>>()
+            ]
+        );
+
+        let csv = fmt_of("COPY t TO STDOUT CSV").unwrap();
+        let fields = [
+            Some("x,y"),
+            Some("say \"hi\""),
+            None,
+            Some(""),
+            Some("\\."),
+            Some("plain"),
+        ];
+        let l = line(&csv, &fields);
+        assert_eq!(l, "\"x,y\",\"say \"\"hi\"\"\",,\"\",\"\\.\",plain\n");
+        let back = read_all(csv, &[l.as_bytes()]).unwrap();
+        assert_eq!(
+            back,
+            vec![
+                fields
+                    .iter()
+                    .map(|f| f.map(str::to_owned))
+                    .collect::<Vec<_>>()
+            ]
         );
     }
 

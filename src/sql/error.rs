@@ -76,6 +76,8 @@ pub mod code {
     pub const INVALID_BINARY_REPRESENTATION: &str = "22P03";
     pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
     pub const IO_ERROR: &str = "58030";
+    pub const UNDEFINED_FILE: &str = "58P01";
+    pub const INVALID_NAME: &str = "42602";
     pub const DUPLICATE_FILE: &str = "58P02";
     pub const READ_ONLY_SQL_TRANSACTION: &str = "25006";
     pub const CANNOT_CONNECT_NOW: &str = "57P03";

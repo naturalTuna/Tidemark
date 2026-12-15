@@ -1066,7 +1066,14 @@ mod tests {
         let mut s = connect(&ws, SECRET, 1, ahead);
         assert!(remote_error(&mut s).contains("ahead of the WAL flush position"));
 
-        // One sender at most.
+        // One sender at most. The refused sessions above give their place
+        // back when their threads end, which may come after the next
+        // connection on a loaded machine.
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
+        while !ws.status().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let flushed = e.wal().flushed_lsn();
         let mut a = connect(&ws, SECRET, 1, Lsn(32));
         receive(&mut a, Lsn(32), flushed, None);

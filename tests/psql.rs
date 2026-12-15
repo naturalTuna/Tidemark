@@ -1,5 +1,6 @@
 //! The server with a real psql (libpq): SCRAM-SHA-256 login, simple and
-//! extended protocol, role management, SHOW TABLES/DESCRIBE, cancel (Ctrl-C). Ignored by default: run with the
+//! extended protocol, role management, SHOW TABLES/DESCRIBE, COPY FROM
+//! STDIN, cancel (Ctrl-C). Ignored by default: run with the
 //! path of a PostgreSQL 18 psql, e.g.
 //! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
@@ -21,6 +22,19 @@ CREATE USER bob PASSWORD 'b0b-secret';
 SHOW TABLES;
 DESCRIBE acct;
 SELECT constraint_name, definition FROM tm_constraints ORDER BY 1 \bind \g
+";
+
+/// COPY FROM STDIN through psql: data lines follow the statement; the
+/// second COPY fails on its second line and loads nothing.
+const COPY_SCRIPT: &str = "COPY acct FROM STDIN;
+3\tpark\t30
+4\tchoi\t\\N
+\\.
+COPY acct (id, owner) FROM STDIN WITH (FORMAT csv);
+5,\"jung, jr\"
+5,dup
+\\.
+SELECT count(*) FROM acct;
 ";
 
 /// Runs `script` through psql as `user` with `password`; returns the
@@ -118,7 +132,13 @@ fn psql_session() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let (alice, alice_err) = run_psql(&psql, &port, "alice", "al1ce-secret", SCRIPT);
+    let (alice, alice_err) = run_psql(
+        &psql,
+        &port,
+        "alice",
+        "al1ce-secret",
+        &format!("{SCRIPT}{COPY_SCRIPT}"),
+    );
     let (bob, bob_err) = run_psql(
         &psql,
         &port,
@@ -178,7 +198,9 @@ fn psql_session() {
             "owner|text|t|",
             "bal|integer|f|",
             "acct_bal_check|CHECK (bal >= 0)",
-            "acct_pkey|PRIMARY KEY (id)"
+            "acct_pkey|PRIMARY KEY (id)",
+            "COPY 2",
+            "4"
         ],
         "stderr: {alice_err}"
     );
@@ -186,7 +208,16 @@ fn psql_session() {
         alice_err.contains("violates check constraint \"acct_bal_check\""),
         "{alice_err}"
     );
-    assert_eq!(bob, ["bob|kim", "bob|lee"], "stderr: {bob_err}");
+    assert!(
+        alice_err.contains("duplicate key value violates unique constraint")
+            && alice_err.contains("CONTEXT:  COPY acct, line 2"),
+        "{alice_err}"
+    );
+    assert_eq!(
+        bob,
+        ["bob|kim", "bob|lee", "bob|park", "bob|choi"],
+        "stderr: {bob_err}"
+    );
     assert!(
         bob_err.contains("permission denied to drop role"),
         "{bob_err}"

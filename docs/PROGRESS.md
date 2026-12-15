@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 0/4 |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 0/4 (35번 COPY 진행 중: 단위 1/3, 다음 36번 SSL/TLS) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -87,6 +87,39 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    단위 4(완료): UNION [ALL](공통 타입, 타입 없는 리터럴은 다른 쪽 타입, 결과 ORDER BY는 이름·위치만; `Plan::Append`, UNION ALL의 각 가지로 조건 밀어 넣기)과 WITH RECURSIVE(`Plan::RecursiveUnion`, `Plan::WorkTable`; 요청받는 만큼 회차를 돌려 LIMIT이 끝없는 재귀를 멈춤, UNION은 이미 낸 행을 버림; 재귀 참조는 재귀 항에서 한 번, 식 서브쿼리 밖, 아니면 42P19; 재귀 항이 타입을 넓히면 42804). INTERSECT/EXCEPT는 0A000. 테스트 `union_and_union_all`, `recursive_common_table_expressions`, `explain_recursive_union`.
    남은 한계(DESIGN r35): 상관 서브쿼리의 semi-join 변환·결과 캐시 없음(바깥 행마다 계획 복사와 실행), 상관 서브쿼리 안의 서브쿼리는 ANALYZE에서 시간 없음, 집계 안의 바깥 컬럼만 읽는 집계는 안쪽 질의의 것(PG와 다름), 재귀 참조의 외부 조인·집계 검사 없음.
    다음 추천: COPY(대량 적재, pg_dump/psql \copy 호환), 이어서 SSL, savepoint, pg_rewind.
+
+11. (진행 중, 2026-12-16) 35번 COPY. 사용자 지시: COPY와 SSL/TLS를 진행하고, 원인 미확인 문제와 기능 한계는 아래 "보류 목록"에 기록만 한다. 설계는 docs/notes.md [COPY](추천대로 정함, DESIGN 반영 대기). 단위 순서: 1 FROM STDIN(text, CSV), 2 TO STDOUT(테이블, 질의), 3 서버 파일(superuser).
+   단위 1(완료, 커밋 대기): `COPY t [(cols)] FROM STDIN`. 옵션 검사는 PG ProcessCopyOptions와 같음(9.0 전 문법 포함), 파싱은 copyfromparse.c(`sql::copy::Reader`, 조각으로 온 입력 버퍼링, `\.` 끝 표시), 행은 INSERT 경로(`Writer::insert`, 빠진 컬럼은 행마다 DEFAULT). 오류 하나면 COPY 전체가 롤백. 프로토콜: 바인딩 뒤 CopyInResponse, `CopySource`(연결)를 `Kind::Copy`에 실어 기존 트랜잭션 처리를 그대로 탐, CopyFail은 57014, 실패 뒤 남은 CopyData는 버림. 오류에 CONTEXT(`SqlError::context`, ErrorResponse W 필드, `COPY t, line n, column c: "..."`). 테스트: `sql::copy` 단위 5개, `sql::copy_tests` 4개, tests/psql.rs에 COPY 성공·중간 실패(CONTEXT 확인)·이후 세션 정상. 같은 날 전체 `cargo test`(2 vCPU)에서 `replication::sender::tests::refusals`가 1회 실패(max_wal_senders 거절): 앞서 거절된 세션의 자리가 스레드 종료 때 비는데 다음 접속이 먼저 옴. 테스트가 자리가 빌 때까지 기다리게 고침(5회 통과). 한계: 행마다 삽입(PG의 1000행 묶음 삽입 없음), binary·PROGRAM·FORCE_*·ON_ERROR·WHERE는 0A000, pg_dump 출력 복원은 COPY 외 문장(SET, ALTER TABLE ONLY 등) 때문에 그대로는 안 됨.
+
+## 보류 목록 (기록만, 2026-12-16 사용자 지시)
+
+COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
+
+원인 미확인:
+- TPC-B 동시성(8 클라이언트 PG의 약 1/3): 남은 가설은 vCPU 확장성, 3~4 vCPU 측정은 VM 조치 뒤.
+- scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림(1회 측정, 재측정부터).
+- 4~8 클라이언트 점 조회가 PG의 57~84%.
+- fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
+- 수동 승격 약 1초(PG 0.15초), 단계별 시간 미측정.
+- WAL 양이 PG보다 13~40% 많음(HOT 뒤 재측정 안 함).
+- 정합성 의심 미확인: reader의 CREATE INDEX가 죽은 버전을 빠뜨릴 가능성(indcheckxmin 없음), 종료 체크포인트 뒤 running-xacts 기록.
+
+기능 한계(SQL·운영):
+- 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, INTERSECT/EXCEPT, 윈도 함수, LATERAL 없음.
+- information_schema/pg_catalog 없음(psql `\d`, GUI 도구, pg_dump 불가).
+- GRANT(테이블 권한), SASLprep, VALID UNTIL, 접속 수 제한, pg_terminate_backend, idle_in_transaction_session_timeout 없음.
+- savepoint 없음, 설정 reload(SIGHUP) 없음.
+
+빌드·배포(사용자 지적, 2026-12-16):
+- x86_64만(aarch64 타깃 없음), rpm/deb 패키지 없음, sd_notify(Type=notify) 없음, musl 정적 빌드는 동시 조회에서 최대 5배 느림(할당기 교체 후보), 컨테이너 이미지 없음, CI 없음.
+
+HA 고도화(사용자 지적, 2026-12-16):
+- 승격 시 reader 세션이 끊김(PolarDB는 유지), 전환 시간 = lease 만료 + 크래시 복구(버퍼 풀 이어 쓰기 없음).
+- 스토리지 레벨 fencing 없음(fence 검사 뒤 멈췄던 옛 writer의 쓰기 하나가 공유 스토리지에 떨어질 수 있음).
+- 새 writer 주소 등록소 없음(primary_address 목록에 없으면 못 찾음), 클라이언트 쪽 전환(target_session_attrs류 안내, 프록시) 없음.
+- pg_rewind 없음(옛 운영 노드는 새 베이스 백업으로만 복귀), 대기 사본이 writer epoch를 보지 않음.
+- witness가 하나(DESIGN 645행: witness가 죽어 있으면 운영 노드는 lease 만료 때 멈춘다 — 단일 장애점, 이중화는 범위 밖으로 둠).
+- 시험 안 한 구성: reader 여럿 + 대기 사본, 승격한 대기 사본 쪽으로 공유 스토리지 노드 되돌리기, 공유 스토리지 고장 프로세스 테스트.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 

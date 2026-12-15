@@ -10,8 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use pgwire::messages::cancel::CancelRequest;
+use pgwire::messages::copy::CopyInResponse;
 use pgwire::messages::data::{
     DataRow, FieldDescription, NoData, ParameterDescription, RowDescription,
 };
@@ -38,7 +39,7 @@ use super::access::Method;
 use super::log::log;
 use crate::auth::scram::{ScramError, ServerExchange, Verifier};
 use crate::catalog::UserInfo;
-use crate::sql::binder::{Kind, classify};
+use crate::sql::binder::{CopySource, Kind, classify};
 use crate::sql::datum::format_value;
 use crate::sql::error::{SqlError, code};
 use crate::sql::params::{self, ParamType, PlanCache};
@@ -193,12 +194,16 @@ impl Conn {
     }
 
     fn error(&mut self, e: &SqlError) -> Result<()> {
-        self.send(B::ErrorResponse(ErrorResponse::new(vec![
+        let mut fields = vec![
             (b'S', "ERROR".to_owned()),
             (b'V', "ERROR".to_owned()),
             (b'C', e.code.to_owned()),
             (b'M', e.message.clone()),
-        ])))
+        ];
+        if let Some(c) = &e.context {
+            fields.push((b'W', c.clone()));
+        }
+        self.send(B::ErrorResponse(ErrorResponse::new(fields)))
     }
 
     fn ready(&mut self, session: &Session) -> Result<()> {
@@ -613,6 +618,9 @@ impl Conn {
                     Ok(())
                 }
                 F::Terminate(_) => return Ok(()),
+                // The rest of the data of a COPY FROM STDIN that failed
+                // (PostgreSQL ignores it the same way).
+                F::CopyData(_) | F::CopyDone(_) | F::CopyFail(_) => Ok(()),
                 other => {
                     let _ = self.fatal(
                         code::PROTOCOL_VIOLATION,
@@ -647,7 +655,8 @@ impl Conn {
                 session.begin_group(stmts.len() > 1);
                 let mut ok = true;
                 for s in &stmts {
-                    match session.run(s) {
+                    let r = session.run_with_input(s, &CopyIn(RefCell::new(&mut *self)));
+                    match r {
                         Ok(r) => self.result(&r, Some(&[]), &[])?,
                         Err(e) => {
                             self.error(&e)?;
@@ -907,7 +916,9 @@ impl Conn {
             session.begin_statement(&p.sql);
             session.begin_group(false);
             let r = match stmt {
-                PortalStmt::Substituted(s) => session.run(s),
+                PortalStmt::Substituted(s) => {
+                    session.run_with_input(s, &CopyIn(RefCell::new(&mut *self)))
+                }
                 PortalStmt::Prepared {
                     stmt,
                     types,
@@ -975,6 +986,60 @@ fn close(
         statements.remove(&name);
     } else {
         portals.remove(&name);
+    }
+}
+
+/// The data of a COPY FROM STDIN, read from the connection.
+struct CopyIn<'c>(RefCell<&'c mut Conn>);
+
+impl std::fmt::Debug for CopyIn<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CopyIn")
+    }
+}
+
+impl CopySource for CopyIn<'_> {
+    fn start(&self, columns: usize) -> std::result::Result<(), SqlError> {
+        let mut c = self.0.borrow_mut();
+        let n = i16::try_from(columns)
+            .map_err(|_| SqlError::new(code::TOO_MANY_COLUMNS, "too many columns for COPY"))?;
+        c.send(B::CopyInResponse(CopyInResponse::new(
+            0,
+            n,
+            vec![0; columns],
+        )))
+        .map_err(io_to_sql)?;
+        c.flush().map_err(io_to_sql)
+    }
+
+    fn read(&self) -> std::result::Result<Option<Bytes>, SqlError> {
+        let mut c = self.0.borrow_mut();
+        loop {
+            match c.read().map_err(io_to_sql)? {
+                None => {
+                    return Err(SqlError::new(
+                        code::CONNECTION_FAILURE,
+                        "unexpected EOF on client connection with an open transaction",
+                    ));
+                }
+                Some(F::CopyData(d)) => return Ok(Some(d.data)),
+                Some(F::CopyDone(_)) => return Ok(None),
+                Some(F::CopyFail(f)) => {
+                    return Err(SqlError::new(
+                        code::QUERY_CANCELED,
+                        format!("COPY from stdin failed: {}", f.message),
+                    ));
+                }
+                // Allowed during COPY and ignored, as in PostgreSQL.
+                Some(F::Flush(_) | F::Sync(_)) => {}
+                Some(other) => {
+                    return Err(SqlError::new(
+                        code::PROTOCOL_VIOLATION,
+                        format!("unexpected message during COPY from stdin: {other:?}"),
+                    ));
+                }
+            }
+        }
     }
 }
 

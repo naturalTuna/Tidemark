@@ -20,8 +20,11 @@ use sqlparser::tokenizer::Token;
 
 use super::activity::{Activity, BackendState};
 use super::binder::{
-    Binder, Bound, ConstraintDef, Env as BindEnv, Kind, Rules, Utility, classify, parse_expr,
+    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Rules, Utility,
+    classify, parse_expr,
 };
+use super::copy;
+use super::datum::parse_value;
 use super::error::{Result, SqlError, code};
 use super::exec::{self, ExecEnv};
 use super::explain;
@@ -100,6 +103,8 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             ..
         }) => return write_command(&Kind::Plannable(statement)),
         Kind::Plannable(_) => return None,
+        Kind::Copy(..) if kind.is_copy_from() => "COPY FROM",
+        Kind::Copy(..) => return None,
         Kind::Utility(u) => match u {
             Utility::Begin(_)
             | Utility::Commit
@@ -926,10 +931,28 @@ impl Session {
     /// its pages (57P03 otherwise, also for a query during which that
     /// stopped being true); either failure fails an open block.
     pub fn run(&mut self, stmt: &ast::Statement) -> Result<QueryResult> {
+        self.run_with(stmt, None)
+    }
+
+    /// Runs one statement as [`Session::run`] does, a COPY FROM STDIN
+    /// reading its data from `input`.
+    pub fn run_with_input(
+        &mut self,
+        stmt: &ast::Statement,
+        input: &dyn CopySource,
+    ) -> Result<QueryResult> {
+        self.run_with(stmt, Some(input))
+    }
+
+    fn run_with(
+        &mut self,
+        stmt: &ast::Statement,
+        input: Option<&dyn CopySource>,
+    ) -> Result<QueryResult> {
         // statement_timeout runs per statement, also within a message
         // of several (PostgreSQL 13+).
         self.interrupt.arm(self.settings.statement_timeout);
-        let mut r = self.run_statement(stmt);
+        let mut r = self.run_statement(stmt, input);
         self.interrupt.disarm();
         if let Ok(q) = &mut r {
             q.notices.extend(self.interrupt.take_warnings());
@@ -988,8 +1011,13 @@ impl Session {
         self.interrupt.take_warnings()
     }
 
-    fn run_statement(&mut self, stmt: &ast::Statement) -> Result<QueryResult> {
+    fn run_statement<'a>(
+        &mut self,
+        stmt: &'a ast::Statement,
+        input: Option<&'a dyn CopySource>,
+    ) -> Result<QueryResult> {
         let kind = match classify(stmt) {
+            Ok(Kind::Copy(s, _)) => Kind::Copy(s, input),
             Ok(k) => k,
             Err(e) => {
                 self.fail()?;
@@ -1006,7 +1034,7 @@ impl Session {
             self.fail()?;
             return Err(read_only(what));
         }
-        if !matches!(kind, Kind::Plannable(_)) {
+        if !matches!(kind, Kind::Plannable(_) | Kind::Copy(..)) {
             return self.run_kind(kind);
         }
         let mark = match reader.begin_read() {
@@ -1450,6 +1478,7 @@ impl Session {
         txn.statement_snapshot();
         match kind {
             Kind::Utility(u) => self.utility(txn, u),
+            Kind::Copy(stmt, input) => self.copy(txn, stmt, *input),
             Kind::Plannable(stmt) => {
                 let ctx = self.params.borrow_mut().take();
                 let bound = match ctx {
@@ -1906,6 +1935,91 @@ impl Session {
         })
     }
 
+    /// COPY. FROM STDIN takes the data written after the statement in
+    /// its text if there is any, otherwise from `input`, and inserts each
+    /// row as INSERT does (defaults, constraints, indexes, foreign keys).
+    fn copy(
+        &self,
+        txn: &mut Transaction,
+        stmt: &ast::Statement,
+        input: Option<&dyn CopySource>,
+    ) -> Result<QueryResult> {
+        let ast::Statement::Copy {
+            source,
+            to,
+            target,
+            options,
+            legacy_options,
+            payload,
+        } = stmt
+        else {
+            return Err(SqlError::internal("COPY expected"));
+        };
+        let fmt = copy::format(options, legacy_options)?;
+        if *to {
+            return Err(SqlError::unsupported("COPY TO"));
+        }
+        let ast::CopySource::Table {
+            table_name,
+            columns,
+        } = source
+        else {
+            return Err(SqlError::new(
+                code::WRONG_OBJECT_TYPE,
+                "COPY FROM needs a table, not a query",
+            ));
+        };
+        match target {
+            ast::CopyTarget::Stdin => {}
+            other => return Err(SqlError::unsupported(format!("COPY FROM {other}"))),
+        }
+        let t = Binder::new(&self.db.catalog, txn)
+            .with_env(self.env_for_binder())
+            .copy_target(table_name, columns)?;
+        let mut w = Writer::new(&self.db.catalog);
+        let tw = w.table(txn, &t.table, Some(t.rules.clone()))?;
+        let mut reader = copy::Reader::new(fmt);
+        let input = match (payload, input) {
+            (Some(p), _) => {
+                reader.feed(p.data.as_bytes());
+                None
+            }
+            (None, Some(i)) => {
+                i.start(t.targets.len())?;
+                Some(i)
+            }
+            (None, None) => {
+                return Err(SqlError::unsupported(
+                    "COPY FROM STDIN without a client to send the data",
+                ));
+            }
+        };
+        let name = &t.table.name;
+        let mut n = 0u64;
+        let mut at_end = input.is_none();
+        loop {
+            while let Some(rec) = reader.next_record(at_end).map_err(|e| {
+                e.with_context(|| format!("COPY {name}, line {}", reader.line() + 1))
+            })? {
+                self.interrupt.check()?;
+                let line = reader.line();
+                let row = copy_row(&t, rec, line)?;
+                w.insert(txn, &tw, &row)
+                    .map_err(|e| e.with_context(|| format!("COPY {name}, line {line}")))?;
+                n += 1;
+            }
+            let Some(i) = input else { break };
+            if at_end {
+                break;
+            }
+            match i.read()? {
+                Some(data) => reader.feed(&data),
+                None => at_end = true,
+            }
+        }
+        Ok(QueryResult::tag(format!("COPY {n}")))
+    }
+
     fn execute_bound(&self, txn: &mut Transaction, bound: Bound) -> Result<QueryResult> {
         if let Bound::Explain {
             inner,
@@ -2162,11 +2276,47 @@ enum Outcome {
     Count(u64),
 }
 
+/// The table row of a COPY FROM record read at `line`: its fields in the
+/// target columns, defaults in the others.
+fn copy_row(t: &CopyTarget, rec: copy::Record, line: u64) -> Result<Vec<Value>> {
+    let name = &t.table.name;
+    let context = |col: Option<&str>| match col {
+        Some(c) => format!("COPY {name}, line {line}, column {c}"),
+        None => format!("COPY {name}, line {line}"),
+    };
+    if rec.len() != t.targets.len() {
+        let message = match t.targets.get(rec.len()) {
+            Some(&c) => format!("missing data for column \"{}\"", t.table.columns[c].name),
+            None => "extra data after last expected column".to_owned(),
+        };
+        return Err(
+            SqlError::new(code::BAD_COPY_FILE_FORMAT, message).with_context(|| context(None))
+        );
+    }
+    let mut row = vec![Value::Null; t.table.columns.len()];
+    let mut given = vec![false; row.len()];
+    for (field, &c) in rec.into_iter().zip(&t.targets) {
+        given[c] = true;
+        if let Some(text) = field {
+            let col = &t.table.columns[c];
+            row[c] = parse_value(col.ty, &text).map_err(|e| {
+                e.with_context(|| format!("{}: \"{text}\"", context(Some(&col.name))))
+            })?;
+        }
+    }
+    for (c, slot) in row.iter_mut().enumerate() {
+        if !given[c] {
+            *slot = t.defaults[c].eval(&[])?;
+        }
+    }
+    Ok(row)
+}
+
 /// Whether `kind`, run outside a block in a message group, opens the
 /// group's implicit transaction: everything that needs a transaction.
 fn starts_implicit(kind: &Kind<'_>) -> bool {
     match kind {
-        Kind::Plannable(_) => true,
+        Kind::Plannable(_) | Kind::Copy(..) => true,
         Kind::Utility(u) => matches!(
             u,
             Utility::CreateTable { .. }

@@ -21,6 +21,7 @@ pub mod code {
     pub const DATETIME_FIELD_OVERFLOW: &str = "22008";
     pub const DIVISION_BY_ZERO: &str = "22012";
     pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
+    pub const BAD_COPY_FILE_FORMAT: &str = "22P04";
     pub const INVALID_DATETIME_FORMAT: &str = "22007";
     pub const INVALID_PARAMETER_VALUE: &str = "22023";
     pub const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
@@ -62,6 +63,7 @@ pub mod code {
     pub const INTERNAL_ERROR: &str = "XX000";
     pub const CANT_CHANGE_RUNTIME_PARAM: &str = "55P02";
     pub const PROTOCOL_VIOLATION: &str = "08P01";
+    pub const CONNECTION_FAILURE: &str = "08006";
     pub const INVALID_AUTHORIZATION: &str = "28000";
     pub const INVALID_PASSWORD: &str = "28P01";
     pub const TOO_MANY_CONNECTIONS: &str = "53300";
@@ -79,12 +81,14 @@ pub mod code {
     pub const CANNOT_CONNECT_NOW: &str = "57P03";
 }
 
-/// An error reported to the client: SQLSTATE plus message.
+/// An error reported to the client: SQLSTATE plus message, and where it
+/// happened (ErrorResponse field W, e.g. the line of COPY input).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct SqlError {
     pub code: &'static str,
     pub message: String,
+    pub context: Option<String>,
 }
 
 /// Result alias for the SQL layer.
@@ -95,7 +99,17 @@ impl SqlError {
         Self {
             code,
             message: message.into(),
+            context: None,
         }
+    }
+
+    /// The error with `context` unless it already has one (the innermost
+    /// context is the most precise).
+    pub fn with_context(mut self, context: impl FnOnce() -> String) -> Self {
+        if self.context.is_none() {
+            self.context = Some(context());
+        }
+        self
     }
 
     pub fn internal(message: impl std::fmt::Display) -> Self {

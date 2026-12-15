@@ -191,6 +191,38 @@ pub enum Kind<'a> {
     Utility(Utility),
     /// Needs binding (query or DML).
     Plannable(&'a ast::Statement),
+    /// COPY, with the client's data for COPY FROM STDIN when the
+    /// connection can send it.
+    Copy(&'a ast::Statement, Option<&'a dyn CopySource>),
+}
+
+impl Kind<'_> {
+    /// Whether this is COPY ... FROM (which writes).
+    pub fn is_copy_from(&self) -> bool {
+        matches!(self, Kind::Copy(ast::Statement::Copy { to: false, .. }, _))
+    }
+}
+
+/// The client side of COPY FROM STDIN (the connection; `&self` so that a
+/// statement can carry it in its [`Kind`]).
+pub trait CopySource: std::fmt::Debug {
+    /// The statement is checked: the client may send its data
+    /// (CopyInResponse for `columns` columns).
+    fn start(&self, columns: usize) -> Result<()>;
+    /// The next piece of data; `None` once the client is done
+    /// (CopyDone). The client giving up (CopyFail) is an error.
+    fn read(&self) -> Result<Option<bytes::Bytes>>;
+}
+
+/// What COPY FROM fills: see [`Binder::copy_target`].
+#[derive(Debug)]
+pub struct CopyTarget {
+    pub table: RelationInfo,
+    /// The input's columns, as indexes into the table's columns.
+    pub targets: Vec<usize>,
+    /// The DEFAULT of each table column (NULL if none).
+    pub defaults: Vec<Expr>,
+    pub rules: Rules,
 }
 
 /// The type of a bound expression before coercion.
@@ -293,6 +325,38 @@ fn object_name(n: &ast::ObjectName) -> Result<String> {
         [schema, i] if ident(schema) == "public" => Ok(ident(i)),
         _ => Err(SqlError::unsupported(format!("qualified name {n}"))),
     }
+}
+
+/// The columns of `table` that `names` name, in that order (all columns
+/// for no names), as INSERT and COPY take a column list.
+fn target_columns(table: &RelationInfo, names: &[String]) -> Result<Vec<usize>> {
+    if names.is_empty() {
+        return Ok((0..table.columns.len()).collect());
+    }
+    let mut t = Vec::new();
+    for n in names {
+        let idx = table
+            .columns
+            .iter()
+            .position(|col| &col.name == n)
+            .ok_or_else(|| {
+                err(
+                    code::UNDEFINED_COLUMN,
+                    format!(
+                        "column \"{n}\" of relation \"{}\" does not exist",
+                        table.name
+                    ),
+                )
+            })?;
+        if t.contains(&idx) {
+            return Err(err(
+                code::DUPLICATE_COLUMN,
+                format!("column \"{n}\" specified more than once"),
+            ));
+        }
+        t.push(idx);
+    }
+    Ok(t)
 }
 
 /// Maps a SQL type name to a column type.
@@ -590,6 +654,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
         | S::Explain { .. } => {
             return Ok(Kind::Plannable(stmt));
         }
+        S::Copy { .. } => return Ok(Kind::Copy(stmt, None)),
         S::StartTransaction { modes, .. } => Utility::Begin(modes_isolation(modes)?),
         S::Commit { chain: false, .. } => Utility::Commit,
         S::Rollback {
@@ -2640,35 +2705,12 @@ impl<'a> Binder<'a> {
         };
         let table = self.open_target(name)?;
         let implicit_targets = i.columns.is_empty();
-        let mut targets: Vec<usize> = if implicit_targets {
-            (0..table.columns.len()).collect()
-        } else {
-            let mut t = Vec::new();
-            for c in &i.columns {
-                let n = object_name(c)?;
-                let idx = table
-                    .columns
-                    .iter()
-                    .position(|col| col.name == n)
-                    .ok_or_else(|| {
-                        err(
-                            code::UNDEFINED_COLUMN,
-                            format!(
-                                "column \"{n}\" of relation \"{}\" does not exist",
-                                table.name
-                            ),
-                        )
-                    })?;
-                if t.contains(&idx) {
-                    return Err(err(
-                        code::DUPLICATE_COLUMN,
-                        format!("column \"{n}\" specified more than once"),
-                    ));
-                }
-                t.push(idx);
-            }
-            t
-        };
+        let names = i
+            .columns
+            .iter()
+            .map(object_name)
+            .collect::<Result<Vec<_>>>()?;
+        let mut targets = target_columns(&table, &names)?;
         let defaults = self.defaults(&table)?;
         let rules = self.table_rules(&table)?;
         let Some(src) = &i.source else {
@@ -2785,6 +2827,23 @@ impl<'a> Binder<'a> {
             table,
             source,
             rules,
+        })
+    }
+
+    /// The table COPY FROM fills, locked as INSERT locks it, and the
+    /// columns `columns` name (all if empty).
+    pub fn copy_target(
+        &mut self,
+        name: &ast::ObjectName,
+        columns: &[ast::Ident],
+    ) -> Result<CopyTarget> {
+        let table = self.open_target(name)?;
+        let names: Vec<String> = columns.iter().map(ident).collect();
+        Ok(CopyTarget {
+            targets: target_columns(&table, &names)?,
+            defaults: self.defaults(&table)?,
+            rules: self.table_rules(&table)?,
+            table,
         })
     }
 

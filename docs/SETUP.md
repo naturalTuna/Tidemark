@@ -101,7 +101,7 @@ echo 'my-secret' > ~/pw
 - 사용자: initdb의 `-U`(기본 $USER)가 부트스트랩 superuser, `--pwfile`의 첫 줄이 그 비밀번호(SCRAM verifier로 저장). 나머지는 SQL로 `CREATE USER bob PASSWORD '...'`, `ALTER ROLE bob SUPERUSER`, `DROP ROLE bob` (superuser만). 테이블 권한(GRANT)은 없다: 로그인한 사용자는 모든 테이블을 쓸 수 있다.
 - `access.conf`: 한 줄에 `<사용자|all> <IP|CIDR|loopback|all> <trust|scram-sha-256|reject>`, 위에서부터 첫 일치. 기본은 `all loopback trust`, `all all scram-sha-256`. 파일을 고치면 다음 접속부터 반영된다(재시작·reload 없음; 틀린 새 버전은 서버 로그에 남기고 이전 규칙 유지).
 - 25번 이전에 만든 데이터 디렉터리는 sys_user가 없어 기동할 수 없다: initdb를 다시 한다. 예전 `allowed_clients` 설정이 tidemark.conf에 있으면 지운다(알 수 없는 설정으로 기동 오류).
-- 스키마 조회: `SHOW TABLES;`, `DESCRIBE t;`(또는 `DESC t`, `SHOW COLUMNS FROM t`), 뷰 `tm_tables`, `tm_columns`, `tm_indexes`, `tm_constraints`, `tm_users`. psql의 `\d` 계열은 pg_catalog가 없어 동작하지 않는다.
+- 스키마 조회: `SHOW TABLES;`, `DESCRIBE t;`(또는 `DESC t`, `SHOW COLUMNS FROM t`), 뷰 `tm_tables`, `tm_columns`, `tm_indexes`, `tm_constraints`, `tm_users`. 대기 통계: `SELECT * FROM tm_wait_events;`(기동 뒤 누적, 마이크로초). psql의 `\d` 계열은 pg_catalog가 없어 동작하지 않는다.
 - 문장 취소: psql에서 Ctrl+C(클라이언트의 CancelRequest), 또는 다른 세션에서 `SELECT pg_cancel_backend(<pid>);`(pid는 `pg_stat_activity`; superuser는 모든 세션, 그 밖은 자기 사용자의 세션만). 실행 중인 문장은 57014로 끝나고 블록은 실패 상태가 된다. 인자는 정수 리터럴만 받는다(`... FROM pg_stat_activity` 형태는 아직 없음).
 - `statement_timeout`: `SET statement_timeout = '30s';` 또는 tidemark.conf의 `statement_timeout = 30s`(기본 0 = 없음). 문장마다 적용된다(한 메시지의 여러 문장도 각각). 테스트나 확인에는 `SELECT pg_sleep(5);`.
 - 종료는 Ctrl+C 또는 `kill -TERM <pid>` (세션에 57P01을 보내고 체크포인트 후 종료).

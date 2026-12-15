@@ -663,6 +663,7 @@ impl Session {
                 (None, Err(_)) => crate::storage::page::Lsn::INVALID,
             },
             replication: self.db.replication.get(),
+            pool: self.db.catalog.pool(),
         }
     }
 

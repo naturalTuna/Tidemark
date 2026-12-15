@@ -37,6 +37,7 @@ pub fn view(
         "pg_stat_activity" => stat_activity(env),
         "pg_locks" => locks(env),
         "pg_stat_replication" => stat_replication(env),
+        "tm_wait_events" => tm_wait_events(env),
         "tm_tables" => tm_tables(cat, txn)?,
         "tm_columns" => tm_columns(cat, txn)?,
         "tm_indexes" => tm_indexes(cat, txn)?,
@@ -51,7 +52,7 @@ pub fn view(
 }
 
 /// Names of the system views, which no table or index may take.
-pub const VIEW_NAMES: [&str; 9] = [
+pub const VIEW_NAMES: [&str; 10] = [
     "pg_stat_user_tables",
     "pg_stat_activity",
     "pg_locks",
@@ -61,6 +62,7 @@ pub const VIEW_NAMES: [&str; 9] = [
     "tm_indexes",
     "tm_constraints",
     "tm_users",
+    "tm_wait_events",
 ];
 
 /// Whether `name` is a system view.
@@ -100,6 +102,41 @@ fn stat_activity(env: Option<Env<'_>>) -> ViewRows {
                 b.xact_start.map_or(Value::Null, Value::Timestamp),
                 text(b.state.name()),
                 text(&b.query),
+            ]
+        })
+        .collect();
+    ViewRows { columns, rows }
+}
+
+/// Cumulative waits since startup, one row per wait event (times in
+/// microseconds).
+fn tm_wait_events(env: Option<Env<'_>>) -> ViewRows {
+    use DataType::{Int8, Text};
+    let columns = vec![
+        ("wait_event_type", Text),
+        ("wait_event", Text),
+        ("waits", Int8),
+        ("total_us", Int8),
+        ("max_us", Int8),
+    ];
+    let mut events = Vec::new();
+    if let Some(e) = env {
+        events.extend(e.locks.wait_stats());
+        events.extend(e.pool.wait_stats());
+        if let Some(wal) = e.pool.wal() {
+            events.extend(wal.wait_stats());
+        }
+    }
+    let int8 = |v: u64| Value::Int8(i64::try_from(v).unwrap_or(i64::MAX));
+    let rows = events
+        .into_iter()
+        .map(|w| {
+            vec![
+                text(w.event_type),
+                text(w.event),
+                int8(w.totals.count),
+                int8(w.totals.total_us),
+                int8(w.totals.max_us),
             ]
         })
         .collect();

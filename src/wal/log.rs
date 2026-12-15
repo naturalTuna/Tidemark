@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::stats::wait::{WaitCounter, WaitEventStats};
+
 use super::record::{self, BlockRef, Decoded, HEADER_SIZE, Record, RmgrId};
 use super::{Result, WalError, fatal, is_not_found};
 use crate::storage::backend::{FenceSource, FileKey, RelFileId, StorageBackend};
@@ -150,6 +152,10 @@ pub struct Wal {
     /// Commits wait here for a standby's flush (DESIGN r24).
     sync: super::SyncRep,
     readers: super::ReaderSet,
+    /// Commit flushes that waited for another session's write.
+    flush_waits: WaitCounter,
+    /// Writes and syncs done by [`Wal::flush_to`].
+    write_waits: WaitCounter,
 }
 
 impl Wal {
@@ -282,7 +288,27 @@ impl Wal {
             flushed_cv: Condvar::new(),
             sync: super::SyncRep::default(),
             readers: super::ReaderSet::default(),
+            flush_waits: WaitCounter::default(),
+            write_waits: WaitCounter::default(),
         }
+    }
+
+    /// Cumulative waits of [`Wal::flush_to`]: for another session's
+    /// write (PostgreSQL's LWLock WALWrite) and for its own write and
+    /// sync (IO WALSync; PostgreSQL counts WALWrite apart).
+    pub fn wait_stats(&self) -> Vec<WaitEventStats> {
+        vec![
+            WaitEventStats {
+                event_type: "LWLock",
+                event: "WALWrite",
+                totals: self.flush_waits.totals(),
+            },
+            WaitEventStats {
+                event_type: "IO",
+                event: "WALSync",
+                totals: self.write_waits.totals(),
+            },
+        ]
     }
 
     /// The synchronous replication state: fed by the WAL senders, waited
@@ -403,7 +429,17 @@ impl Wal {
     /// Makes the log durable up to at least `lsn` (clamped to what has been
     /// inserted). Aborts the process if writing or syncing fails.
     pub fn flush_to(&self, lsn: Lsn) {
-        let mut f = self.flush.lock();
+        let mut f = match self.flush.try_lock() {
+            Some(f) => f,
+            None => {
+                // Another session is writing: usually our commit record
+                // goes out with its write (group commit).
+                let start = std::time::Instant::now();
+                let f = self.flush.lock();
+                self.flush_waits.record_since(start);
+                f
+            }
+        };
         if f.flushed >= lsn {
             return;
         }
@@ -415,7 +451,9 @@ impl Wal {
         if end <= f.flushed.0 {
             return;
         }
+        let began = std::time::Instant::now();
         self.write_durably(&mut f, start, &bytes);
+        self.write_waits.record_since(began);
         f.flushed = Lsn(end);
         self.flushed_cv.notify_all();
 

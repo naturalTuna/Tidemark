@@ -1941,6 +1941,62 @@ fn session_functions() {
 }
 
 #[test]
+fn tm_wait_events_counts_blocked_waits() {
+    let db = db();
+    let mut a = db.session();
+    let mut b = db.session();
+    let mut w = db.session();
+    let waits = |s: &mut Session, ty: &str, ev: &str| -> Vec<i64> {
+        let r = q(
+            s,
+            &format!(
+                "SELECT waits, total_us, max_us FROM tm_wait_events \
+                 WHERE wait_event_type = '{ty}' AND wait_event = '{ev}'"
+            ),
+        );
+        assert_eq!(r.len(), 1, "{ty}/{ev}: {r:?}");
+        r[0].iter().map(|v| v.parse().unwrap()).collect()
+    };
+    assert_eq!(
+        q(
+            &mut w,
+            "SELECT wait_event_type, wait_event FROM tm_wait_events \
+             ORDER BY wait_event_type, wait_event"
+        ),
+        rows(&[
+            &["IO", "DataFileRead"],
+            &["IO", "DataFileWrite"],
+            &["IO", "WALSync"],
+            &["LWLock", "WALWrite"],
+            &["Lock", "key"],
+            &["Lock", "relation"],
+            &["Lock", "transactionid"],
+        ])
+    );
+    ok(&mut a, "CREATE TABLE t (id int PRIMARY KEY, v int)");
+    ok(&mut a, "INSERT INTO t VALUES (1, 0)");
+    assert!(
+        waits(&mut w, "IO", "WALSync")[0] > 0,
+        "commits sync the WAL"
+    );
+    assert_eq!(waits(&mut w, "Lock", "transactionid"), vec![0, 0, 0]);
+
+    // Granted at once: not a wait. Blocked behind a's update: one wait.
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
+    let (_, r) = blocked(&mut b, "UPDATE t SET v = 2 WHERE id = 1", || {
+        ok(&mut a, "COMMIT")
+    });
+    r.unwrap();
+    let [n, total, max] = waits(&mut w, "Lock", "transactionid")[..] else {
+        unreachable!()
+    };
+    assert_eq!(n, 1);
+    assert!(total > 0 && max == total, "{total} {max}");
+    assert_eq!(waits(&mut w, "Lock", "relation")[0], 0);
+}
+
+#[test]
 fn pg_stat_activity_and_pg_locks() {
     let db = db();
     let mut a = db.session();

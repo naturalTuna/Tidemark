@@ -12,6 +12,8 @@
 //!
 //! Vacuum overwrites the live and dead tuple counts with what it found.
 
+pub mod wait;
+
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 

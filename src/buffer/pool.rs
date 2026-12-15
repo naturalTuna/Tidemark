@@ -9,12 +9,14 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex, RwLock};
 
 use super::control::FlushControl;
 use super::guard::PinGuard;
 use super::{BufferError, Result};
+use crate::stats::wait::{WaitCounter, WaitEventStats};
 use crate::storage::AlignedBuf;
 use crate::storage::backend::RelFileId;
 use crate::storage::disk::DiskManager;
@@ -117,6 +119,10 @@ pub struct BufferPool {
     fsm: super::fsm::FreeSpaceMap,
     /// A read-only pool's pages come from here instead of the disk.
     source: Option<Arc<dyn super::PageSource>>,
+    /// Page reads on a miss.
+    read_waits: WaitCounter,
+    /// Dirty victims written by the session that needed the frame.
+    evict_waits: WaitCounter,
 }
 
 impl BufferPool {
@@ -150,7 +156,28 @@ impl BufferPool {
             wal: None,
             fsm: super::fsm::FreeSpaceMap::default(),
             source: None,
+            read_waits: WaitCounter::default(),
+            evict_waits: WaitCounter::default(),
         })
+    }
+
+    /// Cumulative waits for page I/O: reads on a miss (PostgreSQL's IO
+    /// DataFileRead) and writes of dirty victims, including the WAL
+    /// flush before them (DataFileWrite; the checkpointer's and
+    /// background writer's writes are not counted: no session waits).
+    pub fn wait_stats(&self) -> Vec<WaitEventStats> {
+        vec![
+            WaitEventStats {
+                event_type: "IO",
+                event: "DataFileRead",
+                totals: self.read_waits.totals(),
+            },
+            WaitEventStats {
+                event_type: "IO",
+                event: "DataFileWrite",
+                totals: self.evict_waits.totals(),
+            },
+        ]
     }
 
     /// Makes the pool read-only (a reader node's): pages are loaded from
@@ -525,7 +552,10 @@ impl BufferPool {
             drop(h);
 
             if dirty {
-                match self.flush_frame(fid) {
+                let began = Instant::now();
+                let flushed = self.flush_frame(fid);
+                self.evict_waits.record_since(began);
+                match flushed {
                     Ok(FlushOutcome::Written | FlushOutcome::Clean) => {}
                     Ok(FlushOutcome::Deferred) if self.wait_for_readers(fid)? => {}
                     Ok(FlushOutcome::Deferred) => {
@@ -611,7 +641,8 @@ impl BufferPool {
         let frame = self.frame(fid);
         let res = {
             let mut page = frame.content.write();
-            match (fill, &self.source) {
+            let began = Instant::now();
+            let res = match (fill, &self.source) {
                 (Fill::Read, Some(source)) => source.load(tag, &mut page),
                 (Fill::Read, None) => self
                     .disk
@@ -621,7 +652,11 @@ impl BufferPool {
                     page.fill(0);
                     Ok(())
                 }
+            };
+            if matches!(fill, Fill::Read) {
+                self.read_waits.record_since(began);
             }
+            res
         };
         match res {
             Ok(()) => {

@@ -1378,6 +1378,8 @@ pub struct Env<'a> {
     pub wal_lsn: crate::storage::page::Lsn,
     /// The connected standbys (pg_stat_replication; none without senders).
     pub replication: Option<&'a crate::replication::sender::SenderStatusSource>,
+    /// The node's buffer pool, and through it its WAL (tm_wait_events).
+    pub pool: &'a crate::buffer::BufferPool,
 }
 
 impl<'a> Binder<'a> {

@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use crate::interrupt::{Interrupt, Interrupted};
+use crate::stats::wait::{WaitCounter, WaitEventStats};
 use crate::storage::backend::RelFileId;
 use crate::txn::{TxnId, Xid};
 
@@ -58,7 +59,20 @@ impl LockTag {
     fn is_key(&self) -> bool {
         matches!(self, LockTag::Key { .. })
     }
+
+    /// Index into [`LockManager::waits`], in [`WAIT_EVENTS`] order.
+    fn wait_index(&self) -> usize {
+        match self {
+            LockTag::Relation(_) => 0,
+            LockTag::Transaction(_) => 1,
+            LockTag::Key { .. } => 2,
+        }
+    }
 }
+
+/// Wait event names of the lock tags (PostgreSQL's Lock wait events;
+/// `key` has no counterpart there).
+const WAIT_EVENTS: [&str; 3] = ["relation", "transactionid", "key"];
 
 /// Default bound on the number of key locks (distinct locked keys).
 pub const DEFAULT_MAX_KEY_LOCKS: usize = 1_000_000;
@@ -164,6 +178,18 @@ impl LockState {
     }
 }
 
+/// Records a blocked request's wait when it ends, on every return path.
+struct WaitTimer<'a> {
+    counter: &'a WaitCounter,
+    start: Instant,
+}
+
+impl Drop for WaitTimer<'_> {
+    fn drop(&mut self) {
+        self.counter.record_since(self.start);
+    }
+}
+
 /// The lock manager.
 #[derive(Debug)]
 pub struct LockManager {
@@ -172,6 +198,8 @@ pub struct LockManager {
     /// Key lock entries in `table` (changed under its mutex).
     keys: AtomicUsize,
     max_keys: usize,
+    /// Blocked requests per tag kind, however they ended.
+    waits: [WaitCounter; 3],
 }
 
 impl Default for LockManager {
@@ -231,7 +259,21 @@ impl LockManager {
             cv: Condvar::new(),
             keys: AtomicUsize::new(0),
             max_keys,
+            waits: Default::default(),
         }
+    }
+
+    /// Cumulative waits of requests that blocked, per tag kind.
+    pub fn wait_stats(&self) -> Vec<WaitEventStats> {
+        WAIT_EVENTS
+            .iter()
+            .zip(&self.waits)
+            .map(|(event, c)| WaitEventStats {
+                event_type: "Lock",
+                event,
+                totals: c.totals(),
+            })
+            .collect()
     }
 
     /// Number of key locks in the table (tests and diagnostics).
@@ -293,6 +335,10 @@ impl LockManager {
             granted: granted.clone(),
         });
         let start = Instant::now();
+        let _timer = WaitTimer {
+            counter: &self.waits[tag.wait_index()],
+            start,
+        };
         let deadline = policy.lock_timeout.map(|t| start + t);
         let mut deadlock_check = Some(start + policy.deadlock_timeout);
         loop {

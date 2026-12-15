@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (HOT 갱신)
+마지막 갱신: 2026-12-16 (대기 이벤트 계측 tm_wait_events)
 
 ## 진행률
 
@@ -52,6 +52,16 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 6. (단위 완료, 2026-12-16) HOT 갱신: 인덱스 키가 하나도 안 바뀌고 같은 페이지에 들어가면 heap-only 튜플로 쓰고 인덱스 항목을 추가하지 않는다. prune은 체인의 죽은 앞부분을 지우고 root를 redirect로, heap-only 슬롯은 바로 unused로 만든다. HOT 체인 위의 CREATE INDEX는 root에 키마다 항목을 넣고 읽는 쪽이 키를 재검사한다(PG의 indcheckxmin 대신). `pg_stat_user_tables.n_tup_hot_upd` 추가. 설계와 측정은 `docs/notes.md` "HOT updates"(DESIGN 반영 대기, 갱신 시 pruning과 함께). 효과(scale 1 TPC-B, 1 클라이언트, 3000 트랜잭션, 직전 커밋과 교대 측정): TPS 37~41 → 96~111, branches·tellers heap 10~11 → 1페이지, 그 PK 11~12 → 2페이지. PRUNE 레코드 형식이 바뀌었다(옛 WAL은 재생 안 됨). 다음 추천: TPC-B 동시성(원인 미확인 1번)을 VM 조치 뒤 다시 측정, 또는 fillfactor.
    (5번 관련) 같은 날 전체 `cargo test` 1회에서 `tests/fencing.rs`의 `a_reader_takes_over_the_shared_storage_after_the_writer_is_killed`가 "exited with"(158행, 프로세스 종료)로 실패했다. 출력을 걸러서 로그를 남기지 못했고, 이후 11회(fencing 9회, 전체 2회)는 통과했다. 이 테스트는 UPDATE가 없어 이번 변경의 경로를 타지 않는다. 원인 미확인(원인 미확인 표 4번에 추가). 다음에 보이면 전체 출력을 저장한다.
 
+7. (단위 완료, 2026-12-16) 대기 이벤트 계측: 뷰 `tm_wait_events`(wait_event_type, wait_event, waits, total_us, max_us; 기동 뒤 누적, Oracle v$system_event 방식. PG는 pg_stat_activity의 현재 대기만 보여 주고 누적은 샘플링에 맡긴다). 이벤트: Lock relation/transactionid/key(실제로 막힌 요청만), LWLock WALWrite(다른 세션의 WAL 쓰기를 기다림), IO WALSync(자기 WAL 쓰기+fdatasync), IO DataFileRead(버퍼 미스 읽기), IO DataFileWrite(세션이 직접 쓴 dirty victim, 그 앞의 WAL flush 포함; checkpointer·bgwriter 쓰기는 제외). 코드 `stats::wait`, 테스트 `stats::wait::tests`, `sql::tests::tm_wait_events_counts_blocked_waits`.
+   첫 측정(scale 10 TPC-B prepared, 서버와 pgbench 모두 vCPU 0,1 고정, 15초씩, 1회; VM 조치 전이라 참고용):
+   | 클라이언트 | TPS | fsync당 커밋 | WALSync avg | WALWrite 대기 ms/초 | transactionid 대기 ms/초 | DataFileRead |
+   |---|---|---|---|---|---|---|
+   | 1 | 104 | 1.0 | 4.8ms | 0 | 0 | 0 |
+   | 2 | 147 | 1.0 | 5.4ms | 315 | 68 | 0 |
+   | 4 | 207 | 1.5 | 5.8ms | 1184 (avg 7.8ms) | 369 | 0 |
+   읽기: (a) 그룹 커밋이 잘 묶지 못한다. 4 클라이언트에서 fsync 1회에 1.5커밋이고, WALWrite 대기 평균(7.8ms)이 fsync 한 번(5.8ms)보다 길다: 기다린 세션의 커밋 레코드가 앞 세션이 버퍼를 복사한 뒤에 들어와 다시 자기 fsync를 하는 경우가 많다고 추정. (b) 행 잠금 대기(branch 행)는 fsync 시간만큼 늘어난다(잠금을 쥔 채 fsync). (c) 1 클라이언트 지연 9.6ms 중 fsync 4.8ms, 나머지 약 4.8ms는 I/O 대기가 아니다(미스 0): CPU와 왕복. 점 조회는 문장당 약 0.23ms라 7문장으로 설명되지 않는다: 다음에 볼 것. lock manager 전역 mutex(원인 미확인 1번의 추정)는 이 측정에서 보이지 않는다(relation 대기 0, 짧은 mutex 경합은 계측 밖).
+   다음 추천: 그룹 커밋 개선(flush 대기 후 다시 쓸 때 그때까지 들어온 WAL을 모두 쓰는지 확인, PG의 LWLockAcquireOrWait처럼 기다린 뒤 flush 위치 재확인, 필요하면 commit_delay류), 이어서 1 클라이언트의 CPU 4.8ms를 perf로 분해.
+
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 
 ## 원인 미확인 문제와 다음 순서 (2026-12-12 정리)
@@ -60,7 +70,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 
 | # | 증상 | 수치·상황 | 추정 (확인 안 됨) |
 |---|---|---|---|
-| 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | lock manager 전역 mutex 하나 + condvar 전부 깨우기. INSERT만은 8 클라이언트까지 늘어 그룹 커밋은 아님 |
+| 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | (2026-12-16 tm_wait_events 측정, 재개 지점 7번) WAL flush 대기가 가장 크고 fsync당 1.5커밋(4 클라이언트): 그룹 커밋 묶음이 약함. lock manager 대기는 작음. 옛 추정: lock manager 전역 mutex |
 | 2 | scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 모름. 측정 1회라 다시 재서 확인부터 |
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
 | 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회, 미확인) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |

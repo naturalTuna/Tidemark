@@ -1107,30 +1107,48 @@ fn constant_query(columns: &[(&str, DataType)], rows: Vec<Vec<Value>>) -> Bound 
     }
 }
 
+/// The label and column names of a FROM item named `name` with columns
+/// `names`, after its alias (`AS label (c1, c2, ...)`, which may rename
+/// only the first columns).
+fn aliased(
+    name: &str,
+    mut names: Vec<String>,
+    alias: Option<&ast::TableAlias>,
+) -> Result<(String, Vec<String>)> {
+    let Some(a) = alias else {
+        return Ok((name.to_owned(), names));
+    };
+    let label = ident(&a.name);
+    if a.columns.len() > names.len() {
+        return Err(err(
+            code::INVALID_COLUMN_REFERENCE,
+            format!(
+                "table \"{label}\" has {} columns available but {} columns specified",
+                names.len(),
+                a.columns.len()
+            ),
+        ));
+    }
+    for (n, c) in names.iter_mut().zip(&a.columns) {
+        if c.data_type.is_some() {
+            return Err(SqlError::unsupported("column definition list"));
+        }
+        *n = ident(&c.name);
+    }
+    Ok((label, names))
+}
+
 /// A system view in FROM: its rows as constants.
 fn view_factor(
     name: &str,
     alias: Option<&ast::TableAlias>,
     v: sysviews::ViewRows,
 ) -> Result<(Plan, Scope)> {
-    let mut label = name.to_owned();
-    let mut names: Vec<String> = v.columns.iter().map(|(n, _)| (*n).to_owned()).collect();
-    if let Some(a) = alias {
-        label = ident(&a.name);
-        if a.columns.len() > names.len() {
-            return Err(err(
-                code::INVALID_COLUMN_REFERENCE,
-                format!(
-                    "table \"{label}\" has {} columns available but {} columns specified",
-                    names.len(),
-                    a.columns.len()
-                ),
-            ));
-        }
-        for (n, c) in names.iter_mut().zip(&a.columns) {
-            *n = ident(&c.name);
-        }
-    }
+    let (label, names) = aliased(
+        name,
+        v.columns.iter().map(|(n, _)| (*n).to_owned()).collect(),
+        alias,
+    )?;
     let cols = v
         .columns
         .iter()
@@ -1370,6 +1388,15 @@ pub struct Binder<'a> {
     /// values while the catalogs do not change: false once binding folded
     /// something that depends on the transaction or on the values.
     reusable: bool,
+    /// The CTEs visible where binding is (innermost WITH last).
+    ctes: Vec<BoundCte>,
+}
+
+/// A common table expression, bound where its WITH clause is.
+struct BoundCte {
+    name: String,
+    plan: Plan,
+    columns: Vec<OutCol>,
 }
 
 /// What a statement may see of its session and database.
@@ -1400,6 +1427,7 @@ impl<'a> Binder<'a> {
             env: None,
             params: None,
             reusable: true,
+            ctes: Vec::new(),
         }
     }
 
@@ -1677,6 +1705,13 @@ impl<'a> Binder<'a> {
                 version: None,
                 ..
             } if with_hints.is_empty() => {
+                if let [ast::ObjectNamePart::Identifier(i)] = name.0.as_slice()
+                    && let Some(cte) = self.ctes.iter().rev().find(|c| c.name == ident(i))
+                {
+                    // Inlined: every reference runs the CTE's query.
+                    let (plan, columns) = (cte.plan.clone(), cte.columns.clone());
+                    return derived(&cte.name.clone(), alias.as_ref(), plan, &columns);
+                }
                 let tname = object_name(name)?;
                 if let Some(v) = sysviews::view(&tname, self.cat, self.txn, self.env)? {
                     // A snapshot of the system state, taken now.
@@ -1685,24 +1720,11 @@ impl<'a> Binder<'a> {
                 }
                 let table = self.open_table(&tname, LockMode::AccessShare)?;
                 self.check_readable(&table, &tname)?;
-                let mut label = tname;
-                let mut names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-                if let Some(a) = alias {
-                    label = ident(&a.name);
-                    if a.columns.len() > names.len() {
-                        return Err(err(
-                            code::INVALID_COLUMN_REFERENCE,
-                            format!(
-                                "table \"{label}\" has {} columns available but {} columns specified",
-                                names.len(),
-                                a.columns.len()
-                            ),
-                        ));
-                    }
-                    for (n, c) in names.iter_mut().zip(&a.columns) {
-                        *n = ident(&c.name);
-                    }
-                }
+                let (label, names) = aliased(
+                    &tname,
+                    table.columns.iter().map(|c| c.name.clone()).collect(),
+                    alias.as_ref(),
+                )?;
                 let cols = table
                     .columns
                     .iter()
@@ -1721,20 +1743,77 @@ impl<'a> Binder<'a> {
                     Scope { cols },
                 ))
             }
+            ast::TableFactor::Derived {
+                lateral: false,
+                subquery,
+                alias,
+                sample: None,
+            } => {
+                let (plan, columns) = self.bind_query(subquery)?;
+                // Unaliased subqueries (allowed since PostgreSQL 16) have
+                // no label: their columns are referenced unqualified.
+                derived("", alias.as_ref(), plan, &columns)
+            }
             other => Err(SqlError::unsupported(format!("FROM item {other}"))),
         }
+    }
+
+    /// Binds a WITH clause: each CTE sees the ones before it.
+    fn bind_with(&mut self, w: &ast::With) -> Result<()> {
+        if w.recursive {
+            return Err(SqlError::unsupported("WITH RECURSIVE"));
+        }
+        let first = self.ctes.len();
+        for c in &w.cte_tables {
+            if c.from.is_some() {
+                return Err(SqlError::unsupported(format!("{c}")));
+            }
+            let name = ident(&c.alias.name);
+            if self.ctes[first..].iter().any(|x| x.name == name) {
+                return Err(err(
+                    code::DUPLICATE_ALIAS,
+                    format!("WITH query name \"{name}\" specified more than once"),
+                ));
+            }
+            // Bound once here so that errors in an unreferenced CTE are
+            // still reported, as in PostgreSQL; references copy the plan.
+            let (plan, mut columns) = self.bind_query(&c.query)?;
+            let (_, names) = aliased(
+                &name,
+                columns.iter().map(|c| c.name.clone()).collect(),
+                Some(&c.alias),
+            )?;
+            for (col, n) in columns.iter_mut().zip(names) {
+                col.name = n;
+            }
+            self.ctes.push(BoundCte {
+                name,
+                plan,
+                columns,
+            });
+        }
+        Ok(())
     }
 
     // ---- SELECT ----
 
     fn bind_query(&mut self, q: &ast::Query) -> Result<(Plan, Vec<OutCol>)> {
-        if q.with.is_some()
-            || q.fetch.is_some()
+        let visible = self.ctes.len();
+        let r = self.bind_query_body(q);
+        self.ctes.truncate(visible);
+        r
+    }
+
+    fn bind_query_body(&mut self, q: &ast::Query) -> Result<(Plan, Vec<OutCol>)> {
+        if q.fetch.is_some()
             || !q.locks.is_empty()
             || q.for_clause.is_some()
             || !q.pipe_operators.is_empty()
         {
             return Err(SqlError::unsupported(format!("query {q}")));
+        }
+        if let Some(w) = &q.with {
+            self.bind_with(w)?;
         }
         let order: &[ast::OrderByExpr] = match &q.order_by {
             None => &[],
@@ -3282,9 +3361,34 @@ fn ordinal(n: &str, len: usize, what: &str) -> Result<usize> {
     }
 }
 
+/// A subquery or CTE in FROM: its plan, with the output columns as the
+/// columns of a table labeled `name` (or its alias).
+fn derived(
+    name: &str,
+    alias: Option<&ast::TableAlias>,
+    plan: Plan,
+    columns: &[OutCol],
+) -> Result<(Plan, Scope)> {
+    let (label, names) = aliased(
+        name,
+        columns.iter().map(|c| c.name.clone()).collect(),
+        alias,
+    )?;
+    let cols = columns
+        .iter()
+        .zip(names)
+        .map(|(c, name)| ScopeCol {
+            table: label.clone(),
+            name,
+            ty: c.ty,
+        })
+        .collect();
+    Ok((plan, Scope { cols }))
+}
+
 fn merge_scopes(mut a: Scope, b: Scope) -> Result<Scope> {
     for c in &b.cols {
-        if a.cols.iter().any(|x| x.table == c.table) {
+        if !c.table.is_empty() && a.cols.iter().any(|x| x.table == c.table) {
             return Err(err(
                 code::DUPLICATE_ALIAS,
                 format!("table name \"{}\" specified more than once", c.table),

@@ -81,6 +81,16 @@ fn shift_left(e: &Expr, by: usize) -> Expr {
     e.map_columns(&|c| c - by)
 }
 
+/// `e` over a projection's output rewritten over its input.
+fn inline(e: &Expr, exprs: &[Expr]) -> Expr {
+    match e {
+        Expr::Column(i) => exprs[*i].clone(),
+        e => e
+            .rebuild(&mut |c| Ok(inline(c, exprs)))
+            .unwrap_or_else(|_| e.clone()),
+    }
+}
+
 fn filtered(plan: Plan, preds: Vec<Expr>) -> Plan {
     match and_all(preds) {
         Some(pred) => Plan::Filter {
@@ -155,13 +165,16 @@ fn push(plan: Plan, mut preds: Vec<Expr>) -> Plan {
             };
             filtered(join, above)
         }
-        Plan::Project { input, exprs } => filtered(
+        // A subquery's output: the predicates are rewritten over its input
+        // (as PostgreSQL pushes quals into subqueries) so that they reach
+        // its scans.
+        Plan::Project { input, exprs } => {
+            let inner = preds.iter().map(|p| inline(p, &exprs)).collect();
             Plan::Project {
-                input: Box::new(push(*input, Vec::new())),
+                input: Box::new(push(*input, inner)),
                 exprs,
-            },
-            preds,
-        ),
+            }
+        }
         Plan::Aggregate {
             input,
             group_by,
@@ -174,13 +187,10 @@ fn push(plan: Plan, mut preds: Vec<Expr>) -> Plan {
             },
             preds,
         ),
-        Plan::Sort { input, keys } => filtered(
-            Plan::Sort {
-                input: Box::new(push(*input, Vec::new())),
-                keys,
-            },
-            preds,
-        ),
+        Plan::Sort { input, keys } => Plan::Sort {
+            input: Box::new(push(*input, preds)),
+            keys,
+        },
         Plan::Distinct { input } => filtered(
             Plan::Distinct {
                 input: Box::new(push(*input, Vec::new())),

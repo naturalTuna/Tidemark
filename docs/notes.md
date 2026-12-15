@@ -149,6 +149,35 @@ move into DESIGN.md with it once reviewed.
   DML itself (25006).
 - Not yet: VERBOSE, FORMAT, BUFFERS and option lists (0A000).
 
+### Subqueries and CTEs (after step 30, not yet in DESIGN.md)
+
+Order of units (recommended): 1 subqueries in FROM and non-recursive WITH,
+2 uncorrelated subqueries in expressions (scalar, IN, EXISTS), 3 correlated
+subqueries, 4 WITH RECURSIVE. DESIGN r11 had deferred all of them.
+
+- Unit 1. A subquery in FROM is bound as its own plan; its output columns
+  become a scope labeled with the alias (`AS t (c1, ...)` may rename the
+  first columns). No alias is allowed (PostgreSQL 16+): the columns are
+  then referenced unqualified. LATERAL and column definition lists: 0A000.
+- WITH binds each CTE once where the clause is (later CTEs see earlier
+  ones; a CTE hides a table of the same name; duplicates are 42712), so an
+  unreferenced CTE is still checked and locked as in PG. Every reference
+  copies the bound plan: CTEs are always inlined. `MATERIALIZED` /
+  `NOT MATERIALIZED` are accepted and ignored. Comparison: PG 12+ inlines a
+  side-effect-free CTE referenced once and materializes one referenced
+  more than once (or marked MATERIALIZED); Oracle decides by heuristics
+  (`/*+ MATERIALIZE */`, `/*+ INLINE */`). With no volatile functions and
+  one snapshot per statement, inlining gives the same rows; the cost is
+  running a CTE once per reference. WITH RECURSIVE and data-modifying
+  CTEs: 0A000 for now.
+- Planner: predicates above a projection are rewritten over its input
+  (column references replaced by the projected expressions) and pushed
+  on, and pass through Sort, so an outer WHERE reaches the subquery's scans
+  and can pick an index (PG's qual pushdown into subqueries, and its
+  subquery pull-up makes most of them disappear). They stop at Aggregate,
+  Distinct and Limit. EXPLAIN shows no Subquery Scan node (projections are
+  not nodes).
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

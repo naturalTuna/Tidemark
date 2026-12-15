@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (그룹 커밋 가설 확인, heap 파일 크기 지연 조회)
+마지막 갱신: 2026-12-16 (서브쿼리/CTE 단위 1: FROM 서브쿼리와 WITH)
 
 ## 진행률
 
@@ -77,6 +77,9 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 9. (완료, 2026-12-16) EXPLAIN: 로드맵 이후 후보 중 운영성과 비교 가치가 크고 작은 것부터 골랐다(추천 순서: EXPLAIN → EXPLAIN ANALYZE → 서브쿼리/CTE → COPY → SSL → savepoint → pg_rewind). `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`가 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(PG 텍스트 형식, 비용·행 추정 없음: 통계 없는 규칙 기반 플래너). 코드 `sql::explain`, `Bound::Explain`, `planner::index_quals`; 테스트 `sql::explain_tests` 4개, `sql::prepared_tests::explain_shows_each_executions_parameter_values`. 설계는 `docs/notes.md` "EXPLAIN"(DESIGN 반영 대기). 단위 1(a68f821): 계획 표시.
    단위 2: EXPLAIN ANALYZE. 문장을 실제로 실행하고(DML 포함, PG와 같음) 노드마다 `(actual time=첫 행..전체 rows=n)`, 요청받지 못한 노드는 `(never executed)`, 끝에 `Execution Time`. 모든 연산자를 타이머로 감싼다(`exec::Instrument`, 시간은 입력 포함). DML 노드의 rows는 바뀐 행 수(PG는 RETURNING 없으면 0). reader 노드에서 DML의 ANALYZE는 25006. 테스트 `sql::explain_tests` 2개 추가, reader 거부 테스트에 추가. 실행 경로를 `Session::run_optimized`로 정리했다(DML마다 Rules 복제가 하나 늘었지만 측정은 안 함). VERBOSE·FORMAT·BUFFERS·옵션 목록은 0A000.
    다음 추천: 서브쿼리/CTE(SQL 범위의 가장 큰 공백), 이어서 COPY.
+
+10. (진행 중, 2026-12-16) 서브쿼리/CTE. 단위 순서(추천): 1 FROM 서브쿼리와 비재귀 WITH, 2 식 안의 비상관 서브쿼리(스칼라, IN, EXISTS), 3 상관 서브쿼리, 4 WITH RECURSIVE. 설계는 `docs/notes.md` "Subqueries and CTEs"(DESIGN 반영 대기).
+   단위 1(완료): FROM의 서브쿼리(별칭과 컬럼 별칭, 별칭 없음 허용은 PG 16과 같음)와 WITH. CTE는 WITH 위치에서 한 번 바인딩해 검사하고(참조 안 된 CTE의 오류도 보고), 참조마다 계획을 복사한다(항상 inline; MATERIALIZED는 받아들이고 무시). 플래너가 Project를 넘어(식 치환) 그리고 Sort를 넘어 조건을 밀어 넣어 바깥 WHERE가 서브쿼리 안의 스캔과 인덱스에 닿는다(Aggregate·Distinct·Limit에서 멈춤). LATERAL, WITH RECURSIVE, DML CTE는 0A000. 테스트 `sql::subquery_tests` 4개.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 

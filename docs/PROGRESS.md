@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-12 (30번 완료, 원인 미확인 문제와 다음 순서 정리)
+마지막 갱신: 2026-12-15 (26~30번 DESIGN r34 반영, 문서 정리)
 
 ## 진행률
 
@@ -24,17 +24,40 @@
 1. SETUP.md "새 VM 준비"대로 환경을 만들고 `git clone` 후 `make check`(네 가지 완료 조건)가 통과하는지 본다.
 2. 실제 psql 테스트: PG 18을 SETUP.md대로 `~/pg18`에 빌드한 뒤 `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 3. 30번(카탈로그 캐시 + 계획 재사용) 완료. 다음은 아래 "원인 미확인 문제와 다음 순서"의 추천 순서(간헐 테스트 실패 → TPC-B 동시성 프로파일링 → 페이지 접근 시 pruning)를 사용자가 확정하면 시작한다. 벤치마크를 다시 돌리려면 `bench/README.md`(make native 후 `bench/throughput.sh` 등, 한 번에 하나씩).
-4. DESIGN 반영 대기(사용자 지시가 있으면 r34로): docs/notes.md의 26번(카탈로그 뷰), 27번(문장 취소; r15의 CancelRequest·statement_timeout 문구와 r24의 "문장 취소가 없으므로" 문구 수정 포함), 28번(패키징), 29번(now() 함수). 결정 필요: musl 정적 빌드가 동시 조회에서 최대 5배 느림 → `make` 기본을 native로 바꿀지(추천) 등 (docs/notes.md "Comparison benchmarks").
+4. (해소, 2026-12-15) DESIGN 반영: 26~30번(카탈로그 뷰, 문장 취소, 패키징, now()와 native 기본 빌드, 카탈로그 캐시와 계획 재사용)을 r34로 옮겼다.
 
 0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → 29 비교 벤치마크(완료). **다음은 정해지지 않음**: docs/BENCHMARK.md 요약의 개선 순서 제안(카탈로그 캐시·계획 재사용, 페이지 접근 시 pruning, TPC-B 동시성 분석, 정적 빌드 할당기) 중에서 사용자가 고른다. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
-2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 로드맵 22번과 로드맵 이후 28번까지 끝났다).
+2. (해소, 2026-12-15) `CLAUDE.md`의 "현재 단계" 줄을 사용자 지시로 갱신했다.
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
    2026-12-12 30번 마무리 중 전체 `cargo test` 3회 중 2회에서 `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 "no promotion"(20초 안에 승격 없음)으로 실패했다(단독 5회와 나머지 전체 실행은 통과, 측정 직후 VM이 3시간 멈췄던 뒤). witness가 닫힌 연결을 후보에서 빼는 시점이 부하에 따라 늦어지는 것으로 추정; 원인은 확인하지 않았다.
 6. 원격 저장: origin은 GitHub(SSH). 커밋과 push는 사용자가 요청할 때 세션에서 하거나, 사용자가 `git push origin main`으로 올린다. `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
+## 재개 지점 (2026-12-15, 커밋하지 않은 작업 있음)
+
+작업 트리에 커밋하지 않은 변경이 있다 (`git status`로 확인):
+- 문서: DESIGN r34(26~30번 반영), notes.md 정리, CLAUDE.md 현재 단계, `docs/test-timing-review.md`(새 파일), 이 파일.
+- 테스트 수정:
+  - `cluster/client.rs`: 2개, lease 연장. 원래 간헐 실패의 원인을 재현으로 확인
+  - `cluster/node.rs`: 2개
+  - `wal/readers.rs`: 1개
+  - `wal/background.rs`: running-xacts 단언
+  - `replication/attach.rs`: `rows()`가 Err를 행으로 세던 문제 수정, 결정적 재현 테스트 2개 추가
+- 마지막 확인: fmt, clippy 통과, attach 모듈 테스트 14개 통과. 전체 `make check`는 수정 뒤에 다시 돌리지 않았다.
+
+VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측정, dmesg에 RCU stall과 soft lockup). 간헐 테스트 실패의 원인이다. 실험 제한: 모든 vCPU를 채우지 않는다, 테스트 반복은 vCPU 2개(`taskset -c 0,1`, `-j 2`), 반복 루프는 10분 이내, 커널 파라미터 변경과 재부팅은 사용자에게 먼저 묻는다.
+
+다음 순서 (`docs/test-timing-review.md`의 추천, 사용자 확인 대기):
+1. C 유형 4개(순서 가정)를 결정적으로 수정.
+2. A 기한 공통 상수, B 상한 정리, 단위 테스트의 D 설정.
+3. 위 변경을 커밋하고 push. 그다음 `/clear`.
+4. 통합 테스트 시간 배율(`TIDEMARK_TEST_TIME_SCALE`)은 설계를 먼저 보여 준다.
+5. TPC-B 프로파일링은 VM 조치(vCPU 2개, Hyper-V 확인, paravirt KVM) 뒤로 보류.
+
+원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 
 ## 원인 미확인 문제와 다음 순서 (2026-12-12 정리)
 
@@ -57,7 +80,7 @@
 1. 간헐 테스트 실패(4) 수정 — 작고, 완료 조건의 신뢰가 걸림.
 2. TPC-B 동시성 프로파일링(1) — perf로 잠금 대기 확인. 결과에 따라 lock manager 분할이 3보다 앞설 수 있음.
 3. 페이지 접근 시 pruning, 이어서 HOT 갱신.
-4. 문서: 26~30번 DESIGN r34 반영(사용자 지시 필요), CLAUDE.md 현재 단계 갱신.
+4. (완료, 2026-12-15) 문서: 26~30번 DESIGN r34 반영, CLAUDE.md 현재 단계 갱신.
 5. 그 뒤 후보: COPY, 서브쿼리/CTE/EXPLAIN, savepoint, SSL, pg_rewind.
 
 상용 DB와 비교한 장단점과 강점은 docs/BENCHMARK.md 끝 "상용 DB와 비교: 강점과 약점".
@@ -332,7 +355,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 삭제된 B+Tree 페이지는 재사용하지 않는다. 부모의 마지막 자식인 빈 leaf와 빈 내부 페이지는 삭제하지 않는다 (r8).
 - 빈 leaf 삭제는 부모를 찾으려고 부모 레벨을 왼쪽부터 훑는다 (큰 인덱스에서 느림).
 - CLOG 잘라내기 없음.
-- 카탈로그 캐시 없음: 조회마다 카탈로그 인덱스와 heap을 읽는다 (r10). 인덱스의 sys_index 행 찾기는 sys_index 스캔.
+- (30번에서 해소) 카탈로그 캐시: writer에 공유 캐시(r34). reader 노드에는 아직 없어 조회마다 카탈로그를 읽는다. 캐시 미스 때 인덱스의 sys_index 행 찾기는 sys_index 스캔.
 - 크래시 당시 진행 중이던 CREATE의 파일은 고아로 남는다 (PG와 같은 한계).
 - unique 오류 후 트랜잭션은 반드시 abort해야 한다 (넣은 heap 행이 남음). savepoint 없음.
 - (9단계에서 해소) SQL DDL.
@@ -358,7 +381,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 크래시 한 번마다 인덱스 엔트리 없는 미커밋 heap 행이 남을 수 있음 (보이지 않음, vacuum 대상).
 - TOAST 없음 (튜플은 한 페이지 이내).
 - smgr DROP 레코드 없음.
-- 복제 모드(r24): 동기 대상은 따라잡은 대기 사본 중 아무나 하나(이름별 우선순위 없음). 커밋 대기는 취소할 수 없다(문장 취소 없음; sync_strict는 대기 사본을 붙이거나 서버를 종료해야 풀린다). 기다리던 중 운영 노드가 죽으면 그 커밋은 재기동 뒤 로컬에 커밋되어 있다(PG와 같음). 강등된 동안의 커밋은 대기 사본에 없을 수 있다. replication_mode는 재시작해야 바뀐다.
+- 복제 모드(r24): 동기 대상은 따라잡은 대기 사본 중 아무나 하나(이름별 우선순위 없음). 커밋 대기는 문장 취소·statement_timeout으로 멈출 수 있다(27번, 커밋은 로컬에 남고 WARNING). 기다리던 중 운영 노드가 죽으면 그 커밋은 재기동 뒤 로컬에 커밋되어 있다(PG와 같음). 강등된 동안의 커밋은 대기 사본에 없을 수 있다. replication_mode는 재시작해야 바뀐다.
 - fencing(r25, 18번 단위 3까지): 검사는 StorageBackend를 지나는 쓰기만 본다 — 아카이브 디렉터리와 베이스 백업 디렉터리 쓰기는 검사하지 않는다(옛 운영 노드의 아카이브는 r17의 내용 비교가 검출). 대기 사본은 lease 없이 쓴다(받은 WAL의 재생). lease 없이는 종료 체크포인트도 쓰지 못해, witness가 죽은 채 lease가 만료된 운영 노드의 정상 종료는 abort로 끝난다(다음 기동이 복구). ha 모드에서는 수동 승격이 없다(`tidemark promote` 거절, promote 파일 무시): 전환은 운영 노드의 정상 종료로 한다. 따라서 sync 대기 사본이 붙은 운영 노드는 설정 변경을 위한 재시작도 전환이 된다. 대기 사본의 heartbeat 주기는 1초 고정이다. witness가 재시작하면 sync 목록과 resign을 잊어, leader가 다시 갱신할 때까지 자동 승격이 없다. 강등 확인을 기다리는 커밋은 witness에 닿지 못하면 lease 만료(다음 쓰기의 abort)까지 풀리지 않는다.
 - 전환(r22, r23): 수동만(자동 전환과 fencing은 18단계). pg_rewind 없음: 크래시한 옛 운영 노드와 분기점을 넘은 대기 사본은 새 베이스 백업으로 만든다. 실행 중 primary_address 변경 없음(재시작). 운영 노드의 종료는 연결된 대기 사본만 기다린다. replay_lsn 피드백은 메시지에 답할 때만 가서 한가한 운영 노드에서는 keepalive 주기만큼 늦다.
 - 백업·PITR(r16): 베이스 백업은 서버 쪽 디렉터리에만 쓴다(네트워크 백업은 15단계 이후), 한 번에 하나. pg_current_wal_lsn()·pg_switch_wal()은 pg_lsn이 없어 text. `SELECT tidemark_base_backup('x')`는 PG의 레코드 한 컬럼 대신 세 컬럼. 아카이브 복구 중 세그먼트는 아카이브를 우선한다. 아카이브 정리(오래된 세그먼트 삭제)는 운영자가 한다. `--archive` 없이 복원한 두 클러스터는 같은 timeline이 될 수 있다 (같은 아카이브에 쓰면 r17로 검출만 함).
@@ -367,7 +390,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - (20번에서 해소) ha 모드에서 모든 victim의 flush가 보류될 때의 동작.
 - 관측성: 자체 stderr 로그(r15). tracing 도입 여부는 open_questions에 남아 있다.
 - 복제(r19~r21): async만 (sync는 17단계). 전송은 암호화하지 않는다. 슬롯 없음: 끊긴 대기 사본의 세그먼트는 보존하지 않고, 실행 중인 대기 사본은 아카이브로 출처를 바꾸지 않는다(재시작 필요). 대기 사본은 읽기 질의를 받지 않는다(hot standby는 3단계). 대기 사본 쪽 아카이브·연쇄 복제 없음. restartpoint 동안 재생이 멈춘다. pg_stat_replication의 LSN은 text이고 sender는 pg_stat_activity에 없다.
-- 서버(r15): trust만, SSL 없음(거절), 프로토콜 3.0만. CancelRequest는 효과 없음(실행 중 문장 중단 불가, statement_timeout은 0만). COPY 없음. pg_catalog 없음(psql `\d`, JDBC 메타데이터 조회 불가). Bind마다 다시 바인딩·계획(계획 캐시 없음). 파라미터 타입은 추론하지 않음(ParameterDescription은 지정 없으면 text). 완료된 포털 재실행은 EmptyQueryResponse. 남은 행이 정확히 max_rows면 PG와 달리 바로 CommandComplete.
+- 서버(r15, r33, r34): SSL 없음(거절), 프로토콜 3.0만. 인증은 trust/SCRAM(25번). 문장 취소·statement_timeout은 27번에서 해소. COPY 없음. pg_catalog·information_schema 없음(tm_* 뷰와 SHOW TABLES/DESCRIBE만, psql `\d`와 JDBC 메타데이터 조회 불가). prepared 문장은 바인딩 결과를 재사용(30번). 파라미터 타입은 추론하지 않음(ParameterDescription은 지정 없으면 text). 완료된 포털 재실행은 EmptyQueryResponse. 남은 행이 정확히 max_rows면 PG와 달리 바로 CommandComplete.
 - `listen_addresses='*'`는 0.0.0.0만 받는다 (IPV6_V6ONLY를 설정할 수 없어 [::] bind가 실패, 로그만 남김). startup의 알 수 없는 파라미터는 FATAL 42704. database/user 이름은 검사하지 않음.
 - SET은 롤백되지 않음, SET LOCAL과 SHOW ALL 없음. pg_locks의 FK 키 잠금은 locktype 'key'(PG에 없음). pg_stat_activity에 backend_type 등 없음. 내장 세션(db.session())도 목록에 보인다.
 - 종료 시 실행 중인 문장은 끝날 때까지 최대 5초 기다리고, 그 뒤에는 남겨 둔 채 체크포인트 후 종료 (미완료 트랜잭션은 다음 기동 시 복구가 abort).

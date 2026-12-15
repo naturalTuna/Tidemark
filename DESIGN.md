@@ -4,6 +4,15 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r34 (2026-12-15)
+  - [추가] [카탈로그 조회 뷰] (26단계): 자체 접두사 tm_의 조회 시 계산 뷰 tm_tables/tm_columns/tm_indexes/tm_constraints/tm_users, 뷰 이름 예약, SHOW TABLES·DESCRIBE·SHOW COLUMNS. MySQL·Oracle·PG와 비교. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [추가] [문장 취소와 statement_timeout] (27단계): 세션별 Interrupt(취소 플래그 + 문장 마감 시각), 안전 지점 폴링, 57014, CancelRequest 비밀 키, pg_cancel_backend, 동기 복제 커밋 대기의 취소, pg_sleep. (docs/notes.md에서 이동)
+  - [수정] [프로토콜]의 "CancelRequest는 받고 연결을 닫는다. 실행 중인 문장을 중단하는 기능은 없다"와 [세션 설정]의 "statement_timeout(0만)"을 위 항목으로 대체. [복제 모드] sync_strict의 "문장 취소가 없으므로" 문구를 수정.
+  - [추가] [패키징] (28단계, 29단계에서 기본 변경): `make`는 native(glibc) 빌드, `make static`은 musl 정적 바이너리, make install/dist, systemd unit 예시. 정적 빌드가 동시 조회에서 최대 5배 느려 기본을 native로 정함(29단계, 추천). (docs/notes.md에서 이동)
+  - [추가] now()/CURRENT_TIMESTAMP/transaction_timestamp()/LOCALTIMESTAMP (29단계, pgbench TPC-B용): 트랜잭션 시작 시각, timestamp 타입.
+  - [수정] [카탈로그]의 "카탈로그 캐시를 두지 않는다"(r10)를 노드 공유 카탈로그 캐시와 세대 카운터 무효화로 대체 (30단계). SI 트랜잭션이 스냅샷 뒤에 생성·삭제된 테이블을 본다(PG와 같음).
+  - [수정] [프로토콜]의 "파라미터를 리터럴로 치환, Bind마다 다시 바인딩·계획"(r15)을 prepared 문장의 바인딩 결과 재사용으로 대체 (30단계). 유틸리티 문장은 리터럴 치환 유지.
+  - [추가] tasks에 30번(카탈로그 캐시 + 계획 재사용).
 - r33 (2026-12-11)
   - [수정] [인증과 접속]: "trust만"과 allowed_clients(r15)를 SCRAM-SHA-256 인증, 사용자 카탈로그 sys_user, ROLE/USER DDL과 superuser 검사, 접속 규칙 파일 access.conf로 대체 (25단계; 구현 중 추천대로 정함, docs/notes.md에서 이동). PG(pg_authid + pg_hba.conf), Oracle(데이터 사전 사용자 + listener valid node checking), MySQL(user@host 계정)과 비교.
   - [수정] [서버 실행]: 설정에서 allowed_clients 제거, initdb에 -U/--pwfile/--auth와 기본 access.conf.
@@ -241,19 +250,32 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 기동 시 shared_buffers ≥ max_connections × 16 + 64 페이지를 검사한다 (세션당 동시 pin 상한 추정 16). 근거: clock-sweep의 give-up 규칙은 pool이 동시 pin 수보다 충분히 커야 한다 (docs/notes.md).
 - 종료: SIGINT/SIGTERM을 받으면 새 접속을 받지 않고, 각 세션에 FATAL 57P01을 보내고 소켓을 닫는다 (실행 중인 문장은 끝까지 실행된다). 최대 5초 기다린 뒤 체크포인트를 하고 프로세스를 끝낸다. 끝나지 않은 트랜잭션은 다음 기동 시 복구로 abort된다.
   근거: 세션 스레드는 동기 read에 묶여 있어 소켓을 닫는 것이 유일한 깨우기 방법이다. 커밋은 동기라 체크포인트 없이 끝나도 정합성은 같고, 체크포인트는 다음 기동의 redo를 줄인다.
+- statement_timeout(기본 0 = 없음, r34)도 tidemark.conf로 설정한다.
 - 로그(r15): stderr에 `시각 수준 [pid] 메시지` 한 줄씩 (접속·종료·FATAL·기동·종료 단계·autovacuum 오류). 자체 구현, 의존성 없음.
+
+[패키징] (r34, 28단계; 29단계에서 기본 변경)
+- `make`(= `make native`)는 호스트 glibc로 빌드한다. `make static`은 x86_64-unknown-linux-musl 완전 정적 바이너리(static-pie, 공유 라이브러리 없음, 어느 x86_64 Linux에서나 실행)를 만든다. 빌드의 C는 psm 어셈블리(sqlparser 스택 가드)뿐이라 호스트 gcc로 어셈블하고(`CC_x86_64_unknown_linux_musl=gcc`) `rustup target add`만 있으면 된다. 정적 glibc는 glibc-static이 필요하고 정적 NSS 경고가 있어 제외.
+  근거: musl의 malloc이 다중 스레드에서 느려 정적 빌드가 CPU 위주 동시 조회에서 최대 5배 느리다(29단계 측정). 서버는 속도로 평가되므로 기본은 native, 이식성이 필요하면 정적 파일. 별도 할당기(jemalloc/mimalloc)는 musl용 C 툴체인과 의존성이 필요해 넣지 않는다.
+- `make install`(PREFIX, DESTDIR; cargo 없이 사용자로 빌드 후 root로 설치): bin/tidemark(strip), share/tidemark/tidemark.service, share/doc/tidemark/SETUP.md. `make install-static`, `make uninstall`, `make check`(완료 조건 네 가지), `make dist`(같은 배치의 tarball, unit은 /usr/local/bin).
+- systemd unit 예시(`packaging/tidemark.service`): Type=simple, 전용 사용자, 데이터는 /var/lib/tidemark/data, SIGTERM 종료와 60초 제한(체크포인트), stderr 로그는 journald, Restart=on-failure, 기본 hardening. reload 없음(access.conf는 접속마다 다시 읽고 나머지는 재시작). sd_notify 없음.
+- 비교: PG는 배포판 패키지(postgresql-N-server, pg_ctl, 버전별 unit), Oracle은 설치기(OUI)와 dbca, MySQL은 tarball과 배포판 패키지. Tidemark는 CockroachDB·etcd처럼 파일 하나.
 
 [프로토콜] (r15)
 - 프로토콜 3.0. 클라이언트가 3.x(x>0)를 요청하면 NegotiateProtocolVersion으로 3.0을 알린다. SSLRequest와 GSSENCRequest에는 'N'.
 - startup 후 AuthenticationOk, ParameterStatus(server_version=18.0, server_encoding/client_encoding=UTF8, DateStyle=ISO, MDY, IntervalStyle=postgres, TimeZone=UTC, integer_datetimes=on, standard_conforming_strings=on, is_superuser=on, application_name, session_authorization), BackendKeyData(pid = 세션 번호, 비밀 키), ReadyForQuery.
   client_encoding이 UTF8(대소문자·하이픈 무시) 이외면 FATAL 22023.
-- CancelRequest는 받고 연결을 닫는다. 실행 중인 문장을 중단하는 기능은 없다 (실행기에 인터럽트 지점이 없음).
+- CancelRequest는 BackendKeyData의 비밀 키(세션마다 /dev/urandom 4바이트, 상수 시간 비교)로 그 세션의 실행 중 문장을 취소하고 연결을 닫는다 (r34, [문장 취소와 statement_timeout]).
 - simple query: 문장마다 RowDescription/DataRow(텍스트)/CommandComplete, 빈 문자열은 EmptyQueryResponse, notice는 NoticeResponse, 오류는 ErrorResponse(S, V, C, M) 후 나머지 문장을 건너뛴다. ReadyForQuery의 상태는 Session::status.
 - extended query: Parse(이름 있는/없는 문장, $n 파라미터, 지정된 타입 OID), Bind(파라미터와 결과 모두 텍스트·바이너리 형식, 타입별 PG 바이너리 표현), Describe(S: ParameterDescription + RowDescription 또는 NoData, P: RowDescription 또는 NoData), Execute(max_rows가 있으면 PortalSuspended로 나눠 보냄), Close, Flush, Sync.
   오류가 나면 Sync까지 메시지를 버린다. 이름 없는 문장/포털은 다음 Parse/Bind가 덮어쓴다.
-- 파라미터는 Bind 시 문장 AST의 $n 자리를 리터럴로 바꾼다: 텍스트 값은 문자열 리터럴(unknown 타입, 문맥 타입을 따름), Parse가 타입 OID를 지정했으면 그 타입으로 CAST, NULL은 NULL.
+- 파라미터(r34로 개정, 30단계): 질의와 DML은 첫 Execute가 $n을 `Expr::Param`으로 둔 채 바인딩하고, 그 결과를 prepared 문장에 캐시한다(바인딩 전에 읽은 카탈로그 세대, 바인딩이 잡은 relation lock 목록과 함께; 포털이 공유). 이후 실행은 그 lock을 다시 잡고 문장 스냅샷을 잡은 뒤 세대를 다시 확인하고, 파라미터를 상수로 바꿔(`params::instantiate`) 최적화한다. 세대가 바뀌었거나 카탈로그를 바꾼 트랜잭션이면 다시 바인딩한다.
+  타입: 지정된 타입은 Execute에서 값을 변환하고, 지정되지 않은 파라미터는 text로 두어 쓰이는 자리에서 변환한다 (예전 리터럴과 같은 의미; 같은 $1을 다른 타입 문맥에 써도 된다. PG는 Parse에서 타입 하나로 정한다). 입력 오류는 Execute에서 난다 (PG는 Bind).
+  캐시하지 않는 것(매번 다시 바인딩): 파라미터가 있는 LIMIT/OFFSET, pg_current_wal_lsn(), 시스템 뷰와 SHOW TABLES/DESCRIBE, reader 노드. 유틸리티 문장은 예전처럼 $n을 리터럴로 치환한다(텍스트 값은 unknown 문자열 리터럴, 지정 타입은 CAST, NULL은 NULL).
+  now()와 동의어는 prepared 문장에서 `Expr::TxnStart`로 바인딩해 실행마다 트랜잭션 시작 시각으로 바꾼다 (simple query는 바인딩 때 상수로 접는다).
+  Describe(문장·포털)는 세대가 유효하면 캐시에서 답한다 (libpq는 PQexecPrepared마다 Describe 포털을 보낸다).
+  비교: PG plancache는 처음 다섯 번 custom plan 뒤 비용이 낫지 않으면 generic plan, relation 단위 sinval 무효화. Oracle은 library cache에서 세션 간 커서 공유(bind peeking, adaptive cursor sharing). Tidemark는 세션별 바인딩 결과 캐시, 항상 custom plan(규칙 기반 플래너가 싸고 값을 볼 수 있음), 세대 단위 전체 무효화.
   ParameterDescription은 지정된 타입, 지정되지 않았으면 text(25)로 알린다 (PG는 문맥에서 추론).
-  근거: 바인더에 파라미터 타입 추론을 넣지 않고 PG의 unknown 리터럴 규칙을 재사용한다. 문장은 Bind마다 다시 바인딩·계획한다 (계획 캐시 없음).
+  근거: 바인더에 파라미터 타입 추론을 넣지 않고 PG의 unknown 리터럴 규칙을 재사용한다. 29단계 벤치마크에서 Bind마다 다시 바인딩·계획하는 비용이 점 조회 차이의 대부분이어서 30단계에서 재사용을 넣었다.
 - Describe P의 결과 컬럼은 실행 없이 바인딩만 해서 구한다 (블록 안이면 그 트랜잭션, 아니면 버리는 트랜잭션).
 - 묵시적 트랜잭션(r32): 블록 밖의 문장은 메시지 그룹(simple query 메시지 하나, extended는 첫 Execute부터 Sync까지)의 트랜잭션 하나를 공유하고, 그룹이 끝날 때 커밋한다 (PG와 같음).
   - 그룹 안의 오류는 그때까지의 문장을 모두 롤백하고 세션을 idle로 돌린다 (명시 블록과 달리 실패 상태가 남지 않음). Bind/Describe 등 문장 밖의 오류도 같다.
@@ -264,7 +286,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 한 메시지로 보낸 문장들의 원자성은 클라이언트가 기대하는 의미이고, 드라이버의 파이프라인(여러 Execute 뒤 Sync 하나)도 이를 전제로 한다. 커밋 결과는 CommandComplete 뒤, ReadyForQuery 전에 정해진다 (PG와 같음; 커밋 실패는 ErrorResponse).
 
 [세션 설정] (r15)
-- SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(0만), transaction_isolation(SHOW).
+- SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(r34: 문장마다의 제한 시간, tidemark.conf에서도 설정), transaction_isolation(SHOW).
   알 수 없는 이름은 42704. SET은 트랜잭션과 무관하게 즉시 적용된다 (PG는 롤백되면 되돌림). SET LOCAL은 0A000.
 - version()은 'PostgreSQL 18.0 (tidemark 0.1.0)', current_database(), current_user를 지원한다.
 - pg_stat_activity(pid, datname, usename, application_name, client_addr, backend_start, xact_start, state, query)와 pg_locks(locktype, relation, transactionid, mode, granted, pid)는 pg_stat_user_tables처럼 조회 시 계산하는 가상 relation이다.
@@ -376,6 +398,28 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 테이블 lock 모드는 PG의 8가지(AccessShare ~ AccessExclusive)와 같은 충돌표를 쓴다.
 - 행 갱신 충돌 시 xmax 트랜잭션의 종료를 lock manager로 기다린 뒤 재시도한다 (PG의 튜플 lock 단계는 두지 않는다). 대기 순서의 공정성은 보장하지 않는다.
 - SAVEPOINT와 하위 트랜잭션은 지원하지 않는다 (필요해지면 open_questions로).
+- now(), transaction_timestamp(), CURRENT_TIMESTAMP, LOCALTIMESTAMP(r34, 29단계)는 모두 트랜잭션 시작 시각이고 타입은 timestamp다 (timestamptz 없음, TimeZone은 UTC). statement_timestamp()/clock_timestamp()는 없다.
+
+[카탈로그 조회 뷰] (r34, 26단계)
+- 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password).
+  sys_*는 저장 구조, tm_*는 사용자 인터페이스다 (Oracle의 obj$/col$ 대 DBA_/USER_ 뷰, PG의 pg_class + information_schema, MySQL의 information_schema). sys_tables 같은 이름은 sys_constraint/sys_index와 한 글자 차이라 피했다.
+- tm_users는 모두 읽을 수 있고 verifier가 없다 (sys_user는 superuser만; PG의 pg_roles 대 pg_authid).
+- 뷰는 문장의 MVCC 스냅샷으로 읽어 자기 트랜잭션의 미커밋 DDL이 보인다 (PG와 같음). size_bytes는 파일의 블록 수 × 8192 (읽지 못하면 NULL; 빈 공간은 계산하지 않음).
+- 뷰 이름은 예약어다: 같은 이름의 CREATE TABLE/INDEX는 42P07.
+- SHOW TABLES(사용자 테이블, 컬럼 table_name, 정렬), DESCRIBE/DESC t, SHOW COLUMNS FROM|IN t(column_name, data_type, not_null, default_value; 시스템 뷰도 됨). 바인더에서 tm_* 뷰와 같은 행의 상수 질의로 바인딩한다 (extended Describe와 reader 노드에서도 동작). 테이블에 AccessShare lock, 없으면 42P01, 태그 `SELECT n`. LIKE/LIMIT/FULL/FROM 형식과 EXPLAIN t는 0A000. 모델은 MySQL (PG는 psql의 \dt/\d, Oracle은 SQL*Plus DESCRIBE).
+- 스키마 한정 이름(information_schema.*, pg_catalog.*)은 없다: psql `\d`는 여전히 동작하지 않는다. GUI 도구 호환이 필요해지면 다시 본다 (r32).
+
+[문장 취소와 statement_timeout] (r34, 27단계; PG의 SIGINT/SIGALRM + CHECK_FOR_INTERRUPTS와 비교)
+- 세션마다 `Interrupt`(취소 플래그 + 문장 마감 시각)를 둔다. 오래 걸리는 코드가 안전 지점에서 폴링하고 57014("canceling statement due to user request" / "... due to statement timeout")로 실패하며, 오류는 다른 오류처럼 문장을 중단한다(블록은 실패 상태, 묵시적 트랜잭션은 롤백). 시그널과 타이머 스레드 없이 다른 스레드가 플래그를 세우고, 마감은 폴링 때 시계와 비교한다.
+- 안전 지점: seq scan의 heap 페이지마다, index scan의 TID마다(범위 수집 중 1024개마다), nested loop 내부 행 1024개마다, pg_sleep, 모든 lock 대기(테이블, xid를 통한 행, 키). lock 대기는 `LockManager::wake_all`로 깨어나고 문장 마감까지만 기다린다. 커밋은 중단하지 않는다.
+- 취소의 유효 구간은 질의 메시지 도착부터 ReadyForQuery까지다(simple은 메시지, extended는 Execute마다). idle 중 취소는 무시하고, 구간 카운터로 늦게 온 취소가 다음 문장을 치지 않게 한다 (PG에는 이 경쟁이 있다).
+- statement_timeout은 문장마다(여러 문장 simple query 안에서도, PG 13+), extended는 Execute마다 (Parse/Bind/Describe는 재지 않음; PG는 첫 Parse/Bind부터).
+- CancelRequest는 연결을 닫아 답하고(PG와 같음) access.conf를 적용하지 않는다(키가 자격). 틀린 키·pid는 로그만 남긴다. 대기 사본은 무시한다.
+- `SELECT pg_cancel_backend(pid)`(정수 리터럴만): superuser는 아무 세션이나, 그 밖에는 같은 사용자의 세션만. 세션이 있으면 true(idle이어도), 없으면 false와 PG의 WARNING.
+- 동기 복제(sync/sync_strict) 커밋 대기는 취소나 statement_timeout으로 대기를 멈춘다: 커밋은 로컬 WAL에 남고, WARNING "canceling wait for synchronous replication due to user request|statement timeout; the transaction has already committed locally, but might not have been replicated to the standby" (PG와 같은 문구). 취소는 소비되어 메시지의 뒤 문장은 실행된다. 그룹의 묵시적 커밋은 자기 statement_timeout 구간을 갖고 extended의 Sync에서도 취소할 수 있다.
+- CREATE INDEX는 빌드의 heap 페이지 사이에서(취소하면 인덱스 롤백), VACUUM은 prune 단계의 페이지 사이와 인덱스 단계 전에 검사한다(인덱스 항목을 지우기 시작하면 끝까지 한다). autovacuum은 충돌 lock 요청으로 취소되지 않는다(그대로).
+- `SELECT pg_sleep(n)`(숫자 리터럴, 최상위만; void를 ''로 출력): 테스트와 비교용.
+- 비교: Oracle ALTER SYSTEM CANCEL SQL과 Resource Manager 한도, MySQL KILL QUERY와 max_execution_time(SELECT만).
 
 [카탈로그]
 - DDL은 트랜잭션의 일부다 (PG와 동일). `BEGIN; CREATE TABLE ...; ROLLBACK;`이면 테이블이 사라진다.
@@ -383,7 +427,12 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 기존 MVCC/WAL/vacuum을 재사용하고, 크래시 후에도 커밋 기준으로 정확하며, reader 노드가 WAL 재생만으로 카탈로그를 일관되게 읽는다. sqllogictest의 PG 비교와도 맞는다.
   비용: 카탈로그 캐시 무효화, DROP한 파일의 커밋 후 삭제, 롤백된 CREATE의 파일 정리가 필요하다.
 - 시스템 테이블은 내부 이름 sys_class(relation), sys_attribute(컬럼), sys_index(인덱스 정의)를 쓰고, 16384 미만의 고정 relation id를 갖는다. pg_catalog 호환은 이후 이 위의 뷰로 제공한다.
-- 처음에는 카탈로그 캐시를 두지 않는다. 조회는 트랜잭션 스냅샷으로 카탈로그 인덱스를 통해 MVCC로 읽는다 (자기 트랜잭션의 미커밋 DDL도 보인다).
+- 카탈로그 캐시(r34, 30단계; r10의 "캐시 없음"을 대체): writer 노드마다 모든 세션이 공유하는 캐시 하나(`catalog::cache`)에 이름·OID별 relation, 테이블의 인덱스·제약·참조하는 FK, 사용자를 둔다. 없는 이름도 캐시한다.
+  항목은 최신 커밋된 정의이고, 미스 때 새 카탈로그 스냅샷으로 읽는다 (PG의 catalog snapshot; 트랜잭션 스냅샷이 아님).
+  무효화는 세대 카운터 하나: 카탈로그 행을 쓴 트랜잭션은 끝날 때(커밋·abort) 결과가 보인 뒤, lock을 풀기 전에 카운터를 올린다(그 lock을 기다린 세션이 옛 정의를 읽지 않게). 새 세대의 조회는 캐시를 비우고, 변경 전에 시작한 로드는 저장하지 않는다. 항목 10,000개에서도 비운다.
+  카탈로그를 바꾼 트랜잭션은 캐시를 거치지 않고 자기 스냅샷으로 읽는다(자기 미커밋 DDL이 보인다). reader 노드는 아직 캐시가 없다 (재생이 어떤 커밋이 카탈로그를 바꿨는지 모른다).
+  동작 변화: SI 트랜잭션이 스냅샷 뒤에 생성·삭제된 테이블을 본다 (PG와 같음; 데이터는 여전히 그 스냅샷으로 읽는다).
+  비교: PG는 백엔드마다 catcache/relcache와 lock 획득 때 처리하는 shared-invalidation 메시지(항목 단위), Oracle은 SGA의 공유 dictionary cache(객체 단위 무효화). Tidemark는 Oracle처럼 공유하되 전체 무효화(단순; DDL은 드물다).
 - relation 이름 중복은 sys_class(relname) unique 인덱스로 막는다. B+Tree unique 검사(PG의 _bt_check_unique: 같은 키의 heap 튜플을 넣은 트랜잭션이 진행 중이면 종료를 기다린 뒤 재확인, 커밋된 살아 있는 행이면 중복 오류)는 이를 위해 8단계에서 구현하고 10단계 PK/UNIQUE가 재사용한다.
 - Xid(1)은 항상 커밋된 것으로 취급하는 부트스트랩 xid다 (initdb가 쓰는 카탈로그 행). 일반 xid는 2부터.
 - OID는 16384부터 하나의 카운터로 발급하고 relfilenode = oid로 시작한다. control 파일과 8192개마다의 NEXTOID WAL 레코드로 보존해 크래시 후 재사용하지 않는다.
@@ -408,7 +457,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - NOT NULL, CHECK, PRIMARY KEY, UNIQUE, FOREIGN KEY.
 - 제약은 시스템 테이블 sys_constraint(PG pg_constraint 대응: 이름, 종류, 테이블, 인덱스, 컬럼 목록, CHECK 식)에 둔다.
 - CHECK 식은 SQL 텍스트로 저장하고 사용할 때마다 다시 바인딩한다 (PG는 식 트리를 직렬화한 conbin). 결과가 false인 행만 거부한다 (NULL은 통과).
-  근거: 식 직렬화 형식을 따로 설계·유지하지 않는다. 카탈로그 캐시가 없어 문장마다 다시 바인딩하는 비용을 감수한다.
+  근거: 식 직렬화 형식을 따로 설계·유지하지 않는다. 식은 캐시하지 않아 문장마다 다시 바인딩하는 비용을 감수한다 (카탈로그 캐시(r34)는 정의 행만 캐시한다).
 - NOT NULL은 sys_attribute.attnotnull로만 표현한다 (PG 18의 NOT NULL용 pg_constraint 행은 두지 않는다).
 - PRIMARY KEY는 unique 인덱스 + 컬럼 NOT NULL + indisprimary, 테이블당 하나. UNIQUE는 unique 인덱스. 인덱스 이름이 곧 제약 이름이다.
 - 제약 이름은 PG 규칙을 따른다 (t_pkey, t_a_key, t_a_check / 여러 컬럼을 참조하는 CHECK는 t_check, 충돌 시 숫자 접미사). 오류는 23502, 23505, 23514.
@@ -528,7 +577,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   따라잡음: sender가 flush된 WAL을 모두 보냈고 대기 사본이 그 지점까지 flush했다고 보고한 때 (PG walsender의 catchup → streaming). 그 전의 대기 사본은 커밋을 기다리게 하지 않는다.
 - sync의 강등과 복귀(r24): 따라잡은 대기 사본이 하나도 없으면 강등 상태이고 커밋은 기다리지 않는다. 강등되는 때는 마지막 동기 대기 사본의 연결이 끝났을 때(wal_sender_timeout 포함)와, 어떤 커밋이 sync_timeout을 넘겨 기다렸을 때다. 뒤의 경우 모든 대기 사본이 다시 따라잡아야 한다. 강등과 복귀는 로그에 남긴다.
   근거: 연결은 살아 있는데 flush가 멈춘 대기 사본(디스크 정지 등)을 wal_sender_timeout(60초)보다 빨리 떼어 내야 RTO 목표에 맞는다 (Data Guard NET_TIMEOUT과 같은 역할).
-- sync_strict(r24): 강등하지 않는다. 따라잡은 대기 사본이 없으면 커밋은 기다린다 (기동 직후 포함). 서버 종료가 기다리는 커밋을 WARNING과 함께 풀어 주며, 그 커밋은 로컬에는 이미 커밋되어 있다 (PG가 대기 취소 때 하는 것과 같음). 문장 취소가 없으므로 그 밖에 푸는 방법은 대기 사본을 붙이는 것뿐이다.
+- sync_strict(r24): 강등하지 않는다. 따라잡은 대기 사본이 없으면 커밋은 기다린다 (기동 직후 포함). 서버 종료가 기다리는 커밋을 WARNING과 함께 풀어 주며, 그 커밋은 로컬에는 이미 커밋되어 있다 (PG가 대기 취소 때 하는 것과 같음). 그 밖에는 대기 사본을 붙이거나, 문장 취소·statement_timeout(r34)으로 대기를 멈춘다(커밋은 로컬에 남고 WARNING).
 - pg_stat_replication.sync_state(r24): 따라잡아 커밋이 기다리는 대상인 대기 사본은 'sync', 그 밖(모드가 async이거나 아직 따라잡는 중)은 'async'. PG는 ANY에서 'quorum'을 보이지만 대상이 사실상 하나라 'sync'로 둔다.
 
 [전환과 fencing]
@@ -834,8 +883,9 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 25. SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙
 26. 카탈로그 조회 뷰(자체 이름) + SHOW TABLES / DESCRIBE
 27. 문장 취소(CancelRequest) + statement_timeout
-28. 패키징 (정적 바이너리, Makefile의 make / make install)
+28. 패키징 (정적 바이너리, Makefile의 make / make install; 29단계 뒤 make 기본은 native, r34)
 29. 비교 벤치마크 (같은 하드웨어에서 PG 등과 처리량, 복구 시간, 전환 RTO)
+30. 카탈로그 캐시 + prepared 문장의 계획 재사용 (r34)
 </tasks>
 
 <rust_guidelines>

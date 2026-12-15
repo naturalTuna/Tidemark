@@ -40,7 +40,7 @@ struct Proc {
 }
 
 impl Proc {
-    fn spawn(dir: &Path, port: u16, opts: &[&str]) -> Self {
+    fn spawn(dir: &Path, port: u16, opts: &[String]) -> Self {
         let log = dir.with_extension("log");
         let mut cmd = Command::new(BIN);
         cmd.args(["witness", "-D", dir.to_str().unwrap()])
@@ -94,7 +94,15 @@ fn witness_process_grants_keeps_state_and_fails_over() {
     std::fs::write(&secret, format!("{SECRET}\n")).unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
     let port = free_port();
-    let opts = ["secret_file=secret", "lease_time=1s", "lease_margin=200ms"];
+    let (lease, margin) = (
+        common::scaled(Duration::from_secs(1)),
+        common::scaled(Duration::from_millis(200)),
+    );
+    let opts = [
+        "secret_file=secret".to_owned(),
+        format!("lease_time={}ms", lease.as_millis()),
+        format!("lease_margin={}ms", margin.as_millis()),
+    ];
     let client = || {
         WitnessClient::new(
             &format!("127.0.0.1:{port}"),
@@ -110,7 +118,7 @@ fn witness_process_grants_keeps_state_and_fails_over() {
     let sync = ["b".to_owned()];
     assert!(matches!(
         a.renew("a", 0, &sync).unwrap(),
-        Renewal::Granted { epoch: 1, time, .. } if time == Duration::from_secs(1)
+        Renewal::Granted { epoch: 1, time, .. } if time == lease
     ));
     assert_eq!(
         b.heartbeat("b", Lsn(100)).unwrap(),
@@ -134,12 +142,16 @@ fn witness_process_grants_keeps_state_and_fails_over() {
             leader: "a".into()
         }
     );
-    assert!(matches!(
-        a.renew("a", 1, &sync)
-            .unwrap_or_else(|_| a.renew("a", 1, &sync).unwrap()),
-        Renewal::Granted { epoch: 1, .. }
-    ));
-    let renewed = Instant::now();
+    let Renewal::Granted {
+        epoch: 1,
+        requested: renewed,
+        ..
+    } = a
+        .renew("a", 1, &sync)
+        .unwrap_or_else(|_| a.renew("a", 1, &sync).unwrap())
+    else {
+        panic!("no lease");
+    };
 
     // The leader goes silent: b is promoted, no sooner than a lease and
     // the margin after the last renewal.
@@ -153,8 +165,8 @@ fn witness_process_grants_keeps_state_and_fails_over() {
         }
         assert!(started.elapsed() < common::DEADLINE, "no promotion");
     }
-    // `renewed` was taken after the grant; allow for that gap.
-    assert!(renewed.elapsed() >= Duration::from_millis(1100));
+    // The renewal was sent before it was granted, so the bound is exact.
+    assert!(renewed.elapsed() >= lease + margin);
     assert_eq!(
         a.renew("a", 1, &[]).unwrap(),
         Renewal::NotLeader {

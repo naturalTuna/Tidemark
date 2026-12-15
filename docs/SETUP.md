@@ -36,6 +36,7 @@ cargo fmt --check
 - `cargo test`에는 실제 O_DIRECT 파일 I/O 테스트와 kill -9 테스트(`tests/crash.rs`, 자기 자신을 작업 모드로 다시 실행해 SIGKILL)가 들어 있다. 이 테스트들은 `target/tmp` 아래에 임시 디렉터리를 만든다.
 - 처음 실행할 때 crates.io에서 의존성을 내려받는다 (인터넷 필요).
 - `make check`도 같은 네 명령을 실행한다.
+- 느린 환경(타이머 깨우기가 늦는 VM 등)에서는 `TIDEMARK_TEST_TIME_SCALE=N`(양의 정수, 기본 1)으로 통합 테스트가 설정하는 제품 시간(lease_time, lease_margin, sync_timeout, wal_sender_timeout, reader_flush_timeout)과 그에 맞춘 sleep·하한을 N배로 늘린다. 테스트는 그만큼 느려진다. 대기 기한(`DEADLINE` 120초)과 주기 설정(checkpoint_timeout)은 그대로다. 개발 VM에서 테스트를 반복할 때는 `taskset -c 0,1 cargo test -j 2 -- --test-threads=2`.
 
 ## 빌드와 설치 (패키징, 28번)
 

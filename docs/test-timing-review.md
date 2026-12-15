@@ -81,7 +81,6 @@
 - `tests/standby.rs` reader 테스트의 `attached < 14s`: writer의 주기적 running-xacts 목록(15초, 설정 불가)과 구분하는 상한이라 15초 넘는 멈춤은 구분할 수 없다.
 - `sql::tests::statement_timeout_and_pg_sleep`의 "pg_sleep(0.06) 두 번이 각각 100ms 안"은 40ms 넘게 멈추면 timeout이 날 수 있다(D 유형).
 - `tests/psql.rs`의 취소는 1초 뒤 SIGINT를 보낸다. psql이 그때까지 질의를 보내지 못했으면 다르게 실패한다(C 유형, 수동 실행 테스트).
-- 통합 테스트의 제품 시간(lease, sync_timeout 등)은 `TIDEMARK_TEST_TIME_SCALE` 설계를 먼저 보여 준다(다음 순서 4번).
 
 ## lease 창 테스트 (2026-12-16)
 
@@ -91,3 +90,13 @@
 - `a_closed_connection_drops_the_standby_from_the_candidates`: 연결을 닫은 뒤 후보 목록에서 c가 빠지는 것을 직접 기다린다(시각 상한 단언 제거). 연결 종료 처리를 빼면 기한까지 기다리다 실패하는 것을 확인했다.
 - `cluster::node`의 테스트는 `a_reader_is_ordered_to_lead_and_renews_on_the_same_connection`으로 이름을 바꿨다. 대기 사본 b를 sync 목록에서 빼 어떤 순서로도 승격되지 않게 했다. "reader가 sync 대기 사본보다 먼저"는 Core 단위 테스트 `a_reader_is_promoted_before_any_standby`가 맡는다.
 - 하한 단언(`>= lease + margin`)의 기준을 grant 응답을 받은 시각에서 요청을 보낸 시각(`requested`, grant보다 앞섬)으로 바꿨다. 응답이 늦게 도착하면 "too early"로 실패했다(vCPU 2개 반복 3회 중 1회 재현).
+
+## 테스트 시간 배율 (2026-12-16)
+
+`TIDEMARK_TEST_TIME_SCALE=N`(양의 정수, 기본 1; 잘못된 값이면 테스트가 panic). 제품 코드는 바꾸지 않았다: `tests/common`의 `scaled(d)`와 `setting(name, d)`(`name=<ms>ms`)가 통합 테스트 쪽에서 곱한다.
+- 늘리는 것: 마감 성격의 제품 시간(`tests/fencing.rs`의 lease 2초·margin 200ms, `tests/witness.rs`의 lease 1초·margin 200ms, `tests/standby.rs`의 sync_timeout·wal_sender_timeout·reader_flush_timeout)과, 그 시간에서 나온 sleep(갱신 대기 300ms, lease 만료 대기)과 하한 단언(승격이 lease 전에 일어나지 않음, sync_timeout만큼 기다림, sync_strict가 sync_timeout보다 오래 기다림).
+- 늘리지 않는 것: `DEADLINE`(이미 120초), 주기 설정(checkpoint_timeout 1초: 키워도 느려지기만 한다), 제품에서 설정할 수 없는 시간(writer의 running-xacts 15초 주기와 그에 묶인 `attached < 14s`), 단위 테스트(앞 단위에서 정리; lease 동작 자체를 검사하는 keeper 테스트만 실제 시간 의존).
+- `tests/witness.rs`의 하한도 요청을 보낸 시각(`requested`) 기준으로 바꿔 정확한 lease + margin으로 단언한다.
+- 확인: 배율 1과 3에서 witness·fencing·standby 통과(배율 3: witness 1.7→4.1초, fencing 39→63초).
+- 비교: PG의 TAP 테스트는 `PG_TEST_TIMEOUT_DEFAULT`로 대기 기한만 늘린다(제품 timeout은 각 테스트가 정함). 여기서는 기한은 이미 길게 두었고, 배율은 제품 시간을 늘리는 쪽이다.
+- 한계: 배율은 확률을 낮출 뿐이다. 멈춤이 늘린 lease보다 길면 전환 테스트는 여전히 설계대로 다른 동작을 한다(D 유형).

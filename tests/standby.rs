@@ -843,7 +843,7 @@ fn a_standby_is_promoted_after_the_primary_is_killed() {
             format!("replication_secret_file={}", p(&secret)),
             "wal_retrieve_retry_interval=100ms".to_owned(),
             // A keepalive every second.
-            "wal_sender_timeout=2s".to_owned(),
+            common::setting("wal_sender_timeout", Duration::from_secs(2)),
             format!("backup_directory={}", p(&bk)),
         ]
     };
@@ -1079,7 +1079,7 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
         format!("replication_secret_file={}", p(&secret)),
         format!("backup_directory={}", p(&bk)),
         "autovacuum=off".to_owned(),
-        "sync_timeout=2s".to_owned(),
+        common::setting("sync_timeout", Duration::from_secs(2)),
     ];
     let standby_opts = vec![
         format!("primary_address=127.0.0.1:{rport}"),
@@ -1118,7 +1118,7 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
     signal(&standby, "-STOP");
     let slow = Instant::now();
     insert(&mut c, 110..120);
-    assert!(slow.elapsed() >= Duration::from_millis(1900));
+    assert!(slow.elapsed() >= common::scaled(Duration::from_millis(1900)));
     primary.wait_log("within sync_timeout; replication is degraded to async");
     let before = degradations(&primary);
     insert(&mut c, 120..130);
@@ -1164,7 +1164,7 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
         "INSERT INTO t VALUES (150, 'strict')".into(),
     )));
     // Longer than sync_timeout, which does not apply.
-    assert!(still_waiting(&c, Duration::from_secs(3)));
+    assert!(still_waiting(&c, common::scaled(Duration::from_secs(3))));
     assert_eq!(other.one("SELECT count(*) FROM t"), "150");
 
     // The standby comes back and takes the commit record.
@@ -1457,7 +1457,7 @@ fn a_frozen_reader_is_excluded_and_attaches_again() {
         "max_wal_senders=2".to_owned(),
         format!("replication_port={rport}"),
         format!("replication_secret_file={}", p(&secret)),
-        "reader_flush_timeout=500ms".to_owned(),
+        common::setting("reader_flush_timeout", Duration::from_millis(500)),
         // Checkpoints are the page writes that have to happen.
         "checkpoint_timeout=1s".to_owned(),
     ];

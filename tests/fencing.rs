@@ -15,6 +15,18 @@
 
 mod common;
 
+/// The witness's lease time and margin in these tests (scaled).
+const LEASE: Duration = Duration::from_secs(2);
+const MARGIN: Duration = Duration::from_millis(200);
+
+fn witness_opts() -> Vec<String> {
+    vec![
+        "secret_file=secret".to_owned(),
+        common::setting("lease_time", LEASE),
+        common::setting("lease_margin", MARGIN),
+    ]
+}
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -324,13 +336,9 @@ fn a_primary_writes_only_under_the_witness_lease() {
         assert_eq!(epoch(d), 0, "never led");
     }
 
-    const LEASE: Duration = Duration::from_secs(2);
+    let lease = common::scaled(LEASE);
     let (wport, aport) = (free_port(), free_port());
-    let witness_opts = vec![
-        "secret_file=secret".to_owned(),
-        "lease_time=2s".to_owned(),
-        "lease_margin=200ms".to_owned(),
-    ];
+    let witness_opts = witness_opts();
     let node_opts = |name: &str| {
         vec![
             format!("witness_address=127.0.0.1:{wport}"),
@@ -371,7 +379,7 @@ fn a_primary_writes_only_under_the_witness_lease() {
     // Several lease times of writes: the lease is renewed.
     let start = Instant::now();
     let mut n = 1;
-    while start.elapsed() < LEASE * 3 {
+    while start.elapsed() < lease * 3 {
         c.try_query(&format!("INSERT INTO t VALUES ({n})")).unwrap();
         n += 1;
         std::thread::sleep(Duration::from_millis(200));
@@ -391,7 +399,7 @@ fn a_primary_writes_only_under_the_witness_lease() {
     // aborts the server before it reaches storage.
     witness.stop();
     primary.wait_log("could not renew the writer lease of epoch 1", 1);
-    std::thread::sleep(LEASE + Duration::from_millis(200));
+    std::thread::sleep(lease + common::scaled(MARGIN));
     let r = c.try_query("INSERT INTO t VALUES (-1)");
     assert!(r.is_err(), "committed without a lease: {r:?}");
     let status = primary.wait_exit();
@@ -442,11 +450,7 @@ fn the_witness_promotes_the_synchronous_standby() {
 
     let wport = free_port();
     let (aport, arepl, bport, brepl) = (free_port(), free_port(), free_port(), free_port());
-    let witness_opts = vec![
-        "secret_file=secret".to_owned(),
-        "lease_time=2s".to_owned(),
-        "lease_margin=200ms".to_owned(),
-    ];
+    let witness_opts = witness_opts();
     // Both nodes carry the settings of both roles.
     let opts = |name: &str, repl: u16, peer: u16| {
         vec![
@@ -510,13 +514,13 @@ fn the_witness_promotes_the_synchronous_standby() {
     // the witness promotes once the lease and its margin have passed.
     insert(&mut c, 10..40);
     // The renewal that names b as synchronous has long gone out.
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(common::scaled(Duration::from_millis(300)));
     drop(c);
     let killed = Instant::now();
     na.kill();
     nb.wait_log("the witness orders this standby to lead epoch 2", 1);
     assert!(
-        killed.elapsed() >= Duration::from_millis(1500),
+        killed.elapsed() >= common::scaled(Duration::from_millis(1500)),
         "promoted {:?} after the kill, within the old lease",
         killed.elapsed()
     );
@@ -553,7 +557,7 @@ fn the_witness_promotes_the_synchronous_standby() {
     let mut na = Proc::spawn("server", &a, aport, &aopts);
     nb.wait_log("standby \"a\" has caught up", 1);
     insert(&mut c, 50..60);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(common::scaled(Duration::from_millis(300)));
 
     // A planned switchover: the primary shuts down cleanly and gives its
     // lease up, and the witness promotes the standby that has all of its
@@ -628,16 +632,7 @@ fn pair(a_failpoints: Option<&str>) -> Pair {
             format!("backup_directory={}", p(&bk)),
         ]
     };
-    let witness = Proc::spawn(
-        "witness",
-        &wdir,
-        wport,
-        &[
-            "secret_file=secret".to_owned(),
-            "lease_time=2s".to_owned(),
-            "lease_margin=200ms".to_owned(),
-        ],
-    );
+    let witness = Proc::spawn("witness", &wdir, wport, &witness_opts());
     let mut na = Proc::spawn_env("server", &a, aport, &opts("a", arepl, brepl), a_failpoints);
     let mut c = Client::connect(aport);
     c.try_query("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
@@ -654,7 +649,7 @@ fn pair(a_failpoints: Option<&str>) -> Pair {
     // A commit that b confirms, then time for the renewal that names b
     // as synchronous.
     c.try_query("INSERT INTO t VALUES (10)").unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(common::scaled(Duration::from_millis(300)));
     Pair {
         _tmp: t,
         witness,
@@ -809,16 +804,7 @@ impl SharedCluster {
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(tidemark(&["initdb", "-U", "tester", "-D", p(&shared)]).0);
         let wport = free_port();
-        let witness = Proc::spawn(
-            "witness",
-            &wdir,
-            wport,
-            &[
-                "secret_file=secret".to_owned(),
-                "lease_time=2s".to_owned(),
-                "lease_margin=200ms".to_owned(),
-            ],
-        );
+        let witness = Proc::spawn("witness", &wdir, wport, &witness_opts());
         Self {
             t,
             witness,
@@ -919,10 +905,10 @@ fn a_reader_takes_over_the_shared_storage_after_the_writer_is_killed() {
     a.kill();
 
     r.wait_log("the witness orders this reader to lead epoch 2", 1);
-    // The witness counts lease_time + lease_margin (2.2 s) from the
+    // The witness counts lease_time + lease_margin (2.2 s, scaled) from the
     // writer's last renewal, at most a third of a lease before the kill.
     assert!(
-        killed.elapsed() >= Duration::from_millis(1300),
+        killed.elapsed() >= common::scaled(Duration::from_millis(1300)),
         "promoted before the old lease and its margin ran out"
     );
     r.wait_log("starting as the writer", 1);
@@ -1137,7 +1123,7 @@ fn a_standby_follows_the_promoted_reader_without_a_timeline_switch() {
     // The writer is killed with a transaction open. The standby is
     // synchronous and has every commit, but the reader is preferred.
     insert(&mut ca, 10..40);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(common::scaled(Duration::from_millis(300)));
     ca.try_query("BEGIN").unwrap();
     insert(&mut ca, 100..150);
     drop(ca);
@@ -1155,7 +1141,7 @@ fn a_standby_follows_the_promoted_reader_without_a_timeline_switch() {
         1,
     );
     insert(&mut cw, 40..70);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(common::scaled(Duration::from_millis(300)));
     let log = s.log_text();
     assert!(
         !log.contains("switching from timeline")

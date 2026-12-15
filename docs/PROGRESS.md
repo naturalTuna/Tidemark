@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (lease 창 테스트를 결정적으로)
+마지막 갱신: 2026-12-16 (테스트 시간 배율)
 
 ## 진행률
 
@@ -46,7 +46,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 1. (완료, 2026-12-16) C 유형 4개 수정, A·B·D 정리.
 2. 위 변경을 커밋하고 push. 그다음 `/clear`.
 3. (완료, 2026-12-16) cluster의 lease 창 테스트 3개를 결정적으로 바꿨다(witness 후보 조회 API, grant 전 heartbeat; `docs/test-timing-review.md` "lease 창 테스트").
-3a. 다음: 통합 테스트 시간 배율(`TIDEMARK_TEST_TIME_SCALE`) 설계를 먼저 보여 준다.
+3a. (완료, 2026-12-16) 통합 테스트 시간 배율 `TIDEMARK_TEST_TIME_SCALE`(`docs/test-timing-review.md` "테스트 시간 배율", 사용법은 SETUP.md "확인"). 이로써 간헐 테스트 실패(원인 미확인 4번) 정리를 마쳤다.
 4. TPC-B 프로파일링은 VM 조치(vCPU 2개, Hyper-V 확인, paravirt KVM) 뒤로 보류.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
@@ -60,7 +60,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 | 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | lock manager 전역 mutex 하나 + condvar 전부 깨우기. INSERT만은 8 클라이언트까지 늘어 그룹 커밋은 아님 |
 | 2 | scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 모름. 측정 1회라 다시 재서 확인부터 |
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
-| 4 | 간헐 테스트 실패 | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
+| 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
 | 5 | 측정 중 VM이 3시간 멈춤 | 30번 재측정 중. 4번 실패가 그 직후 | 모름 (VM/호스트 쪽일 수 있음) |
 | 6 | 수동 승격 약 1초 (PG 0.15초) | 후보: promote 파일 100ms 폴링, restartpoint, timeline 생성 | 단계별 시간 미측정 |
 | 7 | 같은 작업의 WAL이 PG보다 13~40% 많음 | | 64비트 xid 헤더, HOT 없어 갱신마다 인덱스 레코드 |

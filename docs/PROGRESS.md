@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (테스트 시간 배율)
+마지막 갱신: 2026-12-16 (갱신 시 pruning)
 
 ## 진행률
 
@@ -48,6 +48,8 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 3. (완료, 2026-12-16) cluster의 lease 창 테스트 3개를 결정적으로 바꿨다(witness 후보 조회 API, grant 전 heartbeat; `docs/test-timing-review.md` "lease 창 테스트").
 3a. (완료, 2026-12-16) 통합 테스트 시간 배율 `TIDEMARK_TEST_TIME_SCALE`(`docs/test-timing-review.md` "테스트 시간 배율", 사용법은 SETUP.md "확인"). 이로써 간헐 테스트 실패(원인 미확인 4번) 정리를 마쳤다.
 4. TPC-B 프로파일링은 VM 조치(vCPU 2개, Hyper-V 확인, paravirt KVM) 뒤로 보류.
+5. (단위 완료, 2026-12-16) 갱신 시 pruning: 새 버전이 페이지에 안 들어가면 그 페이지를 prune하고 다시 시도(페이지 flag `PRUNABLE`, line pointer 256개 상한). 설계와 측정은 `docs/notes.md` "Pruning on update"(DESIGN 반영 대기). 효과는 heap bloat 절반(scale 1 TPC-B, branches·tellers 20 → 10~11페이지), TPS는 같거나 약간 낮음. 큰 효과는 HOT가 있어야 한다: 다음 추천은 HOT 갱신.
+   같은 날 전체 `cargo test` 1회에서 `tests/fencing.rs`의 `a_reader_takes_over_the_shared_storage_after_the_writer_is_killed`가 "exited with"(158행, 프로세스 종료)로 실패했다. 출력을 걸러서 로그를 남기지 못했고, 이후 11회(fencing 9회, 전체 2회)는 통과했다. 이 테스트는 UPDATE가 없어 이번 변경의 경로를 타지 않는다. 원인 미확인(원인 미확인 표 4번에 추가). 다음에 보이면 전체 출력을 저장한다.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 
@@ -60,18 +62,18 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 | 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | lock manager 전역 mutex 하나 + condvar 전부 깨우기. INSERT만은 8 클라이언트까지 늘어 그룹 커밋은 아님 |
 | 2 | scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 모름. 측정 1회라 다시 재서 확인부터 |
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
-| 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
+| 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회, 미확인) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
 | 5 | 측정 중 VM이 3시간 멈춤 | 30번 재측정 중. 4번 실패가 그 직후 | 모름 (VM/호스트 쪽일 수 있음) |
 | 6 | 수동 승격 약 1초 (PG 0.15초) | 후보: promote 파일 100ms 폴링, restartpoint, timeline 생성 | 단계별 시간 미측정 |
 | 7 | 같은 작업의 WAL이 PG보다 13~40% 많음 | | 64비트 xid 헤더, HOT 없어 갱신마다 인덱스 레코드 |
 
 확인하지 않은 정합성 의심: reader에서 CREATE INDEX가 죽은 버전을 빠뜨릴 수 있음(indcheckxmin 없음), 종료 체크포인트 뒤 running-xacts 기록.
-원인을 아는 것(참고): 갱신이 한 행에 몰리면 느려짐(scale 1 TPC-B 약 3배) — HOT·페이지 접근 시 pruning 없음.
+원인을 아는 것(참고): 갱신이 한 행에 몰리면 느려짐(scale 1 TPC-B 약 3배) — HOT 없음(갱신 시 pruning은 2026-12-16에 추가, 효과는 heap bloat 절반에 그침).
 
 다음 순서 (추천, 사용자 확정 전):
 1. 간헐 테스트 실패(4) 수정 — 작고, 완료 조건의 신뢰가 걸림.
 2. TPC-B 동시성 프로파일링(1) — perf로 잠금 대기 확인. 결과에 따라 lock manager 분할이 3보다 앞설 수 있음.
-3. 페이지 접근 시 pruning, 이어서 HOT 갱신.
+3. 페이지 접근 시 pruning(갱신 시 pruning으로 완료, 2026-12-16), 이어서 HOT 갱신.
 4. (완료, 2026-12-15) 문서: 26~30번 DESIGN r34 반영, CLAUDE.md 현재 단계 갱신.
 5. 그 뒤 후보: COPY, 서브쿼리/CTE/EXPLAIN, savepoint, SSL, pg_rewind.
 

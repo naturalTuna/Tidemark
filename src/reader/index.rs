@@ -423,10 +423,11 @@ mod tests {
     }
 
     /// The page without its checksum field (bytes 8..12 of the header),
-    /// which is stamped only on the copy that goes to disk.
+    /// which is stamped only on the copy that goes to disk, and its flags
+    /// (bytes 12..14: hints, which only the writer clears).
     fn masked(page: &[u8]) -> Vec<u8> {
         let mut p = page.to_vec();
-        p[8..12].fill(0);
+        p[8..14].fill(0);
         p
     }
 

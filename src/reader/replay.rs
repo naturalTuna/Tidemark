@@ -370,10 +370,10 @@ mod tests {
     }
 
     /// The page without its checksum field (stamped only on the way to
-    /// disk).
+    /// disk) and its flags (hints, which only the writer clears).
     fn masked(page: &[u8]) -> Vec<u8> {
         let mut p = page.to_vec();
-        p[8..12].fill(0);
+        p[8..14].fill(0);
         p
     }
 

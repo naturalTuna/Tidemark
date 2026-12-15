@@ -29,7 +29,7 @@ use super::visibility::{Me, satisfies_mvcc};
 use crate::buffer::{BufferError, BufferPool, BufferTag, PageMut};
 use crate::storage::StorageError;
 use crate::storage::backend::RelFileId;
-use crate::storage::page::{BlockNumber, PageKind, is_new_page};
+use crate::storage::page::{self, BlockNumber, PageKind, is_new_page, page_flags};
 use crate::storage::slotted::{SlotId, SlottedPage};
 use crate::txn::{
     CommandId, Isolation, Snapshot, Transaction, TransactionError, TransactionManager, TxnError,
@@ -40,6 +40,14 @@ use crate::wal::record::{BlockRef, Record, RmgrId};
 
 /// Marker for "no target block yet".
 const NO_TARGET: u32 = u32::MAX;
+
+/// A page with this many line pointers is not pruned on the way. Without
+/// HOT every pruned version leaves a DEAD line pointer until vacuum, so a
+/// page holding one often-updated row would fill up with them, and each
+/// update would then prune again for the space of one version. Past this
+/// many (a eighth of the page) the update moves to another page instead.
+const PRUNE_MAX_SLOTS: u16 =
+    (crate::storage::page::PAGE_SIZE / (8 * crate::storage::slotted::LINE_POINTER_SIZE)) as u16;
 
 /// `info` values of heap WAL records.
 pub mod info {
@@ -218,7 +226,7 @@ impl HeapFile {
     /// visibility checks; an existing xmax is an error). See
     /// [`HeapFile::update_mvcc`] for transactions.
     pub fn update(&self, tid: Tid, new_tuple: &[u8], xid: Xid, cid: CommandId) -> Result<Tid> {
-        match self.update_checked(tid, new_tuple, xid, cid, &|page| {
+        match self.update_checked(tid, new_tuple, xid, cid, None, &|page| {
             check_updatable(page, tid).map(|()| None)
         })? {
             TmResult::Ok(t) => Ok(t),
@@ -238,21 +246,24 @@ impl HeapFile {
         let xid = txn.write_xid()?;
         let cid = txn.command_id();
         let tm = txn.tm();
-        self.update_checked(tid, new_tuple, xid, cid, &|page| {
+        self.update_checked(tid, new_tuple, xid, cid, Some(tm), &|page| {
             satisfies_update(page, tid, xid, cid, tm)
         })
     }
 
-    /// The new version goes on the same page when it fits. Otherwise the old
-    /// page and a target page are locked together in block order and both
-    /// changes are logged in one record. `check` decides, under the old
-    /// page's lock, whether the update may proceed.
+    /// The new version goes on the same page when it fits, if need be
+    /// after pruning the page (with `prune`, the transaction manager that
+    /// decides what is dead; see [`HeapFile::prune_if_full`]). Otherwise the
+    /// old page and a target page are locked together in block order and
+    /// both changes are logged in one record. `check` decides, under the
+    /// old page's lock, whether the update may proceed.
     fn update_checked(
         &self,
         tid: Tid,
         new_tuple: &[u8],
         xid: Xid,
         cid: CommandId,
+        prune: Option<&dyn TransactionManager>,
         check: &dyn Fn(&[u8]) -> Result<Option<TmResult>>,
     ) -> Result<TmResult> {
         check_size(new_tuple)?;
@@ -262,7 +273,14 @@ impl HeapFile {
             if let Some(r) = check(&page)? {
                 return Ok(r);
             }
-            if let Some(p) = place(&mut page, tid.blk, new_tuple)? {
+            let mut placed = place(&mut page, tid.blk, new_tuple)?;
+            if placed.is_none()
+                && let Some(tm) = prune
+                && self.prune_if_full(tid.blk, &mut page, tm)?
+            {
+                placed = place(&mut page, tid.blk, new_tuple)?;
+            }
+            if let Some(p) = placed {
                 stamp_xmax(&mut page, tid, xid, cid, Some(p.tid))?;
                 let mut b = BlockRef::new(self.rel, tid.blk);
                 b.data = xmax_data(tid.slot, xid, cid);
@@ -466,10 +484,64 @@ impl HeapFile {
     ) -> Result<Prune> {
         let pin = self.pool.fetch(self.tag(blk))?;
         let mut page = pin.write();
-        let mut out = Prune::default();
         if is_new_page(&page) {
-            return Ok(out);
+            return Ok(Prune::default());
         }
+        let (mut out, _) = self.prune_locked(blk, &mut page, horizon, tm)?;
+        let p = SlottedPage::open(&page[..])?;
+        out.dead = (0..p.slot_count())
+            .map(SlotId)
+            .filter(|&s| {
+                p.item_id(s)
+                    .is_some_and(|id| id.state == crate::storage::slotted::ItemState::Dead)
+            })
+            .map(|slot| Tid { blk, slot })
+            .collect();
+        Ok(out)
+    }
+
+    /// Pruning on the way (PostgreSQL's heap_page_prune_opt): an update
+    /// whose new version does not fit on its page prunes that page first,
+    /// if a deletion or update has happened there since the last prune
+    /// ([`page_flags::PRUNABLE`]), with the current horizon. The page stays
+    /// locked, so the update then retries on it. Returns whether any space
+    /// was freed. As with vacuum's prune, the removed versions keep DEAD
+    /// line pointers until vacuum removes their index entries.
+    fn prune_if_full(
+        &self,
+        blk: BlockNumber,
+        page: &mut PageMut<'_>,
+        tm: &dyn TransactionManager,
+    ) -> Result<bool> {
+        if page::flags(page) & page_flags::PRUNABLE == 0
+            || SlottedPage::open(&page[..])?.slot_count() >= PRUNE_MAX_SLOTS
+        {
+            return Ok(false);
+        }
+        let (_, freed) = self.prune_locked(blk, page, tm.oldest_xmin(), tm)?;
+        if freed {
+            self.pool
+                .fsm()
+                .record(self.rel, blk.0, free_for_insert(page)?);
+        }
+        Ok(freed)
+    }
+
+    /// Prunes the locked, initialized page `blk` and logs a PRUNE record
+    /// if a version was removed (then returning true). Clears
+    /// [`page_flags::PRUNABLE`] when no version left can still become
+    /// dead. `dead` of the result is left empty.
+    fn prune_locked(
+        &self,
+        blk: BlockNumber,
+        page: &mut PageMut<'_>,
+        horizon: Xid,
+        tm: &dyn TransactionManager,
+    ) -> Result<(Prune, bool)> {
+        let mut out = Prune::default();
+        // Versions that may still become dead: deleted ones some snapshot
+        // sees, ones being deleted, and ones being inserted.
+        let mut pending = 0usize;
         let mut newly_dead = Vec::new();
         let mut newest_removed = Xid::INVALID;
         {
@@ -487,13 +559,26 @@ impl HeapFile {
                         }
                         newly_dead.push(slot)
                     }
-                    VacuumState::Live | VacuumState::DeleteInProgress => out.live += 1,
-                    VacuumState::RecentlyDead => out.recently_dead += 1,
-                    VacuumState::InsertInProgress => {}
+                    VacuumState::Live => out.live += 1,
+                    VacuumState::DeleteInProgress => {
+                        out.live += 1;
+                        pending += 1;
+                    }
+                    VacuumState::RecentlyDead => {
+                        out.recently_dead += 1;
+                        pending += 1;
+                    }
+                    VacuumState::InsertInProgress => pending += 1,
                 }
             }
         }
-        if !newly_dead.is_empty() {
+        let flags = page::flags(page);
+        let clear = pending == 0 && flags & page_flags::PRUNABLE != 0;
+        if clear {
+            page::set_flags(page, flags & !page_flags::PRUNABLE);
+        }
+        let freed = !newly_dead.is_empty();
+        if freed {
             let mut p = SlottedPage::open(&mut page[..])?;
             for &slot in &newly_dead {
                 p.mark_dead(slot)?;
@@ -504,18 +589,11 @@ impl HeapFile {
             b.data = newly_dead.iter().flat_map(|s| s.0.to_le_bytes()).collect();
             let mut rec = Record::new(RmgrId::Heap, info::PRUNE);
             rec.main = newest_removed.0.to_le_bytes().to_vec();
-            self.log1(rec, b, &mut page);
+            self.log1(rec, b, page);
+        } else if clear {
+            page.mark_dirty_hint();
         }
-        let p = SlottedPage::open(&page[..])?;
-        out.dead = (0..p.slot_count())
-            .map(SlotId)
-            .filter(|&s| {
-                p.item_id(s)
-                    .is_some_and(|id| id.state == crate::storage::slotted::ItemState::Dead)
-            })
-            .map(|slot| Tid { blk, slot })
-            .collect();
-        Ok(out)
+        Ok((out, freed))
     }
 
     /// Vacuum's last heap step: marks `slots` of `blk` (DEAD, and no longer
@@ -989,7 +1067,7 @@ fn redo_xmax(page: &mut [u8], d: &[u8], new: Option<Tid>) -> Result<()> {
     let slot = SlotId(u16_at(d, 0)?);
     let xmax = Xid(u64_at(d, 2)?);
     let cmax = CommandId(u32_at(d, 10)?);
-    let mut p = SlottedPage::open(page)?;
+    let mut p = SlottedPage::open(&mut *page)?;
     let item = p
         .get_item_mut(slot)
         .ok_or(HeapError::Redo("missing tuple"))?;
@@ -997,6 +1075,7 @@ fn redo_xmax(page: &mut [u8], d: &[u8], new: Option<Tid>) -> Result<()> {
     if let Some(n) = new {
         tuple::set_ctid(item, n)?;
     }
+    mark_prunable(page);
     Ok(())
 }
 
@@ -1195,8 +1274,16 @@ fn stamp_xmax(
     if let Some(n) = new_tid {
         tuple::set_ctid(item, n)?;
     }
+    mark_prunable(page);
     page.mark_dirty();
     Ok(())
+}
+
+/// Notes that a version on the page has been deleted or updated (also in
+/// redo, so that pages rebuilt from WAL prune too).
+fn mark_prunable(page: &mut [u8]) {
+    let f = page::flags(page);
+    page::set_flags(page, f | page_flags::PRUNABLE);
 }
 
 #[cfg(test)]
@@ -1998,6 +2085,154 @@ mod tests {
                 VacuumState::Dead,
                 "no snapshot holds it any more"
             );
+        }
+
+        /// Updates the row at `tid` to `id` in a transaction of its own.
+        fn update_committed(e: &Env, tid: Tid, id: i64) -> Tid {
+            let mut t = e.begin(Isolation::ReadCommitted);
+            let x = t.write_xid().unwrap();
+            let TmResult::Ok(n) = e
+                .heap
+                .update_mvcc(tid, &row(id, x, t.command_id()), &mut t)
+                .unwrap()
+            else {
+                panic!("not updated");
+            };
+            t.commit().unwrap();
+            n
+        }
+
+        fn page_flags_of(e: &Env, blk: BlockNumber) -> u16 {
+            let pin = e.engine.pool().fetch(BufferTag { rel: REL, blk }).unwrap();
+            page::flags(&pin.read())
+        }
+
+        fn prune_records(mem: &Arc<MemBackend>) -> usize {
+            super::records(mem)
+                .into_iter()
+                .filter(|(_, r)| r.rmgr == RmgrId::Heap && r.info == info::PRUNE)
+                .count()
+        }
+
+        /// How many versions of the row in this module fit on an empty
+        /// page without pruning.
+        fn versions_per_page() -> usize {
+            let size = row(0, Xid(1), CommandId(0))
+                .len()
+                .next_multiple_of(crate::storage::slotted::ITEM_ALIGN)
+                + crate::storage::slotted::LINE_POINTER_SIZE;
+            (crate::storage::page::PAGE_SIZE - crate::storage::page::PAGE_HEADER_SIZE) / size
+        }
+
+        #[test]
+        fn a_row_updated_many_times_stays_on_its_page_until_the_slot_limit() {
+            let e = env();
+            let fit = versions_per_page();
+            assert!(
+                fit < usize::from(PRUNE_MAX_SLOTS),
+                "the test needs pruning to matter"
+            );
+            let mut tid = committed_row(&e, 0);
+            let mut on_first = 0;
+            for i in 1..=600 {
+                tid = update_committed(&e, tid, i);
+                if tid.blk == BlockNumber(0) {
+                    on_first += 1;
+                }
+            }
+            // Pruned on the way: the first page takes versions until it has
+            // PRUNE_MAX_SLOTS line pointers, far more than fit unpruned.
+            assert!(
+                on_first >= usize::from(PRUNE_MAX_SLOTS) - 1,
+                "{on_first} updates on the first page ({fit} fit unpruned)"
+            );
+            assert!(e.heap.nblocks().unwrap() < 600_u32.div_ceil(fit as u32));
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[600]));
+            drop(r);
+            e.engine.wal().flush_all();
+            let mem = e.mem.clone();
+            assert!(prune_records(&mem) > 0);
+
+            // Recovery replays the prunes: the same row, and the page is
+            // marked prunable again by the replayed updates.
+            drop(e);
+            let e = start(&mem);
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[600]));
+            drop(r);
+            assert_ne!(page_flags_of(&e, tid.blk) & page_flags::PRUNABLE, 0);
+            for i in 601..=700 {
+                tid = update_committed(&e, tid, i);
+            }
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[700]));
+        }
+
+        #[test]
+        fn an_update_keeps_the_versions_an_open_snapshot_sees() {
+            let e = env();
+            let fit = versions_per_page();
+            let mut tid = committed_row(&e, 0);
+            let mut old = e.begin(Isolation::SnapshotIsolation);
+            assert_eq!(e.ids(&mut old), set(&[0]));
+            // Enough versions to fill more than a page, with the last page
+            // half full.
+            let n = fit + fit / 2;
+            for i in 1..=n {
+                tid = update_committed(&e, tid, i as i64);
+            }
+            // Nothing could be pruned: the versions moved on to a new page.
+            assert_eq!(e.heap.nblocks().unwrap(), 2);
+            assert_eq!(e.ids(&mut old), set(&[0]));
+            drop(old);
+            // With the snapshot gone, the last page is pruned as it fills:
+            // more versions than its free space holds go there.
+            let last = tid.blk;
+            for i in 1..=fit {
+                tid = update_committed(&e, tid, (n + i) as i64);
+                assert_eq!(tid.blk, last, "update {i} after the snapshot left the page");
+            }
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[(n + fit) as i64]));
+        }
+
+        #[test]
+        fn the_prunable_flag_follows_deletes_and_prunes() {
+            let e = env();
+            let tm = e.engine.txn().clone();
+            let a = committed_row(&e, 1);
+            let b = committed_row(&e, 2);
+            let blk = a.blk;
+            assert_eq!(page_flags_of(&e, blk), 0, "inserts only");
+
+            // A deletion marks the page; a prune that leaves something that
+            // may still die (the deleter is running) keeps the mark.
+            let mut d = e.begin(Isolation::ReadCommitted);
+            e.heap.delete_mvcc(a, &mut d).unwrap();
+            assert_eq!(page_flags_of(&e, blk), page_flags::PRUNABLE);
+            e.heap
+                .prune_page(blk, tm.oldest_xmin(), tm.as_ref())
+                .unwrap();
+            assert_eq!(page_flags_of(&e, blk), page_flags::PRUNABLE);
+
+            // A rolled-back deletion leaves nothing to prune: the mark goes.
+            d.abort().unwrap();
+            e.heap
+                .prune_page(blk, tm.oldest_xmin(), tm.as_ref())
+                .unwrap();
+            assert_eq!(page_flags_of(&e, blk), 0);
+
+            // A committed one is pruned, and the mark goes with it.
+            let mut d = e.begin(Isolation::ReadCommitted);
+            e.heap.delete_mvcc(b, &mut d).unwrap();
+            d.commit().unwrap();
+            let p = e
+                .heap
+                .prune_page(blk, tm.oldest_xmin(), tm.as_ref())
+                .unwrap();
+            assert_eq!(p.dead, vec![b]);
+            assert_eq!(page_flags_of(&e, blk), 0);
         }
 
         #[test]

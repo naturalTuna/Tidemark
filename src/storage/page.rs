@@ -7,7 +7,7 @@
 //! off size field
 //!   0    8 lsn       page LSN (last WAL record applied to this page)
 //!   8    4 checksum  page checksum
-//!  12    2 flags
+//!  12    2 flags     hints; see `page_flags`
 //!  14    2 lower     end of the line pointer array
 //!  16    2 upper     start of item data
 //!  18    2 special   start of the special area
@@ -227,6 +227,25 @@ pub fn page_lsn(page: &[u8]) -> Lsn {
 /// Sets the page LSN in the header bytes. `page` must be at least 8 bytes.
 pub fn set_page_lsn(page: &mut [u8], lsn: Lsn) {
     page[off::LSN..off::LSN + 8].copy_from_slice(&lsn.0.to_le_bytes());
+}
+
+/// Bits of the header's flags field. All of them are hints: a wrong
+/// value costs work, never correctness, so they may change without WAL
+/// (like tuple hint bits) and a replica's page may differ in them.
+pub mod page_flags {
+    /// Heap: a tuple on the page was deleted or updated, so pruning may
+    /// free space here (PostgreSQL's pd_prune_xid, without the xid).
+    pub const PRUNABLE: u16 = 1 << 0;
+}
+
+/// The header's flags field of an initialized page.
+pub fn flags(page: &[u8]) -> u16 {
+    read_u16(page, off::FLAGS)
+}
+
+/// Sets the header's flags field of an initialized page.
+pub fn set_flags(page: &mut [u8], flags: u16) {
+    page[off::FLAGS..off::FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
 }
 
 /// True if `page` is entirely zero (allocated but never initialized).

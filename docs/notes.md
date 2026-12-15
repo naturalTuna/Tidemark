@@ -134,8 +134,20 @@ move into DESIGN.md with it once reviewed.
   whole predicate). Column names are qualified with the table name when
   the plan scans more than one table (aliases are not kept in plans, so a
   self-join prints the same name twice).
-- Not yet: ANALYZE (run and report actual rows and time per node: next
-  unit), VERBOSE, FORMAT and option lists (0A000).
+- EXPLAIN ANALYZE runs the statement (DML too, as in PG: changes stay
+  unless the block rolls back) and adds `(actual time=first..total rows=n)`
+  to each node, `(never executed)` for one never asked for a row, and a
+  last line `Execution Time: x ms`. Every operator is wrapped in a timer
+  (`exec::Instrument`, keyed by plan node address); times include inputs
+  and the work done when the node is built (nested loop inner side, hash
+  table), as PG's inclusive times. No `loops` (inner sides are collected
+  once) and no planning time (binding is not separated from execution in
+  the session path). UPDATE/DELETE time their scan in `Session::modify`
+  only when analyzing. Differences from PG: the DML node's rows are the
+  rows changed (PG shows 0 without RETURNING); no buffer counts (BUFFERS
+  option) yet. On a reader node EXPLAIN ANALYZE of DML is refused as the
+  DML itself (25006).
+- Not yet: VERBOSE, FORMAT, BUFFERS and option lists (0A000).
 
 ## Constraints to enforce later
 

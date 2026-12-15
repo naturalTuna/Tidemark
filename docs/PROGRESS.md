@@ -74,7 +74,9 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    부수 발견과 수정: strace로 세면 TPC-B 트랜잭션당 `statx` 11회. 문장마다 `HeapFile::open`이 삽입 위치를 정하려고 파일 크기(fstat)를 읽었다. 첫 삽입 때 읽도록 바꿨다(`heap.rs` `UNKNOWN_TARGET`, `HeapFile::target`): 300 트랜잭션에 3310회 → 352회. CPU로는 1~2% 수준이라 TPS 차이는 측정 변동 안에 묻힌다. 나머지 시스템 콜은 문장당 recv·send 1회씩, 커밋당 pwrite·fdatasync 1회씩으로 PG와 같은 구조다.
    스크립트는 커밋하지 않았다(측정 방법은 위 설명대로; bench/lib.sh의 함수 사용).
 
-9. (단위 1 완료, 2026-12-16) EXPLAIN: 로드맵 이후 후보 중 운영성과 비교 가치가 크고 작은 것부터 골랐다(추천 순서: EXPLAIN → EXPLAIN ANALYZE → 서브쿼리/CTE → COPY → SSL → savepoint → pg_rewind). `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`가 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(PG 텍스트 형식, 비용·행 추정 없음: 통계 없는 규칙 기반 플래너). 코드 `sql::explain`, `Bound::Explain`, `planner::index_quals`; 테스트 `sql::explain_tests` 4개, `sql::prepared_tests::explain_shows_each_executions_parameter_values`. 설계는 `docs/notes.md` "EXPLAIN"(DESIGN 반영 대기). 남은 단위: EXPLAIN ANALYZE(노드별 실제 행 수와 시간). VERBOSE·FORMAT·옵션 목록은 0A000.
+9. (완료, 2026-12-16) EXPLAIN: 로드맵 이후 후보 중 운영성과 비교 가치가 크고 작은 것부터 골랐다(추천 순서: EXPLAIN → EXPLAIN ANALYZE → 서브쿼리/CTE → COPY → SSL → savepoint → pg_rewind). `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`가 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(PG 텍스트 형식, 비용·행 추정 없음: 통계 없는 규칙 기반 플래너). 코드 `sql::explain`, `Bound::Explain`, `planner::index_quals`; 테스트 `sql::explain_tests` 4개, `sql::prepared_tests::explain_shows_each_executions_parameter_values`. 설계는 `docs/notes.md` "EXPLAIN"(DESIGN 반영 대기). 단위 1(a68f821): 계획 표시.
+   단위 2: EXPLAIN ANALYZE. 문장을 실제로 실행하고(DML 포함, PG와 같음) 노드마다 `(actual time=첫 행..전체 rows=n)`, 요청받지 못한 노드는 `(never executed)`, 끝에 `Execution Time`. 모든 연산자를 타이머로 감싼다(`exec::Instrument`, 시간은 입력 포함). DML 노드의 rows는 바뀐 행 수(PG는 RETURNING 없으면 0). reader 노드에서 DML의 ANALYZE는 25006. 테스트 `sql::explain_tests` 2개 추가, reader 거부 테스트에 추가. 실행 경로를 `Session::run_optimized`로 정리했다(DML마다 Rules 복제가 하나 늘었지만 측정은 안 함). VERBOSE·FORMAT·BUFFERS·옵션 목록은 0A000.
+   다음 추천: 서브쿼리/CTE(SQL 범위의 가장 큰 공백), 이어서 COPY.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 

@@ -52,10 +52,11 @@ pub enum Bound {
         scan: Plan,
         rules: Rules,
     },
-    /// EXPLAIN of the bound statement `inner`; `columns` is the single
-    /// `QUERY PLAN` text column.
+    /// EXPLAIN of the bound statement `inner` (with `analyze`, run and
+    /// measured); `columns` is the single `QUERY PLAN` text column.
     Explain {
         inner: Box<Bound>,
+        analyze: bool,
         columns: Vec<OutCol>,
     },
 }
@@ -1433,7 +1434,7 @@ impl<'a> Binder<'a> {
             S::Delete(d) => self.bind_delete(d),
             S::Explain {
                 describe_alias: ast::DescribeAlias::Explain,
-                analyze: false,
+                analyze,
                 verbose: false,
                 query_plan: false,
                 estimate: false,
@@ -1448,6 +1449,7 @@ impl<'a> Binder<'a> {
                 let inner = Box::new(self.bind(statement)?);
                 Ok(Bound::Explain {
                     inner,
+                    analyze: *analyze,
                     columns: vec![OutCol {
                         name: "QUERY PLAN".to_owned(),
                         ty: DataType::Text,

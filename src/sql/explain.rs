@@ -5,30 +5,104 @@
 //! indented under it, inputs prefixed with `->`), without costs or row
 //! estimates: the planner is rule-based and keeps no statistics (DESIGN
 //! r11). Projections are not shown as nodes, as in PostgreSQL.
+//!
+//! EXPLAIN ANALYZE runs the statement and adds to each node its actual
+//! time to the first row and in all (milliseconds, including its inputs)
+//! and its row count, then the whole statement's execution time.
+
+use std::time::Duration;
 
 use super::binder::Bound;
 use super::datum::format_value;
+use super::exec::{Instrument, NodeStats};
 use super::expr::{Expr, Func};
 use super::plan::{AggCall, AggFunc, JoinKind, Plan};
 use super::planner;
 use crate::types::Value;
 
-/// The lines of the plan of `bound` (already optimized).
-pub fn lines(bound: &Bound) -> Vec<String> {
+/// What running the statement measured (EXPLAIN ANALYZE).
+pub struct Analysis {
+    pub nodes: Instrument,
+    /// Rows the statement returned or changed.
+    pub rows: u64,
+    pub total: Duration,
+}
+
+/// The lines of the plan of `bound` (already optimized; with `analysis`,
+/// the plan it was run with).
+pub fn lines(bound: &Bound, analysis: Option<&Analysis>) -> Vec<String> {
     let mut out = Vec::new();
+    let ctx = Ctx {
+        nodes: analysis.map(|a| &a.nodes),
+        q: false,
+    };
     let (head, plan) = match bound {
         Bound::Query { plan, .. } => {
-            node(plan, qualify(plan), 0, false, &mut out);
-            return out;
+            node(plan, &ctx.with(plan), 0, false, &mut out);
+            (None, None)
         }
-        Bound::Insert { table, source, .. } => (format!("Insert on {}", table.name), source),
-        Bound::Update { table, scan, .. } => (format!("Update on {}", table.name), scan),
-        Bound::Delete { table, scan, .. } => (format!("Delete on {}", table.name), scan),
-        Bound::Explain { inner, .. } => return lines(inner),
+        Bound::Insert { table, source, .. } => {
+            (Some(format!("Insert on {}", table.name)), Some(source))
+        }
+        Bound::Update { table, scan, .. } => {
+            (Some(format!("Update on {}", table.name)), Some(scan))
+        }
+        Bound::Delete { table, scan, .. } => {
+            (Some(format!("Delete on {}", table.name)), Some(scan))
+        }
+        Bound::Explain { inner, .. } => return lines(inner, analysis),
     };
-    out.push(head);
-    node(plan, qualify(plan), 2, true, &mut out);
+    if let (Some(head), Some(plan)) = (head, plan) {
+        // The statement node: its time is the whole run, its rows the
+        // rows changed (PostgreSQL shows 0 rows without RETURNING).
+        let actual = analysis.map(|a| {
+            actual(&NodeStats {
+                calls: 1,
+                rows: a.rows,
+                first: Some(a.total),
+                total: a.total,
+            })
+        });
+        out.push(format!("{head}{}", actual.unwrap_or_default()));
+        node(plan, &ctx.with(plan), 2, true, &mut out);
+    }
+    if let Some(a) = analysis {
+        out.push(format!("Execution Time: {} ms", ms(a.total)));
+    }
     out
+}
+
+struct Ctx<'a> {
+    nodes: Option<&'a Instrument>,
+    /// Qualify column names with their table's name.
+    q: bool,
+}
+
+impl<'a> Ctx<'a> {
+    fn with(&self, plan: &Plan) -> Ctx<'a> {
+        Ctx {
+            nodes: self.nodes,
+            q: qualify(plan),
+        }
+    }
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.3}", d.as_secs_f64() * 1000.0)
+}
+
+/// ` (actual time=first..total rows=n)`, or ` (never executed)`.
+fn actual(s: &NodeStats) -> String {
+    if s.calls == 0 {
+        return " (never executed)".to_owned();
+    }
+    let first = s.first.unwrap_or(s.total);
+    format!(
+        " (actual time={}..{} rows={})",
+        ms(first),
+        ms(s.total),
+        s.rows
+    )
 }
 
 /// Whether column names need their table's name: more than one table.
@@ -52,7 +126,8 @@ fn qualify(plan: &Plan) -> bool {
 }
 
 /// Appends the lines of `plan` at `indent`; `child` adds the `->` arrow.
-fn node(plan: &Plan, q: bool, indent: usize, child: bool, out: &mut Vec<String>) {
+fn node(plan: &Plan, ctx: &Ctx<'_>, indent: usize, child: bool, out: &mut Vec<String>) {
+    let q = ctx.q;
     let pad = " ".repeat(indent);
     let arrow = if child { "->  " } else { "" };
     let detail = " ".repeat(indent + if child { 6 } else { 2 });
@@ -97,7 +172,7 @@ fn node(plan: &Plan, q: bool, indent: usize, child: bool, out: &mut Vec<String>)
             "Filter".to_owned()
         }
         // Projections are folded into their input.
-        Plan::Project { input, .. } => return node(input, q, indent, child, out),
+        Plan::Project { input, .. } => return node(input, ctx, indent, child, out),
         Plan::NestedLoop {
             left,
             right,
@@ -196,13 +271,17 @@ fn node(plan: &Plan, q: bool, indent: usize, child: bool, out: &mut Vec<String>)
             "Limit".to_owned()
         }
     };
-    out.push(format!("{pad}{arrow}{name}"));
+    let stats = match ctx.nodes {
+        None => String::new(),
+        Some(n) => actual(&n.get(plan).unwrap_or_default()),
+    };
+    out.push(format!("{pad}{arrow}{name}{stats}"));
     for d in details {
         out.push(format!("{detail}{d}"));
     }
     let next = indent + if child { 6 } else { 2 };
     for i in inputs {
-        node(i, q, next, true, out);
+        node(i, ctx, next, true, out);
     }
 }
 

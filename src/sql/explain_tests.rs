@@ -116,7 +116,6 @@ fn explain_options_other_than_the_plain_form_are_unsupported() {
     let mut s = db.session();
     setup(&mut s);
     for sql in [
-        "EXPLAIN ANALYZE SELECT * FROM a",
         "EXPLAIN VERBOSE SELECT * FROM a",
         "EXPLAIN (FORMAT JSON) SELECT * FROM a",
         "EXPLAIN CREATE TABLE c (id int)",
@@ -130,5 +129,116 @@ fn explain_options_other_than_the_plain_form_are_unsupported() {
     assert_eq!(
         fails(&mut s, "EXPLAIN SELECT * FROM nope").code,
         code::UNDEFINED_TABLE
+    );
+}
+
+/// The plan with each `time=a..b` and the execution time replaced by `T`.
+fn analyzed(s: &mut super::Session, sql: &str) -> Vec<String> {
+    plan(s, sql)
+        .into_iter()
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("Execution Time: ") {
+                assert!(rest.ends_with(" ms"), "{l}");
+                return "Execution Time: T ms".to_owned();
+            }
+            let Some(at) = l.find("time=") else {
+                return l;
+            };
+            let end = at + l[at..].find(' ').unwrap();
+            let times = &l[at + 5..end];
+            let (first, total) = times.split_once("..").unwrap();
+            let (first, total): (f64, f64) = (first.parse().unwrap(), total.parse().unwrap());
+            assert!(first <= total, "{l}");
+            format!("{}time=T..T{}", &l[..at], &l[end..])
+        })
+        .collect()
+}
+
+#[test]
+fn explain_analyze_reports_actual_rows_per_node() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    ok(
+        &mut s,
+        "INSERT INTO b VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7)",
+    );
+    assert_eq!(
+        analyzed(
+            &mut s,
+            "EXPLAIN ANALYZE SELECT a.name, count(*) FROM a JOIN b ON b.a_id = a.id \
+             GROUP BY a.name ORDER BY count(*) DESC LIMIT 1"
+        ),
+        [
+            "Limit (actual time=T..T rows=1)",
+            "  Count: 1",
+            "  ->  Sort (actual time=T..T rows=1)",
+            "        Sort Key: count(*) DESC",
+            "        ->  HashAggregate (actual time=T..T rows=2)",
+            "              Group Key: a.name",
+            "              ->  Hash Join (actual time=T..T rows=3)",
+            "                    Hash Cond: (a.id = b.a_id)",
+            "                    ->  Seq Scan on a (actual time=T..T rows=2)",
+            "                    ->  Seq Scan on b (actual time=T..T rows=3)",
+            "Execution Time: T ms",
+        ]
+    );
+    assert_eq!(
+        analyzed(&mut s, "EXPLAIN ANALYZE SELECT * FROM a LIMIT 0"),
+        [
+            "Limit (actual time=T..T rows=0)",
+            "  Count: 0",
+            "  ->  Seq Scan on a (never executed)",
+            "Execution Time: T ms",
+        ]
+    );
+}
+
+#[test]
+fn explain_analyze_runs_changes() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    ok(&mut s, "BEGIN");
+    assert_eq!(
+        analyzed(
+            &mut s,
+            "EXPLAIN ANALYZE UPDATE a SET x = x + 1 WHERE x >= 10"
+        ),
+        [
+            "Update on a (actual time=T..T rows=2)",
+            "  ->  Seq Scan on a (actual time=T..T rows=2)",
+            "        Filter: (x >= 10)",
+            "Execution Time: T ms",
+        ]
+    );
+    assert_eq!(
+        analyzed(&mut s, "EXPLAIN ANALYZE DELETE FROM a WHERE id = 1"),
+        [
+            "Delete on a (actual time=T..T rows=1)",
+            "  ->  Index Scan using a_pkey on a (actual time=T..T rows=1)",
+            "        Index Cond: (id = 1)",
+            "Execution Time: T ms",
+        ]
+    );
+    assert_eq!(
+        analyzed(
+            &mut s,
+            "EXPLAIN ANALYZE INSERT INTO a SELECT id + 10, x, name FROM a"
+        ),
+        [
+            "Insert on a (actual time=T..T rows=1)",
+            "  ->  Seq Scan on a (actual time=T..T rows=1)",
+            "Execution Time: T ms",
+        ]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, x FROM a ORDER BY id"),
+        [["2", "21"], ["12", "21"]]
+    );
+    ok(&mut s, "ROLLBACK");
+    assert_eq!(
+        q(&mut s, "SELECT id, x FROM a ORDER BY id"),
+        [["1", "10"], ["2", "20"]]
     );
 }

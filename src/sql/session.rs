@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sqlparser::ast;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -94,6 +94,11 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
         Kind::Plannable(ast::Statement::Insert(_)) => "INSERT",
         Kind::Plannable(ast::Statement::Update(_)) => "UPDATE",
         Kind::Plannable(ast::Statement::Delete(_)) => "DELETE",
+        Kind::Plannable(ast::Statement::Explain {
+            analyze: true,
+            statement,
+            ..
+        }) => return write_command(&Kind::Plannable(statement)),
         Kind::Plannable(_) => return None,
         Kind::Utility(u) => match u {
             Utility::Begin(_)
@@ -1902,62 +1907,98 @@ impl Session {
     }
 
     fn execute_bound(&self, txn: &mut Transaction, bound: Bound) -> Result<QueryResult> {
-        match bound {
-            Bound::Query { plan, columns } => {
-                let plan = self.optimize(txn, plan)?;
-                let env = self.env(txn);
-                let rows = exec::run(&plan, &env)?;
-                Ok(QueryResult {
-                    tag: format!("SELECT {}", rows.len()),
-                    columns,
-                    rows,
-                    notices: Vec::new(),
-                    reports: Vec::new(),
-                })
+        if let Bound::Explain {
+            inner,
+            analyze,
+            columns,
+        } = bound
+        {
+            let inner = self.optimize_bound(txn, *inner)?;
+            let analysis = match analyze {
+                false => None,
+                true => {
+                    let mut nodes = exec::Instrument::default();
+                    let start = Instant::now();
+                    let rows = match self.run_optimized(txn, &inner, Some(&mut nodes))? {
+                        Outcome::Rows(r) => r.len() as u64,
+                        Outcome::Count(n) => n,
+                    };
+                    Some(explain::Analysis {
+                        nodes,
+                        rows,
+                        total: start.elapsed(),
+                    })
+                }
+            };
+            let rows = explain::lines(&inner, analysis.as_ref())
+                .into_iter()
+                .map(|l| vec![Value::Text(l)])
+                .collect();
+            return Ok(QueryResult {
+                tag: "EXPLAIN".to_owned(),
+                columns,
+                rows,
+                notices: Vec::new(),
+                reports: Vec::new(),
+            });
+        }
+        let bound = self.optimize_bound(txn, bound)?;
+        let outcome = self.run_optimized(txn, &bound, None)?;
+        Ok(match (bound, outcome) {
+            (Bound::Query { columns, .. }, Outcome::Rows(rows)) => QueryResult {
+                tag: format!("SELECT {}", rows.len()),
+                columns,
+                rows,
+                notices: Vec::new(),
+                reports: Vec::new(),
+            },
+            (Bound::Insert { .. }, Outcome::Count(n)) => QueryResult::tag(format!("INSERT 0 {n}")),
+            (Bound::Update { .. }, Outcome::Count(n)) => QueryResult::tag(format!("UPDATE {n}")),
+            (Bound::Delete { .. }, Outcome::Count(n)) => QueryResult::tag(format!("DELETE {n}")),
+            _ => return Err(SqlError::internal("statement outcome")),
+        })
+    }
+
+    /// Runs an optimized statement (timing its plan nodes into `ins`).
+    fn run_optimized(
+        &self,
+        txn: &mut Transaction,
+        bound: &Bound,
+        ins: Option<&mut exec::Instrument>,
+    ) -> Result<Outcome> {
+        let run = |txn: &mut Transaction, plan: &Plan, ins: Option<&mut exec::Instrument>| {
+            let env = self.env(txn);
+            match ins {
+                None => exec::run(plan, &env),
+                Some(i) => exec::run_instrumented(plan, &env, i),
             }
+        };
+        Ok(match bound {
+            Bound::Query { plan, .. } => Outcome::Rows(run(txn, plan, ins)?),
             Bound::Insert {
                 table,
                 source,
                 rules,
             } => {
-                let plan = self.optimize(txn, source)?;
-                let env = self.env(txn);
-                let rows = exec::run(&plan, &env)?;
+                let rows = run(txn, source, ins)?;
                 let mut w = Writer::new(&self.db.catalog);
-                let tw = w.table(txn, &table, Some(rules))?;
+                let tw = w.table(txn, table, Some(rules.clone()))?;
                 for row in &rows {
                     w.insert(txn, &tw, row)?;
                 }
-                Ok(QueryResult::tag(format!("INSERT 0 {}", rows.len())))
+                Outcome::Count(rows.len() as u64)
             }
             Bound::Update {
                 table,
                 scan,
                 assignments,
                 rules,
-            } => {
-                let n = self.modify(txn, &table, scan, rules, Some(&assignments))?;
-                Ok(QueryResult::tag(format!("UPDATE {n}")))
-            }
+            } => Outcome::Count(self.modify(txn, table, scan, rules, Some(assignments), ins)?),
             Bound::Delete { table, scan, rules } => {
-                let n = self.modify(txn, &table, scan, rules, None)?;
-                Ok(QueryResult::tag(format!("DELETE {n}")))
+                Outcome::Count(self.modify(txn, table, scan, rules, None, ins)?)
             }
-            Bound::Explain { inner, columns } => {
-                let inner = self.optimize_bound(txn, *inner)?;
-                let rows = explain::lines(&inner)
-                    .into_iter()
-                    .map(|l| vec![Value::Text(l)])
-                    .collect();
-                Ok(QueryResult {
-                    tag: "EXPLAIN".to_owned(),
-                    columns,
-                    rows,
-                    notices: Vec::new(),
-                    reports: Vec::new(),
-                })
-            }
-        }
+            Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
+        })
     }
 
     /// `bound` with its plan optimized as executing it would.
@@ -2007,23 +2048,37 @@ impl Session {
         &self,
         txn: &mut Transaction,
         table: &RelationInfo,
-        scan: Plan,
-        rules: Rules,
+        plan: &Plan,
+        rules: &Rules,
         assignments: Option<&[(usize, Expr)]>,
+        mut ins: Option<&mut exec::Instrument>,
     ) -> Result<u64> {
-        let plan = self.optimize(txn, scan)?;
-        let filter = match &plan {
+        let filter = match plan {
             Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => filter.clone(),
             _ => return Err(SqlError::internal("DML plan is not a scan")),
         };
         let env = self.env(txn);
-        let mut rows = exec::table_scan(&plan, &env)?;
+        // Timing only for EXPLAIN ANALYZE.
+        let started = ins.is_some().then(Instant::now);
+        let mut rows = exec::table_scan(plan, &env)?;
+        let mut opened = started.map(|t| t.elapsed());
         let heap = HeapFile::open(table.rel, self.db.catalog.pool().clone())?;
         let mut w = Writer::new(&self.db.catalog);
-        let tw = w.table(txn, table, Some(rules))?;
+        let tw = w.table(txn, table, Some(rules.clone()))?;
         let desc = table.desc();
         let mut count = 0;
-        while let Some((first_tid, first_row)) = rows.next_with_tid()? {
+        loop {
+            let start = started.map(|_| Instant::now());
+            let next = rows.next_with_tid()?;
+            if let (Some(i), Some(start)) = (ins.as_deref_mut(), start) {
+                // Opening the scan (an index scan collects its range) is
+                // part of the first call.
+                let took = start.elapsed() + opened.take().unwrap_or_default();
+                i.record(plan, took, next.is_some());
+            }
+            let Some((first_tid, first_row)) = next else {
+                break;
+            };
             let (mut tid, mut row) = (first_tid, first_row);
             loop {
                 let result = match assignments {
@@ -2072,6 +2127,13 @@ impl Session {
         }
         Ok(count)
     }
+}
+
+/// What running a statement produced: a query's rows or the number of
+/// rows a DML statement changed.
+enum Outcome {
+    Rows(Vec<exec::Row>),
+    Count(u64),
 }
 
 /// Whether `kind`, run outside a block in a message group, opens the

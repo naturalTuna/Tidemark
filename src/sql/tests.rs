@@ -2368,6 +2368,7 @@ fn a_reader_refuses_to_change_anything() {
         ("INSERT INTO t VALUES (2, 'b')", "INSERT"),
         ("UPDATE t SET v = 'x'", "UPDATE"),
         ("DELETE FROM t", "DELETE"),
+        ("EXPLAIN ANALYZE DELETE FROM t", "DELETE"),
         ("CREATE TABLE u (k int)", "CREATE TABLE"),
         ("DROP TABLE t", "DROP TABLE"),
         ("CREATE INDEX t_v ON t (v)", "CREATE INDEX"),
@@ -2391,6 +2392,9 @@ fn a_reader_refuses_to_change_anything() {
     // fails its block.
     ok(&mut rs, "SET lock_timeout = '1s'");
     assert_eq!(q(&mut rs, "SHOW lock_timeout"), rows(&[&["1s"]]));
+    // Plans of changes can still be shown, and queries analyzed.
+    assert_eq!(q(&mut rs, "EXPLAIN DELETE FROM t").len(), 2);
+    assert_eq!(q(&mut rs, "EXPLAIN ANALYZE SELECT * FROM t").len(), 2);
     ok(&mut rs, "BEGIN");
     assert_eq!(q(&mut rs, "SELECT v FROM t"), rows(&[&["a"]]));
     assert_eq!(

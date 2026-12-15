@@ -239,9 +239,18 @@ pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Res
 /// `bound` (from a binder with parameters) with the parameters replaced by
 /// `values` and the transaction's start by `now`.
 pub fn instantiate(mut bound: Bound, values: &[Value], now: TimestampMicros) -> Result<Bound> {
-    if let Bound::Explain { inner, columns } = bound {
+    if let Bound::Explain {
+        inner,
+        analyze,
+        columns,
+    } = bound
+    {
         let inner = Box::new(instantiate(*inner, values, now)?);
-        return Ok(Bound::Explain { inner, columns });
+        return Ok(Bound::Explain {
+            inner,
+            analyze,
+            columns,
+        });
     }
     let mut f = |e: &mut Expr| -> Result<()> {
         *e = instantiate_expr(e, values, now)?;

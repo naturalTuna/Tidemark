@@ -2,9 +2,12 @@
 //! from its inputs. Hash tables, sorts, and the inner side of nested loops
 //! are kept in memory (DESIGN r11: no spill).
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::error::{Result, SqlError};
 use super::expr::{BinOp, Expr, compare, compare_nulls_last, is_true};
@@ -791,9 +794,90 @@ impl Operator for Limit {
     }
 }
 
+/// What one plan node did while running (EXPLAIN ANALYZE).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct NodeStats {
+    /// Calls to produce a row, the last one finding none.
+    pub calls: u64,
+    pub rows: u64,
+    /// Time until the first row, and in all, including the node's inputs
+    /// and the work done when the node was built (a nested loop's inner
+    /// side, a hash join's table).
+    pub first: Option<Duration>,
+    pub total: Duration,
+}
+
+impl NodeStats {
+    /// Accounts one call that took `took` and produced a row or not.
+    pub fn record(&mut self, took: Duration, produced: bool) {
+        self.calls += 1;
+        self.total += took;
+        if produced {
+            self.rows += 1;
+            if self.first.is_none() {
+                self.first = Some(self.total);
+            }
+        }
+    }
+}
+
+/// Per-node statistics of an instrumented run, by plan node (its address:
+/// the plan must stay in place between running and reporting).
+#[derive(Debug, Default)]
+pub struct Instrument {
+    nodes: HashMap<*const Plan, Rc<RefCell<NodeStats>>>,
+}
+
+impl Instrument {
+    fn node(&mut self, plan: &Plan) -> Rc<RefCell<NodeStats>> {
+        self.nodes
+            .entry(std::ptr::from_ref(plan))
+            .or_default()
+            .clone()
+    }
+
+    /// The statistics of `plan` (`None`: never built).
+    pub fn get(&self, plan: &Plan) -> Option<NodeStats> {
+        self.nodes
+            .get(&std::ptr::from_ref(plan))
+            .map(|s| *s.borrow())
+    }
+
+    /// Records into the statistics of `plan` directly, for a scan run
+    /// outside an operator tree (UPDATE and DELETE).
+    pub fn record(&mut self, plan: &Plan, took: Duration, produced: bool) {
+        self.node(plan).borrow_mut().record(took, produced);
+    }
+}
+
+/// An operator that times its input (EXPLAIN ANALYZE).
+struct Timed {
+    input: Box<dyn Operator>,
+    stats: Rc<RefCell<NodeStats>>,
+}
+
+impl Operator for Timed {
+    fn next(&mut self) -> Result<Option<Row>> {
+        let start = Instant::now();
+        let r = self.input.next()?;
+        self.stats.borrow_mut().record(start.elapsed(), r.is_some());
+        Ok(r)
+    }
+}
+
 /// Builds the operator tree for `plan`.
 pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
-    Ok(match plan {
+    build_with(plan, env, None)
+}
+
+/// Builds the operator tree for `plan`, timing every node into `ins`.
+fn build_with(
+    plan: &Plan,
+    env: &Arc<ExecEnv>,
+    mut ins: Option<&mut Instrument>,
+) -> Result<Box<dyn Operator>> {
+    let start = Instant::now();
+    let op: Box<dyn Operator> = match plan {
         Plan::Scan { .. } | Plan::IndexScan { .. } => match table_scan(plan, env)? {
             TableScan::Seq(s) => Box::new(s),
             TableScan::Index(s) => Box::new(s),
@@ -802,11 +886,11 @@ pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
             rows: rows.clone().into_iter(),
         }),
         Plan::Filter { input, pred } => Box::new(Filter {
-            input: build(input, env)?,
+            input: build_with(input, env, ins.as_deref_mut())?,
             pred: pred.clone(),
         }),
         Plan::Project { input, exprs } => Box::new(Project {
-            input: build(input, env)?,
+            input: build_with(input, env, ins.as_deref_mut())?,
             exprs: exprs.clone(),
         }),
         Plan::NestedLoop {
@@ -815,9 +899,9 @@ pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
             kind,
             on,
         } => {
-            let mut r = build(right, env)?;
+            let mut r = build_with(right, env, ins.as_deref_mut())?;
             Box::new(NestedLoop {
-                left: build(left, env)?,
+                left: build_with(left, env, ins.as_deref_mut())?,
                 right: collect(r.as_mut())?,
                 right_width: right.width(),
                 kind: *kind,
@@ -836,8 +920,8 @@ pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
             right_keys,
             residual,
         } => Box::new(HashJoin::new(
-            build(left, env)?,
-            build(right, env)?,
+            build_with(left, env, ins.as_deref_mut())?,
+            build_with(right, env, ins.as_deref_mut())?,
             right.width(),
             *kind,
             left_keys.clone(),
@@ -849,18 +933,18 @@ pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
             group_by,
             aggs,
         } => Box::new(Aggregate {
-            input: Some(build(input, env)?),
+            input: Some(build_with(input, env, ins.as_deref_mut())?),
             group_by: group_by.clone(),
             aggs: aggs.clone(),
             out: Vec::new().into_iter(),
         }),
         Plan::Sort { input, keys } => Box::new(Sort {
-            input: Some(build(input, env)?),
+            input: Some(build_with(input, env, ins.as_deref_mut())?),
             keys: keys.clone(),
             out: Vec::new().into_iter(),
         }),
         Plan::Distinct { input } => Box::new(Distinct {
-            input: build(input, env)?,
+            input: build_with(input, env, ins.as_deref_mut())?,
             seen: HashSet::new(),
         }),
         Plan::Limit {
@@ -868,15 +952,29 @@ pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
             limit,
             offset,
         } => Box::new(Limit {
-            input: build(input, env)?,
+            input: build_with(input, env, ins.as_deref_mut())?,
             remaining: *limit,
             skip: *offset,
         }),
+    };
+    Ok(match ins {
+        None => op,
+        Some(ins) => {
+            let stats = ins.node(plan);
+            stats.borrow_mut().total += start.elapsed();
+            Box::new(Timed { input: op, stats })
+        }
     })
 }
 
 /// Runs `plan` to completion.
 pub fn run(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Vec<Row>> {
     let mut op = build(plan, env)?;
+    collect(op.as_mut())
+}
+
+/// Runs `plan` to completion, timing every node into `ins`.
+pub fn run_instrumented(plan: &Plan, env: &Arc<ExecEnv>, ins: &mut Instrument) -> Result<Vec<Row>> {
+    let mut op = build_with(plan, env, Some(ins))?;
     collect(op.as_mut())
 }

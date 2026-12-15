@@ -52,6 +52,12 @@ pub enum Bound {
         scan: Plan,
         rules: Rules,
     },
+    /// EXPLAIN of the bound statement `inner`; `columns` is the single
+    /// `QUERY PLAN` text column.
+    Explain {
+        inner: Box<Bound>,
+        columns: Vec<OutCol>,
+    },
 }
 
 /// Statements that need no binding against the catalog.
@@ -579,7 +585,8 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
         | S::Delete(_)
         | S::ShowTables { .. }
         | S::ShowColumns { .. }
-        | S::ExplainTable { .. } => {
+        | S::ExplainTable { .. }
+        | S::Explain { .. } => {
             return Ok(Kind::Plannable(stmt));
         }
         S::StartTransaction { modes, .. } => Utility::Begin(modes_isolation(modes)?),
@@ -1424,6 +1431,29 @@ impl<'a> Binder<'a> {
             S::Insert(i) => self.bind_insert(i),
             S::Update(u) => self.bind_update(u),
             S::Delete(d) => self.bind_delete(d),
+            S::Explain {
+                describe_alias: ast::DescribeAlias::Explain,
+                analyze: false,
+                verbose: false,
+                query_plan: false,
+                estimate: false,
+                statement,
+                format: None,
+                options: None,
+            } if matches!(
+                **statement,
+                S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_)
+            ) =>
+            {
+                let inner = Box::new(self.bind(statement)?);
+                Ok(Bound::Explain {
+                    inner,
+                    columns: vec![OutCol {
+                        name: "QUERY PLAN".to_owned(),
+                        ty: DataType::Text,
+                    }],
+                })
+            }
             S::ShowTables {
                 terse: false,
                 history: false,

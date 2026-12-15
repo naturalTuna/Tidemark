@@ -220,3 +220,31 @@ fn cached_statements_take_each_transactions_start() {
     );
     ok(&mut s, "COMMIT");
 }
+
+#[test]
+fn explain_shows_each_executions_parameter_values() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (a int PRIMARY KEY, b text)");
+    let mut p = prepare("EXPLAIN SELECT b FROM t WHERE a = $1", &[23]);
+    assert_eq!(
+        run(&mut s, &mut p, &[Some("7")]),
+        rows(&[
+            &["Index Scan using t_pkey on t"],
+            &["  Index Cond: (a = 7)"]
+        ])
+    );
+    assert!(p.cache.entry.is_some());
+    assert_eq!(
+        run(&mut s, &mut p, &[Some("8")]),
+        rows(&[
+            &["Index Scan using t_pkey on t"],
+            &["  Index Cond: (a = 8)"]
+        ])
+    );
+    let cols = s
+        .describe_prepared(&p.cache, || unreachable!())
+        .unwrap()
+        .unwrap();
+    assert_eq!(cols[0].name, "QUERY PLAN");
+}

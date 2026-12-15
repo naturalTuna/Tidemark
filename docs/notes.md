@@ -112,6 +112,31 @@ move into DESIGN.md with it once reviewed.
   WARM/summarizing-index exceptions (PG 16 lets BRIN-only changes stay
   HOT).
 
+### EXPLAIN (after step 30, not yet in DESIGN.md)
+
+- `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>` returns the optimized plan as
+  rows of one text column `QUERY PLAN`, tag `EXPLAIN` (`sql::explain`,
+  `Bound::Explain`). Binding takes the same locks as running the statement;
+  DML is not run. Works in prepared statements (the plan shows each
+  execution's parameter values) and on reader nodes.
+- Layout follows PostgreSQL's text format (node, details indented under
+  it, inputs with `->`), but no cost or row estimates: the planner is
+  rule-based with no statistics (r11). Comparison point: PG and Oracle show
+  estimated cost/rows; here the plan is fully determined by rules, so
+  EXPLAIN shows which rule fired, not why it won.
+- Own choices: projections are not nodes (as in PG); Limit shows
+  `Count`/`Offset`; system views and VALUES show as `Values Scan` with
+  `Rows: n`; a hash join prints its two inputs directly (no separate Hash
+  node, the build side is always the right input); `Index Cond` is
+  recomputed from the filter with the planner's rule (`planner::index_quals`:
+  an equality on each leading column, then ranges on the next), and
+  `Filter` shows the remaining conjuncts (the executor still rechecks the
+  whole predicate). Column names are qualified with the table name when
+  the plan scans more than one table (aliases are not kept in plans, so a
+  self-join prints the same name twice).
+- Not yet: ANALYZE (run and report actual rows and time per node: next
+  unit), VERBOSE, FORMAT and option lists (0A000).
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

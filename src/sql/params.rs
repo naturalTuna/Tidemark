@@ -239,6 +239,10 @@ pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Res
 /// `bound` (from a binder with parameters) with the parameters replaced by
 /// `values` and the transaction's start by `now`.
 pub fn instantiate(mut bound: Bound, values: &[Value], now: TimestampMicros) -> Result<Bound> {
+    if let Bound::Explain { inner, columns } = bound {
+        let inner = Box::new(instantiate(*inner, values, now)?);
+        return Ok(Bound::Explain { inner, columns });
+    }
     let mut f = |e: &mut Expr| -> Result<()> {
         *e = instantiate_expr(e, values, now)?;
         Ok(())
@@ -255,6 +259,7 @@ pub fn instantiate(mut bound: Bound, values: &[Value], now: TimestampMicros) -> 
             }
         }
         Bound::Delete { scan, .. } => scan.for_each_expr(&mut f)?,
+        Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
     }
     Ok(bound)
 }
@@ -281,7 +286,7 @@ impl CachedPlan {
     /// The result columns (`None`: the statement returns no rows).
     pub fn columns(&self) -> Option<&[OutCol]> {
         match &self.bound {
-            Bound::Query { columns, .. } => Some(columns),
+            Bound::Query { columns, .. } | Bound::Explain { columns, .. } => Some(columns),
             _ => None,
         }
     }

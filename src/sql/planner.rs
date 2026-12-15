@@ -375,6 +375,38 @@ fn index_cond(p: &Expr) -> Option<Cond> {
     }
 }
 
+/// Splits an index scan's `filter` into the conjuncts that bound the index
+/// keys (as `choose_index` uses them: an equality on each leading column,
+/// then ranges on the next) and the rest, for EXPLAIN.
+pub fn index_quals(index: &IndexInfo, filter: &Expr) -> (Vec<Expr>, Vec<Expr>) {
+    let mut rest = Vec::new();
+    conjuncts(filter.clone(), &mut rest);
+    let mut used = Vec::new();
+    let take = |rest: &mut Vec<Expr>, used: &mut Vec<Expr>, col: usize, eq: bool| {
+        let mut taken = false;
+        let mut i = 0;
+        while i < rest.len() {
+            let hit =
+                index_cond(&rest[i]).is_some_and(|c| c.col == col && (c.op == BinOp::Eq) == eq);
+            if hit && !(eq && taken) {
+                used.push(rest.remove(i));
+                taken = true;
+            } else {
+                i += 1;
+            }
+        }
+        taken
+    };
+    for &c in &index.columns {
+        let col = usize::from(c) - 1;
+        if !take(&mut rest, &mut used, col, true) {
+            take(&mut rest, &mut used, col, false);
+            break;
+        }
+    }
+    (used, rest)
+}
+
 /// The smallest key greater than every key starting with `prefix`.
 fn successor(prefix: &[u8]) -> Bound<Vec<u8>> {
     let mut k = prefix.to_vec();

@@ -1,0 +1,352 @@
+//! EXPLAIN: the optimized plan of a query or DML statement as indented
+//! text, one line per row of a single `QUERY PLAN` column.
+//!
+//! The layout follows PostgreSQL's text format (node name, its details
+//! indented under it, inputs prefixed with `->`), without costs or row
+//! estimates: the planner is rule-based and keeps no statistics (DESIGN
+//! r11). Projections are not shown as nodes, as in PostgreSQL.
+
+use super::binder::Bound;
+use super::datum::format_value;
+use super::expr::{Expr, Func};
+use super::plan::{AggCall, AggFunc, JoinKind, Plan};
+use super::planner;
+use crate::types::Value;
+
+/// The lines of the plan of `bound` (already optimized).
+pub fn lines(bound: &Bound) -> Vec<String> {
+    let mut out = Vec::new();
+    let (head, plan) = match bound {
+        Bound::Query { plan, .. } => {
+            node(plan, qualify(plan), 0, false, &mut out);
+            return out;
+        }
+        Bound::Insert { table, source, .. } => (format!("Insert on {}", table.name), source),
+        Bound::Update { table, scan, .. } => (format!("Update on {}", table.name), scan),
+        Bound::Delete { table, scan, .. } => (format!("Delete on {}", table.name), scan),
+        Bound::Explain { inner, .. } => return lines(inner),
+    };
+    out.push(head);
+    node(plan, qualify(plan), 2, true, &mut out);
+    out
+}
+
+/// Whether column names need their table's name: more than one table.
+fn qualify(plan: &Plan) -> bool {
+    fn scans(p: &Plan) -> usize {
+        match p {
+            Plan::Scan { .. } | Plan::IndexScan { .. } => 1,
+            Plan::Values { .. } => 0,
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::Aggregate { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Distinct { input }
+            | Plan::Limit { input, .. } => scans(input),
+            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+                scans(left) + scans(right)
+            }
+        }
+    }
+    scans(plan) > 1
+}
+
+/// Appends the lines of `plan` at `indent`; `child` adds the `->` arrow.
+fn node(plan: &Plan, q: bool, indent: usize, child: bool, out: &mut Vec<String>) {
+    let pad = " ".repeat(indent);
+    let arrow = if child { "->  " } else { "" };
+    let detail = " ".repeat(indent + if child { 6 } else { 2 });
+    let mut details: Vec<String> = Vec::new();
+    let mut inputs: Vec<&Plan> = Vec::new();
+    let name = match plan {
+        Plan::Scan { table, filter } => {
+            if let Some(f) = filter {
+                details.push(format!("Filter: {}", expr(f, &labels(plan, q))));
+            }
+            format!("Seq Scan on {}", table.name)
+        }
+        Plan::IndexScan {
+            table,
+            index,
+            filter,
+            ..
+        } => {
+            let l = labels(plan, q);
+            if let Some(f) = filter {
+                let (cond, rest) = planner::index_quals(index, f);
+                if !cond.is_empty() {
+                    details.push(format!("Index Cond: {}", conj(&cond, &l)));
+                }
+                if !rest.is_empty() {
+                    details.push(format!("Filter: {}", conj(&rest, &l)));
+                }
+            }
+            format!("Index Scan using {} on {}", index.name, table.name)
+        }
+        Plan::Values { rows, width } => {
+            if rows.len() == 1 && *width == 0 {
+                "Result".to_owned()
+            } else {
+                details.push(format!("Rows: {}", rows.len()));
+                "Values Scan".to_owned()
+            }
+        }
+        Plan::Filter { input, pred } => {
+            details.push(format!("Filter: {}", expr(pred, &labels(input, q))));
+            inputs.push(input);
+            "Filter".to_owned()
+        }
+        // Projections are folded into their input.
+        Plan::Project { input, .. } => return node(input, q, indent, child, out),
+        Plan::NestedLoop {
+            left,
+            right,
+            kind,
+            on,
+        } => {
+            if let Some(on) = on {
+                details.push(format!("Join Filter: {}", expr(on, &labels(plan, q))));
+            }
+            inputs.extend([left.as_ref(), right.as_ref()]);
+            match kind {
+                JoinKind::Inner => "Nested Loop",
+                JoinKind::Left => "Nested Loop Left Join",
+            }
+            .to_owned()
+        }
+        Plan::HashJoin {
+            left,
+            right,
+            kind,
+            left_keys,
+            right_keys,
+            residual,
+        } => {
+            let (ll, rl) = (labels(left, q), labels(right, q));
+            let keys: Vec<String> = left_keys
+                .iter()
+                .zip(right_keys)
+                .map(|(l, r)| format!("({} = {})", expr(l, &ll), expr(r, &rl)))
+                .collect();
+            details.push(format!("Hash Cond: {}", and_list(keys)));
+            if let Some(r) = residual {
+                details.push(format!("Join Filter: {}", expr(r, &labels(plan, q))));
+            }
+            inputs.extend([left.as_ref(), right.as_ref()]);
+            match kind {
+                JoinKind::Inner => "Hash Join",
+                JoinKind::Left => "Hash Left Join",
+            }
+            .to_owned()
+        }
+        Plan::Aggregate {
+            input, group_by, ..
+        } => {
+            inputs.push(input);
+            if group_by.is_empty() {
+                "Aggregate".to_owned()
+            } else {
+                let l = labels(input, q);
+                let keys: Vec<String> = group_by.iter().map(|g| expr(g, &l)).collect();
+                details.push(format!("Group Key: {}", keys.join(", ")));
+                "HashAggregate".to_owned()
+            }
+        }
+        Plan::Sort { input, keys } => {
+            let l = labels(input, q);
+            let keys: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    let mut s = expr(&k.expr, &l);
+                    if k.desc {
+                        s.push_str(" DESC");
+                    }
+                    // Only the non-default NULLS order is shown.
+                    if k.nulls_first != k.desc {
+                        s.push_str(if k.nulls_first {
+                            " NULLS FIRST"
+                        } else {
+                            " NULLS LAST"
+                        });
+                    }
+                    s
+                })
+                .collect();
+            details.push(format!("Sort Key: {}", keys.join(", ")));
+            inputs.push(input);
+            "Sort".to_owned()
+        }
+        Plan::Distinct { input } => {
+            inputs.push(input);
+            "Distinct".to_owned()
+        }
+        Plan::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            match limit {
+                Some(n) => details.push(format!("Count: {n}")),
+                None => details.push("Count: ALL".to_owned()),
+            }
+            if *offset > 0 {
+                details.push(format!("Offset: {offset}"));
+            }
+            inputs.push(input);
+            "Limit".to_owned()
+        }
+    };
+    out.push(format!("{pad}{arrow}{name}"));
+    for d in details {
+        out.push(format!("{detail}{d}"));
+    }
+    let next = indent + if child { 6 } else { 2 };
+    for i in inputs {
+        node(i, q, next, true, out);
+    }
+}
+
+/// Names for the output columns of `plan`.
+fn labels(plan: &Plan, q: bool) -> Vec<String> {
+    match plan {
+        Plan::Scan { table, .. } | Plan::IndexScan { table, .. } => table
+            .columns
+            .iter()
+            .map(|c| {
+                if q {
+                    format!("{}.{}", table.name, c.name)
+                } else {
+                    c.name.clone()
+                }
+            })
+            .collect(),
+        Plan::Values { width, .. } => (1..=*width).map(|i| format!("column{i}")).collect(),
+        Plan::Filter { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Distinct { input }
+        | Plan::Limit { input, .. } => labels(input, q),
+        Plan::Project { input, exprs } => {
+            let l = labels(input, q);
+            exprs.iter().map(|e| expr(e, &l)).collect()
+        }
+        Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+            let mut l = labels(left, q);
+            l.extend(labels(right, q));
+            l
+        }
+        Plan::Aggregate {
+            input,
+            group_by,
+            aggs,
+        } => {
+            let l = labels(input, q);
+            let mut out: Vec<String> = group_by.iter().map(|g| expr(g, &l)).collect();
+            out.extend(aggs.iter().map(|a| agg(a, &l)));
+            out
+        }
+    }
+}
+
+fn agg(a: &AggCall, l: &[String]) -> String {
+    let name = match a.func {
+        AggFunc::CountStar => return "count(*)".to_owned(),
+        AggFunc::Count => "count",
+        AggFunc::Sum => "sum",
+        AggFunc::Avg => "avg",
+        AggFunc::Min => "min",
+        AggFunc::Max => "max",
+    };
+    let arg = a.arg.as_ref().map(|e| expr(e, l)).unwrap_or_default();
+    let distinct = if a.distinct { "DISTINCT " } else { "" };
+    format!("{name}({distinct}{arg})")
+}
+
+/// Conjuncts joined with AND (one without parentheses around the list).
+fn conj(preds: &[Expr], l: &[String]) -> String {
+    and_list(preds.iter().map(|p| expr(p, l)).collect())
+}
+
+fn and_list(parts: Vec<String>) -> String {
+    if parts.len() == 1 {
+        parts.into_iter().next().unwrap_or_default()
+    } else {
+        format!("({})", parts.join(" AND "))
+    }
+}
+
+fn constant(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_owned(),
+        Value::Int4(_) | Value::Int8(_) | Value::Bool(_) | Value::Numeric(_) => {
+            format_value(v).unwrap_or_default()
+        }
+        _ => {
+            let s = format_value(v).unwrap_or_default();
+            format!("'{}'", s.replace('\'', "''"))
+        }
+    }
+}
+
+/// `e` as SQL, with columns named by `l`. Operators get parentheses, as in
+/// PostgreSQL's deparsed expressions.
+fn expr(e: &Expr, l: &[String]) -> String {
+    let x = |e: &Expr| expr(e, l);
+    match e {
+        Expr::Const(v) => constant(v),
+        Expr::Column(i) => l.get(*i).cloned().unwrap_or_else(|| format!("${i}")),
+        Expr::Param(i) => format!("${}", i + 1),
+        Expr::TxnStart => "now()".to_owned(),
+        Expr::Neg(a) => format!("(- {})", x(a)),
+        Expr::Binary { op, l: a, r: b } => format!("({} {} {})", x(a), op.symbol(), x(b)),
+        Expr::And(a, b) => format!("({} AND {})", x(a), x(b)),
+        Expr::Or(a, b) => format!("({} OR {})", x(a), x(b)),
+        Expr::Not(a) => format!("(NOT {})", x(a)),
+        Expr::IsNull { arg, negated } => {
+            let not = if *negated { " NOT" } else { "" };
+            format!("({} IS{not} NULL)", x(arg))
+        }
+        Expr::Cast { arg, to, .. } => format!("({})::{to}", x(arg)),
+        Expr::Case { whens, otherwise } => {
+            let mut s = "CASE".to_owned();
+            for (w, t) in whens {
+                s.push_str(&format!(" WHEN {} THEN {}", x(w), x(t)));
+            }
+            if let Some(o) = otherwise {
+                s.push_str(&format!(" ELSE {}", x(o)));
+            }
+            s.push_str(" END");
+            s
+        }
+        Expr::Like {
+            arg,
+            pattern,
+            negated,
+            case_insensitive,
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            let op = if *case_insensitive { "ILIKE" } else { "LIKE" };
+            format!("({} {not}{op} {})", x(arg), x(pattern))
+        }
+        Expr::InList { arg, list, negated } => {
+            let not = if *negated { "NOT " } else { "" };
+            let items: Vec<String> = list.iter().map(x).collect();
+            format!("({} {not}IN ({}))", x(arg), items.join(", "))
+        }
+        Expr::Coalesce(args) => {
+            let items: Vec<String> = args.iter().map(x).collect();
+            format!("COALESCE({})", items.join(", "))
+        }
+        Expr::Func { func, args } => {
+            let name = match func {
+                Func::Abs => "abs",
+                Func::RoundFloat | Func::Round => "round",
+                Func::TruncFloat | Func::Trunc => "trunc",
+                Func::Length => "length",
+                Func::Lower => "lower",
+                Func::Upper => "upper",
+            };
+            let items: Vec<String> = args.iter().map(x).collect();
+            format!("{name}({})", items.join(", "))
+        }
+    }
+}

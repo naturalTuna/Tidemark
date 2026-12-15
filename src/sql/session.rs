@@ -24,6 +24,7 @@ use super::binder::{
 };
 use super::error::{Result, SqlError, code};
 use super::exec::{self, ExecEnv};
+use super::explain;
 use super::expr::{Expr, is_true};
 use super::params::{self, CachedPlan, ParamType, PlanCache};
 use super::plan::{OutCol, Plan};
@@ -846,7 +847,8 @@ impl Session {
                 stmt @ (ast::Statement::Query(_)
                 | ast::Statement::ShowTables { .. }
                 | ast::Statement::ShowColumns { .. }
-                | ast::Statement::ExplainTable { .. }),
+                | ast::Statement::ExplainTable { .. }
+                | ast::Statement::Explain { .. }),
             ) => stmt,
             _ => return Ok(None),
         };
@@ -856,7 +858,7 @@ impl Session {
                 .with_env(s.env_for_binder())
                 .bind(stmt)?
             {
-                Bound::Query { columns, .. } => Ok(columns),
+                Bound::Query { columns, .. } | Bound::Explain { columns, .. } => Ok(columns),
                 _ => Err(SqlError::internal("query bound as DML")),
             }
         };
@@ -905,6 +907,7 @@ impl Session {
             Ok(Bound::Update { scan, .. } | Bound::Delete { scan, .. }) => {
                 self.optimize(&mut t, scan)
             }
+            Ok(Bound::Explain { .. }) => Err(SqlError::unsupported("plan of EXPLAIN")),
             Err(e) => Err(e),
         };
         t.abort()?;
@@ -1940,7 +1943,57 @@ impl Session {
                 let n = self.modify(txn, &table, scan, rules, None)?;
                 Ok(QueryResult::tag(format!("DELETE {n}")))
             }
+            Bound::Explain { inner, columns } => {
+                let inner = self.optimize_bound(txn, *inner)?;
+                let rows = explain::lines(&inner)
+                    .into_iter()
+                    .map(|l| vec![Value::Text(l)])
+                    .collect();
+                Ok(QueryResult {
+                    tag: "EXPLAIN".to_owned(),
+                    columns,
+                    rows,
+                    notices: Vec::new(),
+                    reports: Vec::new(),
+                })
+            }
         }
+    }
+
+    /// `bound` with its plan optimized as executing it would.
+    fn optimize_bound(&self, txn: &mut Transaction, bound: Bound) -> Result<Bound> {
+        Ok(match bound {
+            Bound::Query { plan, columns } => Bound::Query {
+                plan: self.optimize(txn, plan)?,
+                columns,
+            },
+            Bound::Insert {
+                table,
+                source,
+                rules,
+            } => Bound::Insert {
+                table,
+                source: self.optimize(txn, source)?,
+                rules,
+            },
+            Bound::Update {
+                table,
+                scan,
+                assignments,
+                rules,
+            } => Bound::Update {
+                table,
+                scan: self.optimize(txn, scan)?,
+                assignments,
+                rules,
+            },
+            Bound::Delete { table, scan, rules } => Bound::Delete {
+                table,
+                scan: self.optimize(txn, scan)?,
+                rules,
+            },
+            Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
+        })
     }
 
     /// UPDATE (with `assignments`) or DELETE of the rows `scan` finds.

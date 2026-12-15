@@ -10,6 +10,7 @@ pub mod activity;
 pub mod autovacuum;
 pub mod binder;
 pub mod exec;
+pub mod explain;
 pub mod params;
 pub mod plan;
 pub mod planner;
@@ -19,6 +20,8 @@ pub mod settings;
 pub mod sysviews;
 pub mod writer;
 
+#[cfg(test)]
+mod explain_tests;
 #[cfg(test)]
 mod hot_tests;
 #[cfg(test)]

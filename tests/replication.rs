@@ -7,6 +7,8 @@
 //! protocol and authentication. Uses Cargo's target tmpdir rather than
 //! /tmp, which may be tmpfs.
 
+mod common;
+
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -91,7 +93,7 @@ fn a_standby_receives_the_wal_up_to_the_shutdown() {
     let mut child = spawn(&data, &secret, repl_port);
 
     // Connect once the replication port is up.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + common::DEADLINE;
     let mut s = loop {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", repl_port)) {
             break s;
@@ -102,11 +104,11 @@ fn a_standby_receives_the_wal_up_to_the_shutdown() {
         assert!(Instant::now() < deadline, "no replication listener");
         std::thread::sleep(Duration::from_millis(50));
     };
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(common::DEADLINE)).unwrap();
 
     // A wrong secret is refused; the right one is accepted.
     let mut bad = TcpStream::connect(("127.0.0.1", repl_port)).unwrap();
-    bad.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    bad.set_read_timeout(Some(common::DEADLINE)).unwrap();
     assert!(matches!(
         auth::connect(&mut bad, b"not-the-secret-at-all"),
         Err(ProtoError::Remote(_))

@@ -1027,7 +1027,7 @@ mod tests {
         assert_eq!(more, stored(&e, first, second));
 
         // The feedback shows up in the status.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         loop {
             let st = ws.status();
             assert_eq!(st.len(), 1);
@@ -1039,7 +1039,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(s);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while !ws.status().is_empty() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
@@ -1082,7 +1082,7 @@ mod tests {
         insert(&e, 1);
         // Once the first sender has ended and released its hold, the
         // checkpoint removes the start segment.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while !ws.status().is_empty() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
@@ -1135,7 +1135,7 @@ mod tests {
         e.checkpoint().unwrap();
         assert!(e.wal().read_flushed(from, 1).unwrap().is_some(), "kept");
         drop(s);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while !ws.status().is_empty() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
@@ -1161,7 +1161,7 @@ mod tests {
         let from = e.wal().flushed_lsn();
         let mut s = connect(&ws, SECRET, 1, from);
         // Wait until the sender is streaming.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while ws.status().first().map(|st| st.sent) != Some(from) {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
@@ -1179,7 +1179,7 @@ mod tests {
     }
 
     fn wait_sync(ws: &WalSenders, want: bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         loop {
             let st = ws.status();
             if st.len() == 1 && st[0].sync == want {
@@ -1222,7 +1222,7 @@ mod tests {
 
         // Gone: degraded again.
         drop(s);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while !ws.status().is_empty() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));

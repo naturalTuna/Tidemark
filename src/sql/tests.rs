@@ -746,6 +746,10 @@ fn deadlocks_are_detected() {
     let mut b = db.session();
     ok(&mut a, "CREATE TABLE t (id INT)");
     ok(&mut a, "INSERT INTO t VALUES (1), (2)");
+    // A wait that outlasts lock_timeout reports a timeout, not the
+    // deadlock: keep it far above any scheduling stall.
+    ok(&mut a, "SET lock_timeout = '120s'");
+    ok(&mut b, "SET lock_timeout = '120s'");
     ok(&mut a, "BEGIN");
     ok(&mut b, "BEGIN");
     ok(&mut a, "UPDATE t SET id = 10 WHERE id = 1");
@@ -1286,7 +1290,7 @@ fn autovacuum_thread_cleans_up_in_the_background() {
     ok(&mut s, &format!("INSERT INTO t VALUES {}", vals.join(", ")));
     ok(&mut s, "DELETE FROM t WHERE a >= 10");
     let oid = table_oid(&db, "t");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::test_util::DEADLINE;
     while db.stats().get(oid).autovacuum_count == 0 {
         assert!(
             std::time::Instant::now() < deadline,
@@ -1617,6 +1621,9 @@ fn lock_timeout_setting_applies_to_lock_waits() {
     ok(&mut a, "INSERT INTO t VALUES (1, 0)");
     ok(&mut a, "BEGIN");
     ok(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
+    // A session default far above any stall, so that only the setting
+    // below can end the wait in time.
+    ok(&mut b, "SET lock_timeout = '600s'");
     ok(&mut b, "BEGIN");
     // Set inside the block: applies to this transaction's next wait.
     ok(&mut b, "SET lock_timeout = '50ms'");
@@ -1625,7 +1632,7 @@ fn lock_timeout_setting_applies_to_lock_waits() {
         fails(&mut b, "UPDATE t SET v = 2 WHERE id = 1").code,
         code::LOCK_NOT_AVAILABLE
     );
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(300));
     ok(&mut b, "ROLLBACK");
     ok(&mut a, "COMMIT");
 }
@@ -1640,20 +1647,25 @@ fn statement_timeout_and_pg_sleep() {
     ok(&mut s, "SET statement_timeout = '100ms'");
     assert_eq!(q(&mut s, "SHOW statement_timeout"), rows(&[&["100ms"]]));
     let start = std::time::Instant::now();
-    let e = fails(&mut s, "SELECT pg_sleep(30)");
+    let e = fails(&mut s, "SELECT pg_sleep(600)");
     assert_eq!(e.code, code::QUERY_CANCELED);
     assert_eq!(e.message, "canceling statement due to statement timeout");
-    assert!(start.elapsed() < Duration::from_secs(10));
+    // Well before the sleep's own end (far above any scheduling stall).
+    assert!(start.elapsed() < Duration::from_secs(300));
     // Per statement: two statements of one message each get 100ms.
     ok(&mut s, "SELECT pg_sleep(0.06); SELECT pg_sleep(0.06)");
 
     // A long scan stops between rows.
+    // 10^9 row combinations: far more than a test could scan in time.
+    // Loaded without the timeout, which only the scan is to meet.
+    ok(&mut s, "SET statement_timeout = 0");
     ok(&mut s, "CREATE TABLE t (a int)");
-    let values: Vec<String> = (0..300).map(|i| format!("({i})")).collect();
+    let values: Vec<String> = (0..1000).map(|i| format!("({i})")).collect();
     ok(
         &mut s,
         &format!("INSERT INTO t VALUES {}", values.join(",")),
     );
+    ok(&mut s, "SET statement_timeout = '100ms'");
     let start = std::time::Instant::now();
     assert_eq!(
         fails(
@@ -1663,7 +1675,7 @@ fn statement_timeout_and_pg_sleep() {
         .code,
         code::QUERY_CANCELED
     );
-    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(start.elapsed() < crate::test_util::DEADLINE);
 
     // In a block the timeout fails the block like any error.
     ok(&mut s, "BEGIN");
@@ -1690,7 +1702,9 @@ fn statement_timeout_ends_lock_waits() {
     ok(&mut a, "INSERT INTO t VALUES (1, 0)");
     ok(&mut a, "BEGIN");
     ok(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
-    // lock_timeout is 10s; the statement's 100ms ends the row wait first.
+    // The statement's 100ms ends the row wait, not lock_timeout (the
+    // error code tells which).
+    ok(&mut b, "SET lock_timeout = '600s'");
     ok(&mut b, "SET statement_timeout = 100");
     let start = std::time::Instant::now();
     assert_eq!(
@@ -1700,7 +1714,7 @@ fn statement_timeout_ends_lock_waits() {
     // And a table lock wait.
     ok(&mut a, "DROP TABLE u");
     assert_eq!(fails(&mut b, "SELECT * FROM u").code, code::QUERY_CANCELED);
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(300));
     ok(&mut a, "COMMIT");
     assert_eq!(q(&mut b, "SELECT v FROM t"), rows(&[&["1"]]));
 }
@@ -1720,14 +1734,14 @@ fn cancel_backend_stops_the_running_statement() {
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
             while !db.cancel_backend(pid) {
-                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(start.elapsed() < crate::test_util::DEADLINE);
                 std::thread::sleep(Duration::from_millis(5));
             }
         })
     };
 
     let t = cancel_soon(db.clone());
-    let e = fails(&mut b, "SELECT pg_sleep(30)");
+    let e = fails(&mut b, "SELECT pg_sleep(600)");
     assert_eq!(e.code, code::QUERY_CANCELED);
     assert_eq!(e.message, "canceling statement due to user request");
     t.join().unwrap();
@@ -1767,7 +1781,7 @@ fn cancel_and_timeout_end_a_commit_waiting_for_a_standby() {
     });
     let start = std::time::Instant::now();
     while !t.is_finished() {
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < crate::test_util::DEADLINE);
         db.cancel_backend(pid);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1796,7 +1810,7 @@ fn cancel_and_timeout_end_a_commit_waiting_for_a_standby() {
         r[0].notices[0].contains("due to statement timeout"),
         "{r:?}"
     );
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(start.elapsed() < crate::test_util::DEADLINE);
 
     rep.configure(crate::wal::SyncMode::Async, Duration::from_secs(60));
     assert_eq!(
@@ -1872,12 +1886,12 @@ fn pg_cancel_backend_function() {
     // A running statement.
     let pid = bob.pid();
     let t = std::thread::spawn(move || {
-        let e = bob.execute("SELECT pg_sleep(30)").unwrap_err();
+        let e = bob.execute("SELECT pg_sleep(600)").unwrap_err();
         assert_eq!(e.code, code::QUERY_CANCELED);
     });
     let start = std::time::Instant::now();
     while !t.is_finished() {
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < crate::test_util::DEADLINE);
         q(&mut admin, &format!("SELECT pg_cancel_backend({pid})"));
         std::thread::sleep(Duration::from_millis(10));
     }

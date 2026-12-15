@@ -20,6 +20,16 @@ pub(crate) struct MemBackend {
     writes: AtomicUsize,
     /// Tokens of every mutating call, in order.
     fences: Mutex<Vec<FenceToken>>,
+    /// A write that lands after some reads of a file (see `repair_after`).
+    repair: Mutex<Option<Repair>>,
+}
+
+#[derive(Debug)]
+struct Repair {
+    file: FileKey,
+    offset: usize,
+    bytes: Vec<u8>,
+    reads_left: usize,
 }
 
 impl MemBackend {
@@ -59,6 +69,31 @@ impl MemBackend {
         }
     }
 
+    /// Overwrites stored bytes once `reads` more reads of `file` have
+    /// returned: a writer finishing a torn write at a known point of the
+    /// reader's retries, independent of thread timing.
+    pub(crate) fn repair_after(&self, file: FileKey, offset: usize, bytes: &[u8], reads: usize) {
+        *self.repair.lock() = Some(Repair {
+            file,
+            offset,
+            bytes: bytes.to_vec(),
+            reads_left: reads,
+        });
+    }
+
+    fn count_read_for_repair(&self, file: FileKey) {
+        let mut repair = self.repair.lock();
+        let Some(r) = repair.as_mut().filter(|r| r.file == file) else {
+            return;
+        };
+        r.reads_left = r.reads_left.saturating_sub(1);
+        if r.reads_left == 0
+            && let Some(r) = repair.take()
+        {
+            self.overwrite(r.file, r.offset, &r.bytes);
+        }
+    }
+
     /// Flips one byte of a stored file.
     pub(crate) fn corrupt(&self, file: FileKey, offset: usize) {
         if let Some(data) = self.files.lock().get_mut(&file) {
@@ -90,6 +125,8 @@ impl StorageBackend for MemBackend {
             });
         }
         buf.copy_from_slice(&data[start..start + buf.len()]);
+        drop(files);
+        self.count_read_for_repair(file);
         Ok(())
     }
 

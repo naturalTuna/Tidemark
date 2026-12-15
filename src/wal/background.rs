@@ -174,7 +174,7 @@ mod tests {
     }
 
     fn wait_for(mut cond: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while !cond() {
             assert!(Instant::now() < deadline, "condition not reached");
             std::thread::sleep(Duration::from_millis(5));
@@ -281,6 +281,8 @@ mod tests {
         let bg = Background::start(&e, BackgroundConfig::default()).unwrap();
         let t = Instant::now();
         bg.stop();
-        assert!(t.elapsed() < Duration::from_secs(2));
+        // Well below the checkpoint timeout (300s) the threads sleep
+        // toward: stop wakes them instead of waiting it out.
+        assert!(t.elapsed() < Duration::from_secs(60));
     }
 }

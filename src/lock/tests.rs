@@ -13,6 +13,30 @@ fn no_wait() -> WaitPolicy {
     }
 }
 
+/// Waits until exactly `owners` are queued (in any order) on some lock.
+fn wait_for_waiters(lm: &LockManager, owners: &[TxnId]) {
+    let deadline = std::time::Instant::now() + crate::test_util::DEADLINE;
+    loop {
+        let mut queued: Vec<TxnId> = lm
+            .snapshot()
+            .into_iter()
+            .filter(|l| !l.granted)
+            .map(|l| l.owner)
+            .collect();
+        queued.sort();
+        let mut want = owners.to_vec();
+        want.sort();
+        if queued == want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiters {queued:?}, want {want:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn conflict_table_matches_postgres() {
     use LockMode::*;
@@ -102,7 +126,7 @@ fn queued_exclusive_is_not_starved_by_new_shares() {
             lm.release_all(T2);
         });
         barrier.wait();
-        std::thread::sleep(Duration::from_millis(30)); // T2 is queued now
+        wait_for_waiters(&lm, &[T2]);
         s.spawn(|| {
             // Compatible with T1 but must queue behind T2.
             lm.acquire(T3, REL, LockMode::AccessShare, WaitPolicy::default())
@@ -110,7 +134,7 @@ fn queued_exclusive_is_not_starved_by_new_shares() {
             order.lock().push("share");
             lm.release_all(T3);
         });
-        std::thread::sleep(Duration::from_millis(30));
+        wait_for_waiters(&lm, &[T2, T3]);
         assert!(order.lock().is_empty());
         // The holder may still take more locks on what it already holds.
         lm.acquire(T1, REL, LockMode::AccessShare, no_wait())
@@ -167,9 +191,11 @@ fn many_threads_mutual_exclusion() {
     assert!(lm.table.lock().is_empty(), "entries are cleaned up");
 }
 
+/// Detects deadlocks quickly; the lock timeout only ends a test that
+/// hangs, and is long so that a stalled machine still reports Deadlock.
 fn fast_deadlock() -> WaitPolicy {
     WaitPolicy {
-        lock_timeout: Some(Duration::from_secs(10)),
+        lock_timeout: Some(Duration::from_secs(120)),
         deadlock_timeout: Duration::from_millis(50),
     }
 }

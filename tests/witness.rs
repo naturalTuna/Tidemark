@@ -5,6 +5,8 @@
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
+mod common;
+
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -54,7 +56,7 @@ impl Proc {
             .unwrap();
         let child = cmd.stderr(file).spawn().unwrap();
         let mut p = Self { child, log };
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + common::DEADLINE;
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Some(status) = p.child.try_wait().unwrap() {
                 panic!("witness exited with {status}: {}", p.log_text());
@@ -149,7 +151,7 @@ fn witness_process_grants_keeps_state_and_fails_over() {
                 break;
             }
         }
-        assert!(started.elapsed() < Duration::from_secs(30), "no promotion");
+        assert!(started.elapsed() < common::DEADLINE, "no promotion");
     }
     // `renewed` was taken after the grant; allow for that gap.
     assert!(renewed.elapsed() >= Duration::from_millis(1100));

@@ -377,7 +377,7 @@ mod tests {
         let (_mem, e) = engine();
         let a = Archiver::start(&e, archive.clone(), Duration::from_millis(100)).unwrap();
         fill(&e, 3000);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while !archive.has(1, 0, SEG).unwrap() {
             assert!(Instant::now() < deadline, "segment archived by timeout");
             std::thread::sleep(Duration::from_millis(20));

@@ -429,8 +429,12 @@ mod tests {
         .unwrap()
     }
 
+    /// How long a page write waits for readers in tests that must not
+    /// exclude a reader that is only slow.
+    const STALL_PROOF_FLUSH_WAIT: Duration = Duration::from_secs(60);
+
     fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         while !f() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
@@ -480,12 +484,17 @@ mod tests {
         wait_until("the reader to attach", || l.connected());
 
         let end = insert(&e, 200);
+        // The writer may log more after `end` (running-xacts records), so
+        // wait for a report where everything sent has been replayed.
         wait_until("the writer to see the reader's replay", || {
-            status(&ws).is_some_and(|s| s.replayed == end)
+            status(&ws).is_some_and(|s| s.replayed >= end && s.sent == s.replayed)
         });
         let s = status(&ws).unwrap();
         assert!(s.reader);
-        assert_eq!((s.name.as_str(), s.sent, s.flushed), ("r1", end, end));
+        assert_eq!(s.name, "r1");
+        assert!(s.sent >= end, "sent {:?}, end {end:?}", s.sent);
+        // A reader flushes nothing of its own: it reports its replay.
+        assert_eq!(s.flushed, s.replayed);
         // A reader stores no WAL: commits do not wait for it.
         assert!(!s.sync);
         assert!(e.wal().sync_rep().sync_standbys().is_empty());
@@ -511,7 +520,7 @@ mod tests {
         // names records in all of them.
         let end = insert(&e, 600);
         assert!(e.wal().segno(end) >= 3);
-        wait_until("replay", || r.replayed() == end);
+        wait_until("replay", || r.replayed() >= end);
         assert_eq!(r.needed(), needed);
 
         // The checkpoint would remove them; the reader's hold keeps the
@@ -527,7 +536,7 @@ mod tests {
             segments(&mem).first() >= Some(&e.wal().segno(redo))
         });
         let end = e.wal().flushed_lsn();
-        wait_until("replay", || r.replayed() == end);
+        wait_until("replay", || r.replayed() >= end);
         assert!(rows(&r) > 600);
         assert_eq!(r.error(), None);
         l.stop();
@@ -639,6 +648,8 @@ mod tests {
     fn a_checkpoint_waits_for_the_readers() {
         let (_mem, e) = small_writer(256);
         let readers = e.wal().readers();
+        // The fake reader must not be excluded by a stall of its thread.
+        readers.configure(STALL_PROOF_FLUSH_WAIT, 0);
         readers.join(77, "slow", e.wal().flushed_lsn());
         insert(&e, 50);
         let t = {
@@ -662,6 +673,9 @@ mod tests {
     #[test]
     fn an_attached_reader_never_reads_a_page_from_its_future() {
         let (mem, e) = small_writer(16);
+        // The test checks reads, not exclusion: a stalled reader must
+        // stay in the set.
+        e.wal().readers().configure(STALL_PROOF_FLUSH_WAIT, 0);
         let ws = senders(&e);
         let r = Arc::new(Reader::start(mem.clone(), cfg(), 16).unwrap());
         let l = link(&r, &ws);
@@ -688,7 +702,7 @@ mod tests {
         w.join().unwrap();
         assert!(scans > 0);
         let end = e.wal().flushed_lsn();
-        wait_until("replay", || r.replayed() == end);
+        wait_until("replay", || r.replayed() >= end);
         assert_eq!(rows(&r), 1200);
         assert_eq!(r.future_reads(), 0);
         // The reader kept up: it was not excluded.

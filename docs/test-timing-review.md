@@ -67,3 +67,19 @@
 
 - lock 대기 루프는 오래 멈춘 뒤 깨어나면 `lock_timeout`을 deadlock 검사보다 먼저 본다. 그래서 둘 다 기한이 지났을 때 Timeout을 보고한다. PG는 deadlock_timeout 시점에 감지하므로 Deadlock을 먼저 보고한다. 오류의 종류만 다르고, 트랜잭션이 중단되는 결과는 같다.
 - reader의 찢어진 페이지(torn page) 재시도 예산은 약 100ms다. writer가 페이지를 쓰는 도중에 그보다 오래 멈추면 reader의 질의는 checksum 오류로 실패한다. 틀린 값은 돌려주지 않는다.
+
+## 수정 결과 (2026-12-16)
+
+추천 1·2번(C 4개, A·B·D)을 반영했다. vCPU 2개(`taskset -c 0,1`, `--test-threads=2`)로 전체 `cargo test`와 psql 테스트가 통과했다.
+
+- C: lock 테스트는 `snapshot()`에서 대기자가 보일 때까지 기다린다. fence 테스트는 lease 안에서 한 검사만 `Ok`를 단언한다. torn page 테스트는 `MemBackend::repair_after`(읽기 N번 뒤 고쳐 쓰기)로 스레드 시간과 무관해졌다. attach 진행 보고 테스트는 `sent == replayed`인 보고를 기다리고 `>= end`로 단언한다(`replayed == end`를 기다리던 다른 두 곳도 `>=`).
+- A: 기한 공통 상수 `DEADLINE` = 120초. 단위 테스트는 `src/test_util.rs`, 통합 테스트는 `tests/common/mod.rs`. read timeout과 `recv_timeout`도 같은 상수.
+- B: 상한은 sleep 길이(600초로 늘림)의 절반 또는 `DEADLINE`으로 바꿨다. syncrep "no wait"는 timeout을 60초로 바꾼 뒤 확인한다. standby의 `fast < 1s` 3곳은 로그의 "degraded to async" 횟수가 늘지 않았는지로 확인한다. lock_timeout 테스트는 세션 기본값을 600초로 두고 50ms 설정이 끝냈는지 본다. 긴 스캔 취소 테스트는 행을 1000개로 늘려(10^9 조합) 기한을 `DEADLINE`으로 키워도 검사가 약해지지 않게 했다.
+- D(단위): `fast_deadlock()`과 `deadlocks_are_detected`의 lock_timeout 120초, attach 테스트 2개는 `readers.configure(60s)`.
+
+남은 것:
+- C 2건(`cluster::client`, `cluster::node`의 lease 창)은 창만 넓힌 상태. 결정적으로 바꾸려면 witness 후보 목록을 조회하는 테스트용 API가 필요하다.
+- `tests/standby.rs` reader 테스트의 `attached < 14s`: writer의 주기적 running-xacts 목록(15초, 설정 불가)과 구분하는 상한이라 15초 넘는 멈춤은 구분할 수 없다.
+- `sql::tests::statement_timeout_and_pg_sleep`의 "pg_sleep(0.06) 두 번이 각각 100ms 안"은 40ms 넘게 멈추면 timeout이 날 수 있다(D 유형).
+- `tests/psql.rs`의 취소는 1초 뒤 SIGINT를 보낸다. psql이 그때까지 질의를 보내지 못했으면 다르게 실패한다(C 유형, 수동 실행 테스트).
+- 통합 테스트의 제품 시간(lease, sync_timeout 등)은 `TIDEMARK_TEST_TIME_SCALE` 설계를 먼저 보여 준다(다음 순서 4번).

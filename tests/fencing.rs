@@ -13,6 +13,8 @@
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -94,7 +96,7 @@ impl Proc {
             .unwrap();
         let child = cmd.stderr(file).spawn().unwrap();
         let mut s = Self { child, log };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + common::DEADLINE;
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Some(status) = s.child.try_wait().unwrap() {
                 panic!("{kind} exited with {status}: {}", s.log_text());
@@ -121,7 +123,7 @@ impl Proc {
             .spawn()
             .unwrap();
         let mut s = Self { child, log };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + common::DEADLINE;
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Some(status) = s.child.try_wait().unwrap() {
                 panic!("reader exited with {status}: {}", s.log_text());
@@ -138,7 +140,7 @@ impl Proc {
 
     /// Waits until the log contains `text` at least `times` times.
     fn wait_log(&mut self, text: &str, times: usize) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + common::DEADLINE;
         while self.log_text().matches(text).count() < times {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("exited with {status}: {}", self.log_text());
@@ -173,7 +175,7 @@ impl Proc {
 
     /// Waits for the process to end by itself.
     fn wait_exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + common::DEADLINE;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
@@ -212,7 +214,7 @@ impl Client {
     /// turns clients away until it has caught up with its writer, and a
     /// promoted reader's listener is closed for a moment).
     fn connect_when_ready(port: u16) -> Self {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + common::DEADLINE;
         loop {
             match Self::try_connect(port) {
                 Ok(c) => return c,
@@ -224,7 +226,7 @@ impl Client {
 
     fn try_connect(port: u16) -> Result<Self, String> {
         let s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_read_timeout(Some(common::DEADLINE)).unwrap();
         let mut ctx = DecodeContext::default();
         ctx.protocol_version = ProtocolVersion::PROTOCOL3_0;
         let mut c = Client {
@@ -582,11 +584,7 @@ fn the_witness_promotes_the_synchronous_standby() {
     nb.stop();
     let start = Instant::now();
     insert(&mut c, 70..71);
-    assert!(
-        start.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < common::DEADLINE, "{:?}", start.elapsed());
     na.wait_log("replication is degraded to async", 1);
     assert_eq!(count(&mut c), "71");
     drop(c);
@@ -962,7 +960,7 @@ fn a_reader_takes_over_the_shared_storage_after_the_writer_is_killed() {
     a.wait_log("reader attached to the writer", 1);
     let mut ca = Client::connect_when_ready(aport);
     cw.try_query("INSERT INTO t VALUES (20)").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + common::DEADLINE;
     while ca.one("SELECT count(*) FROM t") != "21" {
         assert!(Instant::now() < deadline, "the new reader does not follow");
         std::thread::sleep(Duration::from_millis(50));
@@ -1005,7 +1003,7 @@ fn a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts() {
 
     a.signal(libc::SIGSTOP);
     const ORDER: &str = "the witness orders this reader to lead epoch 2";
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + common::DEADLINE;
     while !r.log_text().contains(ORDER) && !q.log_text().contains(ORDER) {
         assert!(Instant::now() < deadline, "no reader was promoted");
         std::thread::sleep(Duration::from_millis(50));
@@ -1036,7 +1034,7 @@ fn a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts() {
     );
     let mut co = Client::connect_when_ready(no.port);
     let follows = |co: &mut Client, n: &str| {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + common::DEADLINE;
         loop {
             // A statement that met a page from the reader's future
             // fails and is tried again.

@@ -453,9 +453,12 @@ mod tests {
         assert!(t.elapsed() >= Duration::from_millis(100));
         assert!(!r.is_sync(1));
         assert!(!r.report(1, Lsn(100)), "has to catch up again");
+        // With no synchronous standby left, a commit does not wait at all,
+        // not even for a (now long) timeout.
+        r.configure(SyncMode::Sync, LONG);
         let t = Instant::now();
         assert_eq!(r.wait(Lsn(300)), SyncWait::Degraded);
-        assert!(t.elapsed() < Duration::from_millis(100), "no wait");
+        assert!(t.elapsed() < LONG / 2, "no wait");
         r.join(1, "s1", Lsn(300));
         assert_eq!(r.wait(Lsn(300)), SyncWait::Confirmed);
     }

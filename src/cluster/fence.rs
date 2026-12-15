@@ -285,8 +285,15 @@ mod tests {
         );
 
         // It runs out on its own, and can be given up.
-        l.grant(1, Instant::now(), Duration::from_millis(50));
-        assert_eq!(l.check(FenceToken::new(1)), Ok(()));
+        let short = Duration::from_millis(50);
+        let granted_at = Instant::now();
+        l.grant(1, granted_at, short);
+        let checked = l.check(FenceToken::new(1));
+        // A stall here may outlast the lease; only a check made inside
+        // it must pass.
+        if granted_at.elapsed() < short {
+            assert_eq!(checked, Ok(()));
+        }
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(
             l.check(FenceToken::new(1)),

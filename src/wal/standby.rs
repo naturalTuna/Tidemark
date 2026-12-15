@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(s.wait_replayed(end, Duration::from_secs(10)), end);
         // The last checkpoint's restartpoint happens on the next pass.
         let primary_redo = p.control_data().redo;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         loop {
             let data = ControlFile::open(sm.clone(), Arc::new(FixedFence(FENCE)))
                 .unwrap()
@@ -856,7 +856,7 @@ mod tests {
 
         // `b` asks for timeline 1 and gets the history of timeline 2.
         let rx = receiver(&b);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_util::DEADLINE;
         let (timeline, text) = loop {
             if let Some(sw) = rx.timeline_switch() {
                 break sw;

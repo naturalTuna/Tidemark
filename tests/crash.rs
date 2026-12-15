@@ -8,6 +8,8 @@
 //! recovers the cluster in-process, and checks that every acknowledged
 //! row is present in both the heap and the index, and that they agree.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::ops::Bound;
@@ -203,7 +205,7 @@ fn kill9_recovery() {
         // Wait for the worker to make progress, then kill it at a random
         // moment (possibly mid-flush or mid-checkpoint).
         let first = rx
-            .recv_timeout(Duration::from_secs(60))
+            .recv_timeout(common::DEADLINE)
             .expect("worker made no progress");
         let mut last = first;
         let kill_at = Instant::now() + Duration::from_millis(50 + random_below(400));

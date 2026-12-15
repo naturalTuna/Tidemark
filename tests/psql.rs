@@ -3,6 +3,8 @@
 //! path of a PostgreSQL 18 psql, e.g.
 //! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
+mod common;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -111,7 +113,7 @@ fn psql_session() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + common::DEADLINE;
     while std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -140,7 +142,7 @@ fn psql_session() {
             "-d",
             "shop",
         ])
-        .args(["-c", "SELECT pg_sleep(60)"])
+        .args(["-c", "SELECT pg_sleep(600)"])
         .env("PGPASSWORD", "b0b-secret")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -152,7 +154,7 @@ fn psql_session() {
         .status();
     let canceled = sleeper.wait_with_output().unwrap();
     let cancel_err = String::from_utf8_lossy(&canceled.stderr).into_owned();
-    assert!(started.elapsed() < Duration::from_secs(30), "not canceled");
+    assert!(started.elapsed() < Duration::from_secs(300), "not canceled");
     let _ = Command::new("kill")
         .args(["-TERM", &server.id().to_string()])
         .status();

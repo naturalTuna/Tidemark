@@ -477,15 +477,10 @@ mod tests {
         let key = FileKey::Relation(HEAP);
         let good = mem.raw(key, 0, PAGE_SIZE);
         mem.overwrite(key, PAGE_SIZE / 2, &[0xAB; 64]);
-        let finish = {
-            let (mem, good) = (mem.clone(), good.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(10));
-                mem.overwrite(key, 0, &good);
-            })
-        };
+        // The writer finishes after the reader has seen the torn page
+        // twice.
+        mem.repair_after(key, 0, &good, 2);
         assert_eq!(&r.pool.fetch(tag).unwrap().read()[..], &good[..]);
-        finish.join().unwrap();
 
         // A page that stays bad is an error, not a wrong answer.
         let tag = BufferTag {

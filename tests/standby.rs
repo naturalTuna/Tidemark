@@ -7,6 +7,8 @@
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -74,7 +76,7 @@ impl Server {
             .unwrap();
         let child = cmd.stderr(file).spawn().unwrap();
         let mut s = Self { child, port, log };
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + common::DEADLINE;
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Some(status) = s.child.try_wait().unwrap() {
                 panic!("server exited with {status}: {}", s.log_text());
@@ -101,7 +103,7 @@ impl Server {
             .spawn()
             .unwrap();
         let mut s = Self { child, port, log };
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + common::DEADLINE;
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Some(status) = s.child.try_wait().unwrap() {
                 panic!("reader exited with {status}: {}", s.log_text());
@@ -122,7 +124,7 @@ impl Server {
 
     /// Waits until the log contains `text`.
     fn wait_log(&mut self, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + common::DEADLINE;
         while !self.log_text().contains(text) {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("server exited with {status}: {}", self.log_text());
@@ -140,7 +142,7 @@ impl Server {
     /// file is appended to across the runs of a data directory).
     fn wait_log_after(&mut self, after: &str, text: &str) {
         let found = |log: &str| log.rfind(after).is_some_and(|i| log[i..].contains(text));
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + common::DEADLINE;
         while !found(&self.log_text()) {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("server exited with {status}: {}", self.log_text());
@@ -193,7 +195,7 @@ struct Client {
 impl Client {
     fn start(port: u16) -> Self {
         let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_read_timeout(Some(common::DEADLINE)).unwrap();
         let mut ctx = DecodeContext::default();
         ctx.protocol_version = ProtocolVersion::PROTOCOL3_0;
         let mut c = Client {
@@ -313,7 +315,7 @@ fn insert(c: &mut Client, ids: std::ops::Range<i32>) {
 /// answers a message, so an idle primary learns it with the next keepalive
 /// (half of wal_sender_timeout).
 fn wait_caught_up(c: &mut Client) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + common::DEADLINE;
     loop {
         let r = c.query("SELECT replay_lsn = pg_current_wal_lsn() FROM pg_stat_replication");
         if r.first().is_some_and(|row| row[0] == "t") {
@@ -404,7 +406,7 @@ fn a_standby_replays_the_primary_across_restarts() {
     insert(&mut c, 500..600);
 
     // pg_stat_replication shows the standby catching up to the primary.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + common::DEADLINE;
     loop {
         let rows = c.query(
             "SELECT application_name, client_addr, state, sync_state, \
@@ -426,7 +428,7 @@ fn a_standby_replays_the_primary_across_restarts() {
     // The standby replays up to the primary's shutdown checkpoint and makes
     // a restartpoint there.
     let last = control(&data).1.checkpoint;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + common::DEADLINE;
     while control(&sb).1.checkpoint != last {
         assert!(
             Instant::now() < deadline,
@@ -1031,6 +1033,16 @@ fn signal(s: &Server, sig: &str) {
     );
 }
 
+/// How many times the server has logged that replication degraded to
+/// async: a commit that waited out sync_timeout adds one. Tests check
+/// "did not wait" with it rather than with the time a commit took, which
+/// a stalled machine can stretch.
+fn degradations(s: &Server) -> usize {
+    s.log_text()
+        .matches("replication is degraded to async")
+        .count()
+}
+
 /// Whether the commit sent on `c` has not returned within `wait`.
 fn still_waiting(c: &Client, wait: Duration) -> bool {
     c.s.set_read_timeout(Some(wait)).unwrap();
@@ -1096,9 +1108,10 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
     standby.wait_log("consistent recovery state reached");
     primary.wait_log("standby \"s1\" has caught up; commits wait for its flush");
     assert_eq!(c.one("SELECT sync_state FROM pg_stat_replication"), "sync");
-    let fast = Instant::now();
+    let before = degradations(&primary);
     insert(&mut c, 100..110);
-    assert!(fast.elapsed() < Duration::from_secs(1));
+    assert_eq!(degradations(&primary), before, "the standby confirmed them");
+    assert_eq!(c.one("SELECT sync_state FROM pg_stat_replication"), "sync");
 
     // A standby that is connected but frozen: the commit gives up on it
     // after sync_timeout, and the next ones do not wait.
@@ -1107,9 +1120,9 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
     insert(&mut c, 110..120);
     assert!(slow.elapsed() >= Duration::from_millis(1900));
     primary.wait_log("within sync_timeout; replication is degraded to async");
-    let fast = Instant::now();
+    let before = degradations(&primary);
     insert(&mut c, 120..130);
-    assert!(fast.elapsed() < Duration::from_secs(1));
+    assert_eq!(degradations(&primary), before, "no wait for the frozen one");
     assert_eq!(c.one("SELECT sync_state FROM pg_stat_replication"), "async");
 
     // It runs again, catches up, and commits wait for it again.
@@ -1121,9 +1134,9 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
     // A standby that leaves degrades the mode at once.
     standby.stop();
     primary.wait_log("synchronous standby \"s1\" is gone; replication is degraded to async");
-    let fast = Instant::now();
+    let before = degradations(&primary);
     insert(&mut c, 140..150);
-    assert!(fast.elapsed() < Duration::from_secs(1));
+    assert_eq!(degradations(&primary), before, "nobody to wait for");
     drop(c);
     primary.stop();
 
@@ -1189,7 +1202,7 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
 /// The reader's row in the writer's pg_stat_replication, once it has
 /// taken in all of the writer's WAL.
 fn wait_reader_caught_up(c: &mut Client) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + common::DEADLINE;
     loop {
         let r = c.query(
             "SELECT application_name, state, sync_state, replay_lsn = pg_current_wal_lsn() \
@@ -1260,7 +1273,9 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     // the writer logs every 15 s.
     let attached = Instant::now();
     reader.wait_log("reader has snapshots");
-    assert!(attached.elapsed() < Duration::from_secs(5));
+    // Under the 15 s period of the writer's own list; a stall longer than
+    // that cannot be told apart from waiting for it.
+    assert!(attached.elapsed() < Duration::from_secs(14));
     let row = wait_reader_caught_up(&mut c);
     assert_eq!(row[..3], ["r1", "streaming", "async"]);
     // With only a reader attached, a sync writer commits without
@@ -1481,7 +1496,7 @@ fn a_frozen_reader_is_excluded_and_attaches_again() {
     writer.wait_log("excluding it");
     insert(&mut c, 600..900);
     assert_eq!(c.one("SELECT count(*) FROM t"), "900");
-    let gone = Instant::now() + Duration::from_secs(30);
+    let gone = Instant::now() + common::DEADLINE;
     while !c.query("SELECT 1 FROM pg_stat_replication").is_empty() {
         assert!(Instant::now() < gone, "the excluded reader is still listed");
         std::thread::sleep(Duration::from_millis(50));
@@ -1491,7 +1506,7 @@ fn a_frozen_reader_is_excluded_and_attaches_again() {
     // the notice got through), attaches again, and is consistent again.
     signal(&reader, "-CONT");
     const ATTACHED: &str = "reader attached to the writer";
-    let again = Instant::now() + Duration::from_secs(30);
+    let again = Instant::now() + common::DEADLINE;
     while reader.log_text().matches(ATTACHED).count() < 2 {
         assert!(Instant::now() < again, "{}", reader.log_text());
         std::thread::sleep(Duration::from_millis(50));

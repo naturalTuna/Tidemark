@@ -5,6 +5,8 @@
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -56,7 +58,7 @@ impl Server {
             .spawn()
             .unwrap();
         let mut s = Self { child, port, log };
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + common::DEADLINE;
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Some(status) = s.child.try_wait().unwrap() {
                 panic!("server exited with {status}: {}", s.log_text());
@@ -108,7 +110,7 @@ struct Client {
 impl Client {
     fn connect(port: u16) -> Self {
         let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_read_timeout(Some(common::DEADLINE)).unwrap();
         let mut ctx = DecodeContext::default();
         ctx.protocol_version = ProtocolVersion::PROTOCOL3_0;
         let mut c = Client {

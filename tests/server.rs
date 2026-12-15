@@ -2,6 +2,8 @@
 //! codec: startup, simple and extended query protocols, errors, limits,
 //! and shutdown.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -146,7 +148,7 @@ struct Client {
 impl Client {
     fn raw(addr: SocketAddr) -> Self {
         let s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.set_read_timeout(Some(common::DEADLINE)).unwrap();
         let mut ctx = DecodeContext::default();
         ctx.protocol_version = ProtocolVersion::PROTOCOL3_0;
         Client {
@@ -389,7 +391,7 @@ fn cancel_request() {
     );
 
     let start = std::time::Instant::now();
-    c.send(F::Query(Query::new("SELECT pg_sleep(30)".into())));
+    c.send(F::Query(Query::new("SELECT pg_sleep(600)".into())));
     // A wrong key or pid is ignored.
     std::thread::sleep(Duration::from_millis(300));
     send_cancel(srv.addr, pid, key.wrapping_add(1));
@@ -416,7 +418,8 @@ fn cancel_request() {
     );
     let took = start.elapsed();
     assert!(took >= Duration::from_millis(500), "{took:?}");
-    assert!(took < Duration::from_secs(20), "{took:?}");
+    // Well before the sleep's own end, far above any scheduling stall.
+    assert!(took < Duration::from_secs(300), "{took:?}");
     // The session goes on.
     assert_eq!(show(&c.query("SELECT 2"))[1], "D 2");
 
@@ -716,7 +719,7 @@ fn binary_initdb_server_and_sigterm() {
         }
         let mut child = Reap(child);
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + common::DEADLINE;
         while TcpStream::connect(addr).is_err() {
             assert!(std::time::Instant::now() < deadline, "server did not start");
             std::thread::sleep(Duration::from_millis(50));

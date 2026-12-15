@@ -304,7 +304,7 @@ mod tests {
                     break Instant::now();
                 }
             }
-            assert!(last.elapsed() < Duration::from_secs(20), "no promotion");
+            assert!(last.elapsed() < crate::test_util::DEADLINE, "no promotion");
         };
         // `last` was taken after the grant, so the bound is exact.
         assert!(promoted.duration_since(requested) >= Duration::from_millis(1500));
@@ -366,7 +366,10 @@ mod tests {
                 }
                 Heartbeat::Leader { .. } => std::thread::sleep(Duration::from_millis(20)),
             }
-            assert!(c_sent.elapsed() < Duration::from_secs(20), "no promotion");
+            assert!(
+                c_sent.elapsed() < crate::test_util::DEADLINE,
+                "no promotion"
+            );
         };
         // Before c's heartbeat went stale: the closed connection is what
         // dropped it.

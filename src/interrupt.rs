@@ -212,6 +212,8 @@ mod tests {
         assert!(i.deadline().is_none());
     }
 
+    const LONG_SLEEP: Duration = Duration::from_secs(600);
+
     #[test]
     fn sleep_wakes_on_cancel_and_timeout() {
         let i = Interrupt::new();
@@ -225,15 +227,17 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
             c.cancel()
         });
+        // The result tells why the sleep ended; the bound only checks that
+        // it ended well before its own length (far above any stall).
         let start = Instant::now();
-        assert_eq!(i.sleep(Duration::from_secs(30)), Err(Interrupted::Cancel));
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(i.sleep(LONG_SLEEP), Err(Interrupted::Cancel));
+        assert!(start.elapsed() < LONG_SLEEP / 2);
         assert!(t.join().unwrap());
 
         i.begin();
         i.arm(Some(Duration::from_millis(50)));
         let start = Instant::now();
-        assert_eq!(i.sleep(Duration::from_secs(30)), Err(Interrupted::Timeout));
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(i.sleep(LONG_SLEEP), Err(Interrupted::Timeout));
+        assert!(start.elapsed() < LONG_SLEEP / 2);
     }
 }

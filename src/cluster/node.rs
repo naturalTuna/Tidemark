@@ -638,12 +638,18 @@ mod tests {
         *report.set.lock() = (2, vec!["b".to_owned(), "c".to_owned()]);
         let changed = Instant::now();
         while *report.acked.lock() != vec![1, 2] {
-            assert!(changed.elapsed() < Duration::from_secs(20), "not reported");
+            assert!(
+                changed.elapsed() < crate::test_util::DEADLINE,
+                "not reported"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         *report.set.lock() = (3, vec!["b".to_owned()]);
         while *report.acked.lock() != vec![1, 2, 3] {
-            assert!(changed.elapsed() < Duration::from_secs(20), "not reported");
+            assert!(
+                changed.elapsed() < crate::test_util::DEADLINE,
+                "not reported"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -659,7 +665,7 @@ mod tests {
                     break;
                 }
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "no promotion");
+            assert!(start.elapsed() < crate::test_util::DEADLINE, "no promotion");
         }
         assert!(lease.remaining().is_zero(), "ran out here first");
 
@@ -696,7 +702,7 @@ mod tests {
         let w = Witness::start(t.path(), &config(port, 300, 50), SECRET.to_vec()).unwrap();
         let start = Instant::now();
         while lease.remaining().is_zero() {
-            assert!(start.elapsed() < Duration::from_secs(20), "not renewed");
+            assert!(start.elapsed() < crate::test_util::DEADLINE, "not renewed");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(lease.epoch(), 1);
@@ -746,7 +752,7 @@ mod tests {
             if let Some(p) = beats.promotion() {
                 break p;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "no promotion");
+            assert!(start.elapsed() < crate::test_util::DEADLINE, "no promotion");
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!((p.epoch, p.time), (2, Duration::from_secs(600)));
@@ -783,7 +789,7 @@ mod tests {
             if let Some(p) = reader.promotion() {
                 break p;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "no promotion");
+            assert!(start.elapsed() < crate::test_util::DEADLINE, "no promotion");
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(start.elapsed() >= Duration::from_millis(1500), "too early");

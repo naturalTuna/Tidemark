@@ -18,3 +18,6 @@ pub mod txn;
 pub mod types;
 pub mod vacuum;
 pub mod wal;
+
+#[cfg(test)]
+pub(crate) mod test_util;

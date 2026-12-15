@@ -1181,7 +1181,7 @@ mod tests {
         let first_redo = e.control_data().redo;
         load(&e, 0..1500);
         e.wal().flush_all();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::test_util::DEADLINE;
         while e.control_data().redo == first_redo {
             assert!(std::time::Instant::now() < deadline, "no checkpoint ran");
             std::thread::sleep(Duration::from_millis(10));

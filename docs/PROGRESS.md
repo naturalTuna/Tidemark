@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-15 (26~30번 DESIGN r34 반영, 문서 정리)
+마지막 갱신: 2026-12-16 (시간 의존 테스트 수정)
 
 ## 진행률
 
@@ -36,26 +36,17 @@
    2026-12-12 30번 마무리 중 전체 `cargo test` 3회 중 2회에서 `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 "no promotion"(20초 안에 승격 없음)으로 실패했다(단독 5회와 나머지 전체 실행은 통과, 측정 직후 VM이 3시간 멈췄던 뒤). witness가 닫힌 연결을 후보에서 빼는 시점이 부하에 따라 늦어지는 것으로 추정; 원인은 확인하지 않았다.
 6. 원격 저장: origin은 GitHub(SSH). 커밋과 push는 사용자가 요청할 때 세션에서 하거나, 사용자가 `git push origin main`으로 올린다. `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
 
-## 재개 지점 (2026-12-15, 커밋하지 않은 작업 있음)
+## 재개 지점 (2026-12-16)
 
-작업 트리에 커밋하지 않은 변경이 있다 (`git status`로 확인):
-- 문서: DESIGN r34(26~30번 반영), notes.md 정리, CLAUDE.md 현재 단계, `docs/test-timing-review.md`(새 파일), 이 파일.
-- 테스트 수정:
-  - `cluster/client.rs`: 2개, lease 연장. 원래 간헐 실패의 원인을 재현으로 확인
-  - `cluster/node.rs`: 2개
-  - `wal/readers.rs`: 1개
-  - `wal/background.rs`: running-xacts 단언
-  - `replication/attach.rs`: `rows()`가 Err를 행으로 세던 문제 수정, 결정적 재현 테스트 2개 추가
-- 마지막 확인: fmt, clippy 통과, attach 모듈 테스트 14개 통과. 전체 `make check`는 수정 뒤에 다시 돌리지 않았다.
+2026-12-15의 작업은 커밋됐다(05d263a, 94ec0bc). 2026-12-16에 `docs/test-timing-review.md`의 추천 1·2번을 반영했다: C 유형 4개를 결정적으로 고치고, 기한 공통 상수(`DEADLINE` 120초), 상한 정리, 단위 테스트의 시간 설정. 결과와 남은 것은 그 문서의 "수정 결과 (2026-12-16)".
 
 VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측정, dmesg에 RCU stall과 soft lockup). 간헐 테스트 실패의 원인이다. 실험 제한: 모든 vCPU를 채우지 않는다, 테스트 반복은 vCPU 2개(`taskset -c 0,1`, `-j 2`), 반복 루프는 10분 이내, 커널 파라미터 변경과 재부팅은 사용자에게 먼저 묻는다.
 
-다음 순서 (`docs/test-timing-review.md`의 추천, 사용자 확인 대기):
-1. C 유형 4개(순서 가정)를 결정적으로 수정.
-2. A 기한 공통 상수, B 상한 정리, 단위 테스트의 D 설정.
-3. 위 변경을 커밋하고 push. 그다음 `/clear`.
-4. 통합 테스트 시간 배율(`TIDEMARK_TEST_TIME_SCALE`)은 설계를 먼저 보여 준다.
-5. TPC-B 프로파일링은 VM 조치(vCPU 2개, Hyper-V 확인, paravirt KVM) 뒤로 보류.
+다음 순서:
+1. (완료, 2026-12-16) C 유형 4개 수정, A·B·D 정리.
+2. 위 변경을 커밋하고 push. 그다음 `/clear`.
+3. 통합 테스트 시간 배율(`TIDEMARK_TEST_TIME_SCALE`)은 설계를 먼저 보여 준다. cluster의 lease 창 테스트 2개를 결정적으로 바꿀지(witness 후보 조회 API)도 함께 본다.
+4. TPC-B 프로파일링은 VM 조치(vCPU 2개, Hyper-V 확인, paravirt KVM) 뒤로 보류.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 

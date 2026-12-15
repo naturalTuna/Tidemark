@@ -602,7 +602,9 @@ mod tests {
     #[test]
     fn the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease() {
         let t = tempfile::tempdir().unwrap();
-        let w = Witness::start(t.path(), &config(0, 1000, 50), SECRET.to_vec()).unwrap();
+        // Renewals every second keep a 3s lease through a stall of the
+        // machine of up to 2s.
+        let w = Witness::start(t.path(), &config(0, 3000, 50), SECRET.to_vec()).unwrap();
         let (lease, time) = acquire(&mut client(&w), "a", 0, &never()).unwrap();
         let (tx, rx) = mpsc::channel();
         let keeper = LeaseKeeper::start(client(&w), "a".into(), lease.clone(), time, move |r| {
@@ -617,7 +619,7 @@ mod tests {
         // not promoted.
         let mut b = client(&w);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(2500) {
+        while start.elapsed() < Duration::from_millis(4000) {
             assert!(!lease.remaining().is_zero(), "renewed");
             assert_eq!(
                 b.heartbeat("b", Lsn(10)).unwrap(),
@@ -759,7 +761,10 @@ mod tests {
     #[test]
     fn a_reader_is_ordered_to_lead_before_a_synchronous_standby() {
         let t = tempfile::tempdir().unwrap();
-        let w = Witness::start(t.path(), &config(0, 300, 100), SECRET.to_vec()).unwrap();
+        // Long enough that the reader heartbeats before the lease runs
+        // out even on a loaded machine: a standby heartbeat after that
+        // with no reader seen yet would promote the standby.
+        let w = Witness::start(t.path(), &config(0, 1500, 100), SECRET.to_vec()).unwrap();
         let mut a = client(&w);
         assert!(matches!(
             a.renew("a", 0, &["b".to_owned()]).unwrap(),
@@ -781,8 +786,8 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "no promotion");
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert!(start.elapsed() >= Duration::from_millis(300), "too early");
-        assert_eq!((p.epoch, p.time), (2, Duration::from_millis(300)));
+        assert!(start.elapsed() >= Duration::from_millis(1500), "too early");
+        assert_eq!((p.epoch, p.time), (2, Duration::from_millis(1500)));
         assert_eq!(standby.promotion(), None);
         assert_eq!(w.state().leader, "r");
         // The reader's first renewal, on the heartbeats' connection.

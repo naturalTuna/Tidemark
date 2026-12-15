@@ -239,6 +239,10 @@ mod tests {
     #[test]
     fn a_write_waits_for_the_readers() {
         let rs = Arc::new(ReaderSet::default());
+        // A wait limit no stall of a loaded machine reaches: the report,
+        // not the limit, must end the wait (checked by the reader not
+        // being excluded).
+        rs.configure(Duration::from_secs(60), 0);
         rs.join(1, "r1", Lsn(100));
         let t = {
             let rs = rs.clone();
@@ -250,7 +254,6 @@ mod tests {
         let start = Instant::now();
         rs.wait_for(Lsn(500));
         assert!(start.elapsed() >= Duration::from_millis(90));
-        assert!(start.elapsed() < Duration::from_secs(4));
         assert!(rs.may_flush(Lsn(500)));
         assert!(!rs.is_excluded(1));
         t.join().unwrap();

@@ -437,9 +437,17 @@ mod tests {
         }
     }
 
+    /// The rows of the reader's heap; a read error fails the test with
+    /// its message (a scan ends at its first error, which `count` would
+    /// have counted as a row).
     fn rows(r: &Reader) -> usize {
         let heap = HeapFile::open(HEAP, r.pool().clone()).unwrap();
-        heap.scan().unwrap().count()
+        let mut n = 0;
+        for t in heap.scan().unwrap() {
+            t.map_err(|e| e.to_string()).unwrap();
+            n += 1;
+        }
+        n
     }
 
     fn status(ws: &WalSenders) -> Option<SenderStatus> {
@@ -686,6 +694,120 @@ mod tests {
         // The reader kept up: it was not excluded.
         assert_eq!(e.wal().readers().count(), 1);
         assert_eq!(r.error(), None);
+        l.stop();
+    }
+
+    /// A full scan of the reader's heap: the rows read, and the error that
+    /// ended it early, if one did (the scan stops at its first error).
+    fn scan_rows(r: &Reader) -> (usize, Option<String>) {
+        let heap = HeapFile::open(HEAP, r.pool().clone()).unwrap();
+        let mut n = 0;
+        for t in heap.scan().unwrap() {
+            match t {
+                Ok(_) => n += 1,
+                Err(e) => return (n, Some(e.to_string())),
+            }
+        }
+        (n, None)
+    }
+
+    /// A reader on a 16-frame pool that has replayed 150 rows, and the
+    /// writer, with the reader's link.
+    fn reader_with_150_rows() -> (
+        Arc<MemBackend>,
+        Arc<Engine>,
+        WalSenders,
+        Arc<Reader>,
+        ReaderLink,
+    ) {
+        let (mem, e) = small_writer(16);
+        let ws = senders(&e);
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 16).unwrap());
+        let l = link(&r, &ws);
+        wait_until("the reader to attach", || e.wal().readers().count() == 1);
+        let end = insert(&e, 150);
+        wait_until("replay", || r.replayed() >= end);
+        assert_eq!(scan_rows(&r), (150, None));
+        (mem, e, ws, r, l)
+    }
+
+    /// The writer goes on without the reader: 1200 more rows, and
+    /// checkpoints that remove the WAL the reader has not read.
+    fn write_on_and_remove_the_wal(mem: &Arc<MemBackend>, e: &Engine) {
+        for _ in 0..8 {
+            insert(e, 150);
+            e.checkpoint().unwrap();
+        }
+        assert!(segments(mem).first() > Some(&0), "{:?}", segments(mem));
+    }
+
+    /// Scans the reader's heap again and again through its small pool
+    /// (pages come from disk each time): every scan either fails or has
+    /// at least the rows the reader showed before. Returns how many
+    /// failed, and the first error.
+    fn scans_never_go_back(r: &Reader) -> (usize, Option<String>) {
+        let (mut failed, mut first) = (0, None);
+        for _ in 0..50 {
+            match scan_rows(r) {
+                (n, None) => assert!(n >= 150, "a complete scan went back to {n} rows"),
+                (_, Some(e)) => {
+                    failed += 1;
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        (failed, first)
+    }
+
+    // What a long stall of the machine does to a reader, forced without
+    // timing: the writer stops waiting for it, writes on and removes WAL
+    // the reader still needs. Its reads then fail or see pages from its
+    // future (it is not safe, so statements are refused with 57P03), but
+    // never show less than it already did.
+
+    #[test]
+    fn a_frozen_reader_left_behind_never_goes_back() {
+        let (mem, e, _ws, r, l) = reader_with_150_rows();
+        r.freeze();
+        let readers = e.wal().readers();
+        // A page write that needs WAL no reader can have replayed: the
+        // wait runs out and the reader is excluded.
+        readers.configure(Duration::from_millis(1), 0);
+        readers.wait_for(Lsn(e.wal().flushed_lsn().0 + (1 << 20)));
+        assert_eq!(readers.count(), 0);
+        write_on_and_remove_the_wal(&mem, &e);
+        let failed = scans_never_go_back(&r);
+        assert!(!r.is_safe());
+        eprintln!(
+            "frozen: {failed:?}/50 scans failed, future reads {}",
+            r.future_reads()
+        );
+        l.stop();
+    }
+
+    #[test]
+    fn a_reader_whose_wal_was_removed_never_goes_back() {
+        let (mem, e, ws, r, l) = reader_with_150_rows();
+        // Cut off: the reader is told no newer position, the writer
+        // counts it no more.
+        l.stop();
+        wait_until("the writer to let the reader go", || {
+            e.wal().readers().count() == 0
+        });
+        write_on_and_remove_the_wal(&mem, &e);
+        // Back: told the new position, it reads on into removed WAL.
+        let l = link(&r, &ws);
+        wait_until("the reader or its link to fail", || {
+            r.error().is_some() || l.failed().is_some()
+        });
+        let failed = scans_never_go_back(&r);
+        assert!(!r.is_safe());
+        eprintln!(
+            "removed: {failed:?}/50 scans failed, future reads {}, reader error {:?}, link {:?}",
+            r.future_reads(),
+            r.error(),
+            l.failed()
+        );
         l.stop();
     }
 

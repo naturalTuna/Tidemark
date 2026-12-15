@@ -261,10 +261,18 @@ mod tests {
         while let Some((_, _, d)) = rd.next_record().unwrap() {
             lists.extend(RunningXacts::from_record(&d.record));
         }
-        // Startup checkpoint (nothing ran), then x, then y.
+        // Startup checkpoint (nothing ran), then x, then the lists logged
+        // after x's commit record. The list is taken before its record is
+        // inserted, so one may still show x if it was taken while x's
+        // commit was being flushed (readers ask the commit log then, as
+        // PostgreSQL's hot standby does); y is in each of them.
         let running: Vec<_> = lists.iter().map(|r| r.xids.clone()).collect();
-        assert_eq!(running, [vec![], vec![x], vec![y]]);
-        assert_eq!(lists[2].next_xid, y.next());
+        assert!(running.len() >= 3, "{running:?}");
+        assert_eq!(running[..2], [vec![], vec![x]]);
+        for later in &lists[2..] {
+            assert!(later.xids == [y] || later.xids == [x, y], "{running:?}");
+            assert_eq!(later.next_xid, y.next());
+        }
     }
 
     #[test]

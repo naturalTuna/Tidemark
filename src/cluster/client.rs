@@ -260,7 +260,10 @@ mod tests {
     #[test]
     fn lease_then_failover_over_tcp() {
         let t = tempfile::tempdir().unwrap();
-        let w = Witness::start(t.path(), &config(300, 100), SECRET.to_vec()).unwrap();
+        // Long enough for the exchanges before the failover to fit in the
+        // lease on a loaded machine (b's first heartbeat must be told who
+        // leads, not to promote).
+        let w = Witness::start(t.path(), &config(1000, 500), SECRET.to_vec()).unwrap();
         let mut a = client(&w);
         let mut b = client(&w);
 
@@ -273,7 +276,7 @@ mod tests {
         else {
             panic!("no lease");
         };
-        assert_eq!((epoch, time), (1, Duration::from_millis(300)));
+        assert_eq!((epoch, time), (1, Duration::from_millis(1000)));
         assert!(requested >= before && requested <= Instant::now());
         assert_eq!(
             b.renew("b", 0, &[]).unwrap(),
@@ -297,14 +300,14 @@ mod tests {
             match b.heartbeat("b", Lsn(10)).unwrap() {
                 Heartbeat::Leader { .. } => std::thread::sleep(Duration::from_millis(20)),
                 Heartbeat::Promote { epoch, time, .. } => {
-                    assert_eq!((epoch, time), (2, Duration::from_millis(300)));
+                    assert_eq!((epoch, time), (2, Duration::from_millis(1000)));
                     break Instant::now();
                 }
             }
             assert!(last.elapsed() < Duration::from_secs(20), "no promotion");
         };
         // `last` was taken after the grant, so the bound is exact.
-        assert!(promoted.duration_since(requested) >= Duration::from_millis(400));
+        assert!(promoted.duration_since(requested) >= Duration::from_millis(1500));
         assert_eq!(
             a.renew("a", 1, &[]).unwrap(),
             Renewal::NotLeader {
@@ -328,27 +331,50 @@ mod tests {
     #[test]
     fn a_closed_connection_drops_the_standby_from_the_candidates() {
         let t = tempfile::tempdir().unwrap();
-        let w = Witness::start(t.path(), &config(200, 0), SECRET.to_vec()).unwrap();
+        // The lease is long enough that the setup below fits in it even
+        // on a loaded machine: a heartbeat of c after the lease ran out
+        // would promote c itself, and b, no longer in the cleared sync
+        // list, never.
+        let lease = Duration::from_millis(2000);
+        let w = Witness::start(t.path(), &config(2000, 0), SECRET.to_vec()).unwrap();
         let mut a = client(&w);
         let sync = ["b".to_owned(), "c".to_owned()];
-        a.renew("a", 0, &sync).unwrap();
+        let Renewal::Granted { requested, .. } = a.renew("a", 0, &sync).unwrap() else {
+            panic!("no lease");
+        };
         let mut b = client(&w);
         let mut c = client(&w);
         b.heartbeat("b", Lsn(10)).unwrap();
-        c.heartbeat("c", Lsn(20)).unwrap();
+        // c heartbeats half a lease later, so that it would still count
+        // for half a lease after the leader's lease runs out had its
+        // connection not closed.
+        std::thread::sleep(lease / 2);
+        let c_sent = Instant::now();
+        let answer = c.heartbeat("c", Lsn(20)).unwrap();
+        assert!(
+            matches!(answer, Heartbeat::Leader { .. }),
+            "the setup took longer than the lease ({:?} after the grant): {answer:?}",
+            c_sent.duration_since(requested)
+        );
         // c, the one ahead, goes away.
         drop(c);
-        let start = Instant::now();
-        loop {
+        let promoted = loop {
             match b.heartbeat("b", Lsn(10)).unwrap() {
                 Heartbeat::Promote { epoch, .. } => {
                     assert_eq!(epoch, 2);
-                    break;
+                    break Instant::now();
                 }
                 Heartbeat::Leader { .. } => std::thread::sleep(Duration::from_millis(20)),
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "no promotion");
-        }
+            assert!(c_sent.elapsed() < Duration::from_secs(20), "no promotion");
+        };
+        // Before c's heartbeat went stale: the closed connection is what
+        // dropped it.
+        assert!(
+            promoted < c_sent + lease,
+            "promoted {:?} after c's heartbeat",
+            promoted.duration_since(c_sent)
+        );
     }
 
     #[test]

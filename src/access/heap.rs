@@ -50,6 +50,12 @@ use crate::wal::record::{BlockRef, Record, RmgrId};
 /// Marker for "no target block yet".
 const NO_TARGET: u32 = u32::MAX;
 
+/// Marker for "target not looked up yet": the relation size is read on
+/// the first insert, so opening a heap for reads, index fetches or an
+/// update that stays on its page costs no file size lookup. (A last
+/// block numbered `u32::MAX - 1` only makes every insert look it up.)
+const UNKNOWN_TARGET: u32 = u32::MAX - 1;
+
 /// A page with this many line pointers is not pruned on the way. A pruned
 /// version that index entries point at (not a heap-only one) leaves a DEAD
 /// line pointer until vacuum, so a page holding one row often updated
@@ -123,13 +129,34 @@ pub struct HeapFile {
 impl HeapFile {
     /// Opens an existing relation file.
     pub fn open(rel: RelFileId, pool: Arc<BufferPool>) -> Result<Self> {
-        let n = pool.nblocks(rel)?;
-        let target = if n == 0 { NO_TARGET } else { n - 1 };
         Ok(Self {
             rel,
             pool,
-            target: AtomicU32::new(target),
+            target: AtomicU32::new(UNKNOWN_TARGET),
         })
+    }
+
+    /// The cached target block, looked up on first use: the last block,
+    /// or [`NO_TARGET`] for an empty relation.
+    fn target(&self) -> Result<u32> {
+        let cur = self.target.load(Ordering::Relaxed);
+        if cur != UNKNOWN_TARGET {
+            return Ok(cur);
+        }
+        let n = self.pool.nblocks(self.rel)?;
+        let last = if n == 0 { NO_TARGET } else { n - 1 };
+        // A concurrent insert may have set it meanwhile: keep the higher
+        // block (NO_TARGET only if nothing was set).
+        let _ = self.target.compare_exchange(
+            UNKNOWN_TARGET,
+            last,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        if last != NO_TARGET {
+            self.advance_target(BlockNumber(last));
+        }
+        Ok(self.target.load(Ordering::Relaxed))
     }
 
     pub fn rel(&self) -> RelFileId {
@@ -139,7 +166,7 @@ impl HeapFile {
     /// Inserts a formed tuple and sets its ctid to its own location.
     pub fn insert(&self, tuple: &[u8]) -> Result<Tid> {
         check_size(tuple)?;
-        let target = self.target.load(Ordering::Relaxed);
+        let target = self.target()?;
         if target != NO_TARGET {
             let pin = self.pool.fetch(self.tag(BlockNumber(target)))?;
             let mut page = pin.write();
@@ -331,7 +358,7 @@ impl HeapFile {
         }
 
         // Try the cached target block first, then a fresh block.
-        let target = self.target.load(Ordering::Relaxed);
+        let target = self.target()?;
         if target != NO_TARGET && target != tid.blk.0 {
             let tblk = BlockNumber(target);
             let tpin = self.pool.fetch(self.tag(tblk))?;
@@ -973,7 +1000,7 @@ impl HeapFile {
         let _ = self
             .target
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                (cur == NO_TARGET || cur < blk.0).then_some(blk.0)
+                (cur == NO_TARGET || cur == UNKNOWN_TARGET || cur < blk.0).then_some(blk.0)
             });
     }
 

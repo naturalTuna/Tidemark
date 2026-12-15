@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (대기 이벤트 계측 tm_wait_events)
+마지막 갱신: 2026-12-16 (그룹 커밋 가설 확인, heap 파일 크기 지연 조회)
 
 ## 진행률
 
@@ -62,6 +62,18 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    읽기: (a) 그룹 커밋이 잘 묶지 못한다. 4 클라이언트에서 fsync 1회에 1.5커밋이고, WALWrite 대기 평균(7.8ms)이 fsync 한 번(5.8ms)보다 길다: 기다린 세션의 커밋 레코드가 앞 세션이 버퍼를 복사한 뒤에 들어와 다시 자기 fsync를 하는 경우가 많다고 추정. (b) 행 잠금 대기(branch 행)는 fsync 시간만큼 늘어난다(잠금을 쥔 채 fsync). (c) 1 클라이언트 지연 9.6ms 중 fsync 4.8ms, 나머지 약 4.8ms는 I/O 대기가 아니다(미스 0): CPU와 왕복. 점 조회는 문장당 약 0.23ms라 7문장으로 설명되지 않는다: 다음에 볼 것. lock manager 전역 mutex(원인 미확인 1번의 추정)는 이 측정에서 보이지 않는다(relation 대기 0, 짧은 mutex 경합은 계측 밖).
    다음 추천: 그룹 커밋 개선(flush 대기 후 다시 쓸 때 그때까지 들어온 WAL을 모두 쓰는지 확인, PG의 LWLockAcquireOrWait처럼 기다린 뒤 flush 위치 재확인, 필요하면 commit_delay류), 이어서 1 클라이언트의 CPU 4.8ms를 perf로 분해.
 
+8. (단위 완료, 2026-12-16) 그룹 커밋 가설 확인과 heap 파일 크기 지연 조회.
+   **그룹 커밋은 PG보다 약하지 않다(7번의 (a) 기각).** 같은 조건(scale 10 TPC-B prepared, 서버·pgbench·psql 모두 vCPU 0,1 고정, 15초씩, 2회)에서 PG 18과 fsync당 커밋을 비교했다. PG는 `pg_stat_io`(object='wal')의 fsyncs, Tidemark는 tm_wait_events의 WALSync 횟수.
+   | 클라이언트 | TM TPS (1회/2회) | PG TPS | TM fsync당 커밋 | PG fsync당 커밋 | CPU ms/트랜잭션 TM 대 PG (2회, pgbench 포함) |
+   |---|---|---|---|---|---|
+   | 1 | 82 / 82 | 94 / 91 | 0.99 | 0.98 | 8.8 대 7.6 |
+   | 2 | 114 / 124 | 133 / 150 | 1.00 | 1.00 | 8.0 대 6.5 |
+   | 4 | 165 / 205 | 231 / 218 | 1.49 | 1.53~1.56 | 5.8 대 5.7 |
+   | 8 | 220 / 251 | 306 / 275 | 2.13~2.23 | 2.30~2.34 | 5.4 대 4.8 |
+   읽기: 2 vCPU에서 TPS 차이는 5~25%이고 같은 설정의 반복 간 변동(TM c=4 165→205)과 비슷한 크기다. 트랜잭션당 CPU가 실제 하드웨어보다 수십 배 크다(VM의 시스템 콜·fsync 비용): 서버만 보면 c=1에서 사용자 1.27ms, 커널 2.38ms. 사용자 시간은 특정 함수에 몰리지 않는다(perf cpu-clock:u, 1위 bgwriter_pass 4.9%, malloc/free 합 약 11%). 29번의 8 클라이언트 3배 차이(226~242 대 701)는 4 vCPU 전체를 쓴 측정이라 이 조건에서는 재현되지 않는다: 남은 가설은 vCPU가 늘 때의 확장성(전역 mutex 등)이고, 확인하려면 3~4 vCPU 측정이 필요하다: 사용자가 VM 조치 뒤로 미뤘다(2026-12-16). 다음은 로드맵 이후 후보(COPY, 서브쿼리/CTE/EXPLAIN, savepoint, SSL, pg_rewind)로 넘어간다.
+   부수 발견과 수정: strace로 세면 TPC-B 트랜잭션당 `statx` 11회. 문장마다 `HeapFile::open`이 삽입 위치를 정하려고 파일 크기(fstat)를 읽었다. 첫 삽입 때 읽도록 바꿨다(`heap.rs` `UNKNOWN_TARGET`, `HeapFile::target`): 300 트랜잭션에 3310회 → 352회. CPU로는 1~2% 수준이라 TPS 차이는 측정 변동 안에 묻힌다. 나머지 시스템 콜은 문장당 recv·send 1회씩, 커밋당 pwrite·fdatasync 1회씩으로 PG와 같은 구조다.
+   스크립트는 커밋하지 않았다(측정 방법은 위 설명대로; bench/lib.sh의 함수 사용).
+
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 
 ## 원인 미확인 문제와 다음 순서 (2026-12-12 정리)
@@ -70,7 +82,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 
 | # | 증상 | 수치·상황 | 추정 (확인 안 됨) |
 |---|---|---|---|
-| 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | (2026-12-16 tm_wait_events 측정, 재개 지점 7번) WAL flush 대기가 가장 크고 fsync당 1.5커밋(4 클라이언트): 그룹 커밋 묶음이 약함. lock manager 대기는 작음. 옛 추정: lock manager 전역 mutex |
+| 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | (2026-12-16 재개 지점 8번) 그룹 커밋 약함 가설은 기각: 2 vCPU 고정에서 fsync당 커밋이 PG와 같고 TPS 차이 5~25%(측정 변동 수준). 남은 가설: vCPU가 늘 때의 확장성(lock manager 등 전역 mutex). 3~4 vCPU 측정 필요 |
 | 2 | scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 모름. 측정 1회라 다시 재서 확인부터 |
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
 | 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회, 미확인) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |

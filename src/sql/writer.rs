@@ -111,12 +111,26 @@ impl<'a> Writer<'a> {
         check_row(&tw.table, &tw.rules, new)?;
         let xid = txn.write_xid()?;
         let t = form_tuple(&tw.table.desc(), new, xid, txn.command_id())?;
-        let r = tw.heap.update_waiting(tid, &t, txn)?;
+        // HOT when no index key changes (PostgreSQL compares the indexed
+        // columns' binary values; the encoded keys do the same here).
+        let mut hot = true;
+        for (idx, _) in &tw.indexes {
+            if Catalog::index_key(&tw.table, idx, old)? != Catalog::index_key(&tw.table, idx, new)?
+            {
+                hot = false;
+                break;
+            }
+        }
+        let r = tw.heap.update_waiting(tid, &t, txn, hot)?;
         let TmResult::Ok(new_tid) = r else {
             return Ok(r);
         };
         txn.count_update(tw.table.oid);
-        self.add_index_entries(txn, tw, new, new_tid)?;
+        if hot && new_tid.blk == tid.blk {
+            txn.count_hot_update(tw.table.oid);
+        } else {
+            self.add_index_entries(txn, tw, new, new_tid)?;
+        }
         for fk in &tw.rules.fk_in {
             if ri::key_changed(&fk.cols, old, new) {
                 self.parent_changed(txn, tw, fk, old, Some(new))?;

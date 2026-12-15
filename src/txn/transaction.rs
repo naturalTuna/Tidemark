@@ -117,6 +117,12 @@ impl Transaction {
         self.counts.entry(oid).or_default().updated += 1;
     }
 
+    /// Counts an update of table `oid` already counted by
+    /// [`Transaction::count_update`] as HOT.
+    pub fn count_hot_update(&mut self, oid: u32) {
+        self.counts.entry(oid).or_default().hot_updated += 1;
+    }
+
     /// Counts a row of table `oid` deleted.
     pub fn count_delete(&mut self, oid: u32) {
         self.counts.entry(oid).or_default().deleted += 1;

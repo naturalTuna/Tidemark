@@ -47,6 +47,13 @@ pub mod infomask {
     pub const XMAX_INVALID: u16 = 0x0008;
     /// The tuple has a null bitmap.
     pub const HAS_NULL: u16 = 0x0010;
+    /// The version was updated by its xmax with a heap-only tuple on the
+    /// same page: `ctid` continues its HOT chain (PostgreSQL's
+    /// HEAP_HOT_UPDATED). Meaningless once xmax is known aborted.
+    pub const HOT_UPDATED: u16 = 0x0020;
+    /// A heap-only tuple: no index entry points at it; it is reached from
+    /// the root of its HOT chain (PostgreSQL's HEAP_ONLY_TUPLE).
+    pub const HEAP_ONLY: u16 = 0x0040;
 
     /// All hint bits (optional information; may be set opportunistically).
     pub const HINT_MASK: u16 = XMIN_COMMITTED | XMIN_INVALID | XMAX_COMMITTED | XMAX_INVALID;
@@ -156,6 +163,19 @@ impl TupleHeader {
     pub fn has_null(&self) -> bool {
         self.infomask & infomask::HAS_NULL != 0
     }
+
+    pub fn is_heap_only(&self) -> bool {
+        self.infomask & infomask::HEAP_ONLY != 0
+    }
+
+    /// Whether `ctid` may continue a HOT chain: HOT-updated by a valid
+    /// xmax not known to have aborted (PostgreSQL's
+    /// HeapTupleHeaderIsHotUpdated).
+    pub fn is_hot_updated(&self) -> bool {
+        self.infomask & infomask::HOT_UPDATED != 0
+            && self.infomask & (infomask::XMAX_INVALID | infomask::XMIN_INVALID) == 0
+            && self.xmax.is_valid()
+    }
 }
 
 /// Builds a tuple from `values` with the given inserter. `xmax` is invalid
@@ -252,6 +272,15 @@ pub fn set_xmax(tuple: &mut [u8], xmax: Xid, cmax: CommandId) -> Result<()> {
     tuple[off::XMAX..off::XMAX + 8].copy_from_slice(&xmax.0.to_le_bytes());
     tuple[off::CMAX..off::CMAX + 4].copy_from_slice(&cmax.0.to_le_bytes());
     let mask = u16_at(tuple, off::INFOMASK) & !(infomask::XMAX_COMMITTED | infomask::XMAX_INVALID);
+    tuple[off::INFOMASK..off::INFOMASK + 2].copy_from_slice(&mask.to_le_bytes());
+    Ok(())
+}
+
+/// Sets or clears the bits of `flags` (not hint bits) in `infomask`.
+pub fn set_flags(tuple: &mut [u8], flags: u16, on: bool) -> Result<()> {
+    check_header(tuple)?;
+    let mask = u16_at(tuple, off::INFOMASK);
+    let mask = if on { mask | flags } else { mask & !flags };
     tuple[off::INFOMASK..off::INFOMASK + 2].copy_from_slice(&mask.to_le_bytes());
     Ok(())
 }

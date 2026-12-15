@@ -134,7 +134,7 @@ impl Env {
             let (mut tid, mut value) = self.read(&mut t)[&key];
             loop {
                 let new = self.row(&mut t, key, value + 1);
-                match self.heap.update_waiting(tid, &new, &mut t) {
+                match self.heap.update_waiting(tid, &new, &mut t, true) {
                     Ok(TmResult::Ok(_)) => {
                         t.commit().unwrap();
                         return restarts;
@@ -210,12 +210,12 @@ fn crossing_updates_deadlock_one_victim() {
                 let mut t = e.begin(Isolation::ReadCommitted);
                 let r1 = e.row(&mut t, key1, 1);
                 assert!(matches!(
-                    e.heap.update_waiting(first, &r1, &mut t),
+                    e.heap.update_waiting(first, &r1, &mut t, true),
                     Ok(TmResult::Ok(_))
                 ));
                 barrier.wait();
                 let r2 = e.row(&mut t, key2, 1);
-                match e.heap.update_waiting(second, &r2, &mut t) {
+                match e.heap.update_waiting(second, &r2, &mut t, true) {
                     Ok(TmResult::Ok(_)) => {
                         t.commit().unwrap();
                         "committed".to_string()
@@ -252,12 +252,12 @@ fn snapshot_isolation_allows_write_skew() {
     assert_eq!(r2.values().map(|v| v.1).sum::<i64>(), 2);
     let n1 = e.row(&mut t1, 1, 0);
     assert!(matches!(
-        e.heap.update_waiting(r1[&1].0, &n1, &mut t1),
+        e.heap.update_waiting(r1[&1].0, &n1, &mut t1, true),
         Ok(TmResult::Ok(_))
     ));
     let n2 = e.row(&mut t2, 2, 0);
     assert!(matches!(
-        e.heap.update_waiting(r2[&2].0, &n2, &mut t2),
+        e.heap.update_waiting(r2[&2].0, &n2, &mut t2, true),
         Ok(TmResult::Ok(_))
     ));
     t1.commit().unwrap();

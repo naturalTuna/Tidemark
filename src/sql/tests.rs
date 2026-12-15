@@ -793,7 +793,7 @@ fn nodes(p: &plan::Plan) -> Vec<String> {
     out
 }
 
-fn plan_nodes(s: &mut Session, sql: &str) -> Vec<String> {
+pub(super) fn plan_nodes(s: &mut Session, sql: &str) -> Vec<String> {
     nodes(&s.plan(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
 }
 
@@ -1270,6 +1270,7 @@ fn autovacuum_round_vacuums_due_tables_and_skips_locked_ones() {
             crate::stats::RelCounts {
                 inserted: 0,
                 updated: 0,
+                hot_updated: 0,
                 deleted: 99,
             },
         )]),

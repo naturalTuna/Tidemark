@@ -38,7 +38,7 @@ const LP_LEN_SHIFT: u32 = 17;
 
 const STATE_UNUSED: u32 = 0;
 const STATE_NORMAL: u32 = 1;
-// 2 is reserved (PostgreSQL's LP_REDIRECT, used by HOT; not decided yet).
+const STATE_REDIRECT: u32 = 2;
 const STATE_DEAD: u32 = 3;
 
 // `upper` stays aligned only if the special area start is item-aligned.
@@ -57,6 +57,10 @@ pub enum ItemState {
     Unused,
     /// Points to live item data.
     Normal,
+    /// No storage; `off` holds another slot of the same page (the root of
+    /// a heap HOT chain whose first versions were pruned; PostgreSQL's
+    /// LP_REDIRECT).
+    Redirect,
     /// Item is gone but the slot may still be referenced (e.g. by an index).
     Dead,
 }
@@ -80,6 +84,7 @@ impl ItemId {
         let state = match (raw >> LP_STATE_SHIFT) & 0b11 {
             STATE_UNUSED => ItemState::Unused,
             STATE_NORMAL => ItemState::Normal,
+            STATE_REDIRECT => ItemState::Redirect,
             STATE_DEAD => ItemState::Dead,
             _ => return None,
         };
@@ -94,6 +99,7 @@ impl ItemId {
         let state = match self.state {
             ItemState::Unused => STATE_UNUSED,
             ItemState::Normal => STATE_NORMAL,
+            ItemState::Redirect => STATE_REDIRECT,
             ItemState::Dead => STATE_DEAD,
         };
         (u32::from(self.off) & LP_OFF_MASK)
@@ -193,6 +199,12 @@ impl<B: AsRef<[u8]>> SlottedPage<B> {
         Some(&self.bytes()[o..o + l])
     }
 
+    /// The slot a `Redirect` line pointer points at.
+    pub fn redirect_target(&self, slot: SlotId) -> Option<SlotId> {
+        let id = self.item_id(slot)?;
+        (id.state == ItemState::Redirect).then_some(SlotId(id.off))
+    }
+
     /// The special area (empty if the page has none).
     pub fn special(&self) -> &[u8] {
         &self.bytes()[self.special_offset()..]
@@ -286,11 +298,44 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> SlottedPage<B> {
         Ok(Some(slot))
     }
 
-    /// `Normal` -> `Dead`. The item bytes stay until `compact`.
+    /// `Normal` or `Redirect` -> `Dead`. The item bytes of a `Normal` item
+    /// stay until `compact`.
     pub fn mark_dead(&mut self, slot: SlotId) -> Result<()> {
-        let mut id = self.expect_state(slot, ItemState::Normal)?;
+        let mut id = self
+            .expect_state(slot, ItemState::Normal)
+            .or_else(|_| self.expect_state(slot, ItemState::Redirect))?;
+        if id.state == ItemState::Redirect {
+            id.off = 0;
+        }
         id.state = ItemState::Dead;
         self.set_lp(slot.0, id);
+        Ok(())
+    }
+
+    /// `Normal` or `Redirect` -> `Redirect` to `target` (another slot). The
+    /// item bytes are reclaimed by `compact`.
+    pub fn set_redirect(&mut self, slot: SlotId, target: SlotId) -> Result<()> {
+        self.expect_state(slot, ItemState::Normal)
+            .or_else(|_| self.expect_state(slot, ItemState::Redirect))?;
+        if target == slot || usize::from(target.0) > LP_OFF_MASK as usize {
+            return Err(StorageError::InvalidSlot { slot: target.0 });
+        }
+        self.set_lp(
+            slot.0,
+            ItemId {
+                off: target.0,
+                len: 0,
+                state: ItemState::Redirect,
+            },
+        );
+        Ok(())
+    }
+
+    /// `Normal` -> `Unused` at once, for an item nothing outside the page
+    /// references (a heap-only tuple). The bytes are reclaimed by `compact`.
+    pub fn remove_item(&mut self, slot: SlotId) -> Result<()> {
+        self.expect_state(slot, ItemState::Normal)?;
+        self.set_lp(slot.0, ItemId::UNUSED);
         Ok(())
     }
 
@@ -478,6 +523,11 @@ fn check_item_id(id: ItemId, upper: u16, special: u16) -> Result<()> {
                 "dead line pointer with offset only",
             ));
         }
+        ItemState::Redirect if id.len != 0 => {
+            return Err(StorageError::CorruptPage(
+                "redirect line pointer has storage",
+            ));
+        }
         _ => {}
     }
     if id.has_storage() {
@@ -583,6 +633,31 @@ mod tests {
             p.mark_dead(SlotId(9)),
             Err(StorageError::InvalidSlot { slot: 9 })
         ));
+    }
+
+    #[test]
+    fn redirects_and_removed_items() {
+        let mut p = empty(0);
+        let a = p.add_item(b"root").unwrap().unwrap();
+        let b = p.add_item(b"heap-only").unwrap().unwrap();
+        let c = p.add_item(b"newest").unwrap().unwrap();
+        assert!(p.set_redirect(a, a).is_err());
+        p.set_redirect(a, b).unwrap();
+        assert_eq!(p.redirect_target(a), Some(b));
+        assert_eq!(p.get_item(a), None);
+        p.set_redirect(a, c).unwrap();
+        p.remove_item(b).unwrap();
+        assert!(p.remove_item(a).is_err(), "only a normal item is removed");
+        p.compact();
+        assert_eq!(p.redirect_target(a), Some(c));
+        assert_eq!(p.item_id(b).unwrap(), ItemId::UNUSED);
+        assert_eq!(p.get_item(c), Some(&b"newest"[..]));
+        let reopened = SlottedPage::open(p.bytes().to_vec()).unwrap();
+        assert_eq!(reopened.redirect_target(a), Some(c));
+        assert_eq!(p.add_item(b"new").unwrap(), Some(b), "removed slot reused");
+        p.mark_dead(a).unwrap();
+        assert_eq!(p.item_id(a).unwrap().state, ItemState::Dead);
+        assert!(!p.item_id(a).unwrap().has_storage());
     }
 
     #[test]

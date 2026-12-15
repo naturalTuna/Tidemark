@@ -154,7 +154,7 @@ impl Env {
         let ids = entries
             .iter()
             .filter_map(|(k, tid)| {
-                let row = self.heap.fetch_visible(*tid, &snap, &me, t.tm()).unwrap()?;
+                let (_, row) = self.heap.fetch_visible(*tid, &snap, &me, t.tm()).unwrap()?;
                 let id = id_of(&row);
                 assert_eq!(*k, key(id));
                 Some(id)
@@ -190,7 +190,7 @@ fn vacuum_removes_dead_rows_and_index_entries() {
             assert_eq!(e.heap.delete_mvcc(tid, &mut t).unwrap(), TmResult::Ok(tid));
         } else if i % 50 == 0 {
             let r = e.row(&mut t, i as i64);
-            let TmResult::Ok(new) = e.heap.update_mvcc(tid, &r, &mut t).unwrap() else {
+            let TmResult::Ok(new) = e.heap.update_mvcc(tid, &r, &mut t, false).unwrap() else {
                 panic!("update failed");
             };
             e.idx.insert(&key(i as i64), new).unwrap();
@@ -258,16 +258,19 @@ fn vacuum_with_concurrent_updates() {
     e.insert_committed(0..200);
     std::thread::scope(|s| {
         s.spawn(|| {
-            // Rewrite every row a few times, one transaction per row.
+            // Rewrite every row a few times, one transaction per row; HOT
+            // when the new version fits on the page (the key is the same).
             for _ in 0..3 {
                 for id in 0..200 {
                     let mut t = e.begin(Isolation::ReadCommitted);
                     t.statement_snapshot();
                     let tid = e.index_ids_with_tid(&mut t, id).expect("row exists");
                     let r = e.row(&mut t, id);
-                    match e.heap.update_waiting(tid, &r, &mut t).unwrap() {
+                    match e.heap.update_waiting(tid, &r, &mut t, true).unwrap() {
                         TmResult::Ok(new) => {
-                            e.idx.insert(&key(id), new).unwrap();
+                            if new.blk != tid.blk {
+                                e.idx.insert(&key(id), new).unwrap();
+                            }
                             t.commit().unwrap();
                         }
                         other => panic!("unexpected {other:?}"),
@@ -300,11 +303,11 @@ impl Env {
             .scan(Bound::Included(key(id)), Bound::Included(key(id)))
             .unwrap()
             .map(|r| r.unwrap().1)
-            .find(|tid| {
+            .find_map(|tid| {
                 self.heap
-                    .fetch_visible(*tid, &snap, &me, t.tm())
+                    .fetch_visible(tid, &snap, &me, t.tm())
                     .unwrap()
-                    .is_some()
+                    .map(|(version, _)| version)
             })
     }
 }

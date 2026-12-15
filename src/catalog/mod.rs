@@ -683,7 +683,7 @@ impl Catalog {
             if !k.starts_with(&key) {
                 break;
             }
-            if let Some(row) = heap.fetch_visible(tid, &v.snap, &v.me, self.tm.as_ref())? {
+            if let Some((tid, row)) = heap.fetch_visible(tid, &v.snap, &v.me, self.tm.as_ref())? {
                 out.push((tid, deform_tuple(&desc, &row)?));
             }
         }
@@ -717,7 +717,7 @@ impl Catalog {
             }
             loop {
                 let check = |t| {
-                    heap.unique_check(t, Some(xid), txn.tm())
+                    heap.unique_check(t, Some(xid), txn.tm(), &|_| true)
                         .map_err(|e| BTreeError::External(Box::new(e)))
                 };
                 match tree.insert_unique(&key, tid, &check)? {
@@ -1188,7 +1188,13 @@ impl Catalog {
             primary,
         };
 
-        // Index every version some snapshot may still see.
+        // Index every version some snapshot may still see. A version of a
+        // HOT chain is indexed at the chain's root, once per distinct key:
+        // versions of one chain may differ in this index's columns, which
+        // no index covered when they were HOT-updated. Readers of the
+        // index check the key of the version they find (PostgreSQL indexes
+        // one key per chain and hides the index from older snapshots with
+        // indcheckxmin instead).
         let heap = HeapFile::open(t.rel, self.pool.clone())?;
         let horizon = txn.tm().oldest_xmin();
         let desc = t.desc();
@@ -1196,7 +1202,9 @@ impl Catalog {
             // Between pages: a cancel aborts the transaction, which
             // deletes the new index file.
             txn.check_interrupt()?;
-            for (tid, tuple) in heap.page_tuples(crate::storage::page::BlockNumber(blk))? {
+            let mut done: std::collections::HashSet<(crate::access::tuple::Tid, Vec<u8>)> =
+                std::collections::HashSet::new();
+            for (root, _, tuple) in heap.page_chains(crate::storage::page::BlockNumber(blk))? {
                 let h =
                     crate::access::tuple::TupleHeader::decode(&tuple).map_err(HeapError::from)?;
                 if crate::access::heap::satisfies_vacuum(&h, horizon, txn.tm())?
@@ -1205,7 +1213,9 @@ impl Catalog {
                     continue;
                 }
                 let row = deform_tuple(&desc, &tuple)?;
-                self.insert_entry(txn, t, &info, &tree, &heap, &row, tid)?;
+                if done.insert((root, Self::index_key(t, &info, &row)?)) {
+                    self.insert_entry(txn, t, &info, &tree, &heap, &row, root)?;
+                }
             }
         }
         txn.next_command();
@@ -1349,8 +1359,18 @@ impl Catalog {
         }
         let xid = txn.write_xid()?;
         loop {
+            // A version of a HOT chain counts only under its own key: an
+            // index built over the chain may point at its root under
+            // several (see `create_index`).
+            let desc = table.desc();
+            let matches = |t: &[u8]| {
+                deform_tuple(&desc, t)
+                    .map_err(CatalogError::from)
+                    .and_then(|r| Self::index_key(table, idx, &r))
+                    .map_or(true, |k| k == key)
+            };
             let check = |t| {
-                heap.unique_check(t, Some(xid), txn.tm())
+                heap.unique_check(t, Some(xid), txn.tm(), &matches)
                     .map_err(|e| BTreeError::External(Box::new(e)))
             };
             match tree.insert_unique(&key, tid, &check)? {

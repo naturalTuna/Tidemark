@@ -20,6 +20,8 @@ pub mod sysviews;
 pub mod writer;
 
 #[cfg(test)]
+mod hot_tests;
+#[cfg(test)]
 mod prepared_tests;
 #[cfg(test)]
 mod tests;

@@ -11,6 +11,15 @@
 //! update of the same tuple is prevented by the transaction layer later.
 //! Here, deleting or updating a tuple whose xmax is already set is an error.
 //!
+//! # HOT
+//!
+//! An update that changes no index key and fits on the old version's page
+//! writes a heap-only tuple (PostgreSQL's HOT): no index entries; the old
+//! version is marked HOT-updated and its ctid continues the chain. Index
+//! entries point at the chain's root; readers walk the chain from there
+//! ([`HeapFile::fetch_visible`]). Pruning removes dead chain prefixes,
+//! leaving the root as a redirect, and frees heap-only slots at once.
+//!
 //! # WAL
 //!
 //! When the pool has a WAL, every change is logged while the page lock is
@@ -41,9 +50,10 @@ use crate::wal::record::{BlockRef, Record, RmgrId};
 /// Marker for "no target block yet".
 const NO_TARGET: u32 = u32::MAX;
 
-/// A page with this many line pointers is not pruned on the way. Without
-/// HOT every pruned version leaves a DEAD line pointer until vacuum, so a
-/// page holding one often-updated row would fill up with them, and each
+/// A page with this many line pointers is not pruned on the way. A pruned
+/// version that index entries point at (not a heap-only one) leaves a DEAD
+/// line pointer until vacuum, so a page holding one row often updated
+/// without HOT (index keys changing) would fill up with them, and each
 /// update would then prune again for the space of one version. Past this
 /// many (a eighth of the page) the update moves to another page instead.
 const PRUNE_MAX_SLOTS: u16 =
@@ -60,10 +70,15 @@ pub mod info {
     pub const UPDATE: u8 = 2;
     /// Block 0: `old slot u16 | xmax u64 | cmax u32 | new slot u16 | tuple`.
     pub const UPDATE_SAME: u8 = 3;
-    /// Block 0: slots newly marked dead (u16 each); the page is compacted.
+    /// Block 0: `nredirect u16 | ndead u16 | (slot u16, target u16) *
+    /// nredirect | dead slot u16 * ndead | unused slot u16 ...`; the page
+    /// is compacted. Main data: the conflict xid ([`super::prune_conflict_xid`]).
     pub const PRUNE: u8 = 4;
     /// Block 0: DEAD slots made unused (u16 each); the page is compacted.
     pub const VACUUM: u8 = 5;
+    /// A HOT update: the layout of `UPDATE_SAME`; the new version is a
+    /// heap-only tuple and the old one is marked HOT-updated.
+    pub const HOT_UPDATE: u8 = 6;
 }
 
 /// Errors from heap operations.
@@ -212,7 +227,7 @@ impl HeapFile {
         if let Some(r) = check(&page)? {
             return Ok(r);
         }
-        stamp_xmax(&mut page, tid, xmax, cmax, None)?;
+        stamp_xmax(&mut page, tid, xmax, cmax, None, false)?;
         let mut b = BlockRef::new(self.rel, tid.blk);
         b.data = xmax_data(tid.slot, xmax, cmax);
         let mut rec = Record::new(RmgrId::Heap, info::DELETE);
@@ -226,7 +241,7 @@ impl HeapFile {
     /// visibility checks; an existing xmax is an error). See
     /// [`HeapFile::update_mvcc`] for transactions.
     pub fn update(&self, tid: Tid, new_tuple: &[u8], xid: Xid, cid: CommandId) -> Result<Tid> {
-        match self.update_checked(tid, new_tuple, xid, cid, None, &|page| {
+        match self.update_checked(tid, new_tuple, xid, cid, None, false, &|page| {
             check_updatable(page, tid).map(|()| None)
         })? {
             TmResult::Ok(t) => Ok(t),
@@ -235,18 +250,23 @@ impl HeapFile {
     }
 
     /// Updates the tuple at `tid` for `txn` if it may. `new_tuple` must be
-    /// formed with `txn`'s xid and command id. Does not wait; see
+    /// formed with `txn`'s xid and command id. With `hot` (no index key
+    /// changes), a new version that lands on the old one's page is a
+    /// heap-only tuple of its HOT chain: then the caller adds no index
+    /// entries. So the update is HOT exactly when `hot` is given and the
+    /// new TID is on `tid`'s page. Does not wait; see
     /// [`HeapFile::update_waiting`].
     pub fn update_mvcc(
         &self,
         tid: Tid,
         new_tuple: &[u8],
         txn: &mut Transaction,
+        hot: bool,
     ) -> Result<TmResult> {
         let xid = txn.write_xid()?;
         let cid = txn.command_id();
         let tm = txn.tm();
-        self.update_checked(tid, new_tuple, xid, cid, Some(tm), &|page| {
+        self.update_checked(tid, new_tuple, xid, cid, Some(tm), hot, &|page| {
             satisfies_update(page, tid, xid, cid, tm)
         })
     }
@@ -256,7 +276,9 @@ impl HeapFile {
     /// decides what is dead; see [`HeapFile::prune_if_full`]). Otherwise the
     /// old page and a target page are locked together in block order and
     /// both changes are logged in one record. `check` decides, under the
-    /// old page's lock, whether the update may proceed.
+    /// old page's lock, whether the update may proceed. With `hot`, the
+    /// same-page version is a heap-only tuple (see [`HeapFile::update_mvcc`]).
+    #[allow(clippy::too_many_arguments)]
     fn update_checked(
         &self,
         tid: Tid,
@@ -264,6 +286,7 @@ impl HeapFile {
         xid: Xid,
         cid: CommandId,
         prune: Option<&dyn TransactionManager>,
+        hot: bool,
         check: &dyn Fn(&[u8]) -> Result<Option<TmResult>>,
     ) -> Result<TmResult> {
         check_size(new_tuple)?;
@@ -273,20 +296,34 @@ impl HeapFile {
             if let Some(r) = check(&page)? {
                 return Ok(r);
             }
-            let mut placed = place(&mut page, tid.blk, new_tuple)?;
+            let heap_only;
+            let same_page_tuple = if hot {
+                let mut t = new_tuple.to_vec();
+                tuple::set_flags(&mut t, infomask::HEAP_ONLY, true)?;
+                heap_only = t;
+                &heap_only[..]
+            } else {
+                new_tuple
+            };
+            let mut placed = place(&mut page, tid.blk, same_page_tuple)?;
             if placed.is_none()
                 && let Some(tm) = prune
                 && self.prune_if_full(tid.blk, &mut page, tm)?
             {
-                placed = place(&mut page, tid.blk, new_tuple)?;
+                placed = place(&mut page, tid.blk, same_page_tuple)?;
             }
             if let Some(p) = placed {
-                stamp_xmax(&mut page, tid, xid, cid, Some(p.tid))?;
+                stamp_xmax(&mut page, tid, xid, cid, Some(p.tid), hot)?;
                 let mut b = BlockRef::new(self.rel, tid.blk);
                 b.data = xmax_data(tid.slot, xid, cid);
                 b.data.extend_from_slice(&p.tid.slot.0.to_le_bytes());
                 b.data.extend_from_slice(&p.stored);
-                let mut rec = Record::new(RmgrId::Heap, info::UPDATE_SAME);
+                let kind = if hot {
+                    info::HOT_UPDATE
+                } else {
+                    info::UPDATE_SAME
+                };
+                let mut rec = Record::new(RmgrId::Heap, kind);
                 rec.xid = xid;
                 self.log1(rec, b, &mut page);
                 return Ok(TmResult::Ok(p.tid));
@@ -337,7 +374,7 @@ impl HeapFile {
         let Some(p) = place(new, nblk, new_tuple)? else {
             return Ok(Across::Full);
         };
-        stamp_xmax(old, tid, xid, cid, Some(p.tid))?;
+        stamp_xmax(old, tid, xid, cid, Some(p.tid), false)?;
         let mut ob = BlockRef::new(self.rel, tid.blk);
         ob.data = xmax_data(tid.slot, xid, cid);
         ob.data.extend_from_slice(&nblk.0.to_le_bytes());
@@ -371,30 +408,126 @@ impl HeapFile {
         tid: Tid,
         new_tuple: &[u8],
         txn: &mut Transaction,
+        hot: bool,
     ) -> Result<TmResult> {
         loop {
-            let r = self.update_mvcc(tid, new_tuple, txn)?;
+            let r = self.update_mvcc(tid, new_tuple, txn, hot)?;
             if let Some(r) = resolve(r, txn)? {
                 return Ok(r);
             }
         }
     }
 
-    /// For a unique index check: the state of the row at `tid` regardless of
-    /// any snapshot (PostgreSQL's dirty snapshot). A row inserted or deleted
-    /// by an unfinished transaction other than `me` means wait; a committed
-    /// row that is not deleted (or one `me` inserted) is live.
+    /// For a unique index check: the state of the row whose index entry
+    /// points at `tid`, regardless of any snapshot (PostgreSQL's dirty
+    /// snapshot). Every version of its HOT chain for which `matches` holds
+    /// (it has the key being inserted; an index built over a HOT chain
+    /// points at its root under each key the chain had) is looked at: one
+    /// inserted or deleted by an unfinished transaction other than `me`
+    /// means wait; a committed one that is not deleted (or one `me`
+    /// inserted) is live.
     pub fn unique_check(
         &self,
         tid: Tid,
         me: Option<Xid>,
         tm: &dyn TransactionManager,
+        matches: &dyn Fn(&[u8]) -> bool,
     ) -> Result<crate::access::btree::UniqueCheck> {
         use crate::access::btree::UniqueCheck;
-        let Some(t) = self.fetch(tid)? else {
-            return Ok(UniqueCheck::Ignore); // pruned
-        };
-        let h = TupleHeader::decode(&t)?;
+        for (_, t) in self.chain(tid)? {
+            if !matches(&t) {
+                continue;
+            }
+            match unique_state(&TupleHeader::decode(&t)?, me, tm)? {
+                UniqueCheck::Ignore => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(UniqueCheck::Ignore) // pruned, or no version counts
+    }
+
+    /// Every version of the HOT chain that starts at `tid` (through a
+    /// redirect), oldest first. Empty if `tid` holds nothing.
+    pub fn chain(&self, tid: Tid) -> Result<Vec<(Tid, Vec<u8>)>> {
+        let pin = self.pool.fetch(self.tag(tid.blk))?;
+        let page = pin.read();
+        if is_new_page(&page) {
+            return Ok(Vec::new());
+        }
+        let p = SlottedPage::open(&page[..])?;
+        let mut out = Vec::new();
+        for slot in chain_slots(&p, tid.blk, tid.slot)? {
+            if let Some(t) = p.get_item(slot) {
+                out.push((Tid { blk: tid.blk, slot }, t.to_vec()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Copies the version of the HOT chain at `tid` visible to `snap`, with
+    /// its own TID (an index entry points at the chain's root).
+    pub fn fetch_visible(
+        &self,
+        tid: Tid,
+        snap: &Snapshot,
+        me: &Me,
+        tm: &dyn TransactionManager,
+    ) -> Result<Option<(Tid, Vec<u8>)>> {
+        let pin = self.pool.fetch(self.tag(tid.blk))?;
+        let page = pin.read();
+        if is_new_page(&page) {
+            return Ok(None);
+        }
+        let p = SlottedPage::open(&page[..])?;
+        for slot in chain_slots(&p, tid.blk, tid.slot)? {
+            let Some(t) = p.get_item(slot) else { continue };
+            if satisfies_mvcc(&TupleHeader::decode(t)?, snap, me, tm)?.visible {
+                return Ok(Some((Tid { blk: tid.blk, slot }, t.to_vec())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every version on block `blk` reachable from a HOT chain root, with
+    /// that root's TID (for index builds: an entry points at the root).
+    /// Heap-only tuples no chain reaches (left by aborted updates) are
+    /// left out.
+    pub fn page_chains(&self, blk: BlockNumber) -> Result<Vec<(Tid, Tid, Vec<u8>)>> {
+        let pin = self.pool.fetch(self.tag(blk))?;
+        let page = pin.read();
+        if is_new_page(&page) {
+            return Ok(Vec::new());
+        }
+        let p = SlottedPage::open(&page[..])?;
+        let mut out = Vec::new();
+        for s in 0..p.slot_count() {
+            let root = SlotId(s);
+            let is_root = match p.get_item(root) {
+                Some(t) => !TupleHeader::decode(t)?.is_heap_only(),
+                None => p.redirect_target(root).is_some(),
+            };
+            if !is_root {
+                continue;
+            }
+            for slot in chain_slots(&p, blk, root)? {
+                if let Some(t) = p.get_item(slot) {
+                    out.push((Tid { blk, slot: root }, Tid { blk, slot }, t.to_vec()));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A version's state for a unique index check (see
+/// [`HeapFile::unique_check`]).
+fn unique_state(
+    h: &TupleHeader,
+    me: Option<Xid>,
+    tm: &dyn TransactionManager,
+) -> Result<crate::access::btree::UniqueCheck> {
+    use crate::access::btree::UniqueCheck;
+    {
         let mask = h.infomask;
         if Some(h.xmin) != me {
             if mask & infomask::XMIN_INVALID != 0 {
@@ -425,22 +558,41 @@ impl HeapFile {
             XidStatus::Committed => UniqueCheck::Ignore,
         })
     }
+}
 
-    /// Copies the tuple at `tid` if it is visible to `snap`.
-    pub fn fetch_visible(
-        &self,
-        tid: Tid,
-        snap: &Snapshot,
-        me: &Me,
-        tm: &dyn TransactionManager,
-    ) -> Result<Option<Vec<u8>>> {
-        let Some(t) = self.fetch(tid)? else {
-            return Ok(None);
-        };
-        let v = satisfies_mvcc(&TupleHeader::decode(&t)?, snap, me, tm)?;
-        Ok(v.visible.then_some(t))
+/// The slots of the HOT chain starting at `start` on page `p` (block
+/// `blk`), oldest first: through a redirect, then each heap-only version
+/// the previous one was HOT-updated to, as long as its xmin is that
+/// updater (PostgreSQL's heap_hot_search_buffer walk).
+fn chain_slots<B: AsRef<[u8]>>(
+    p: &SlottedPage<B>,
+    blk: BlockNumber,
+    start: SlotId,
+) -> Result<Vec<SlotId>> {
+    let mut out = Vec::new();
+    let mut cur = p.redirect_target(start).unwrap_or(start);
+    let mut prev_xmax: Option<Xid> = None;
+    while let Some(t) = p.get_item(cur) {
+        let h = TupleHeader::decode(t)?;
+        if let Some(x) = prev_xmax
+            && (!h.is_heap_only() || h.xmin != x)
+        {
+            break;
+        }
+        if out.len() >= usize::from(p.slot_count()) {
+            return Err(HeapError::Redo("HOT chain loops"));
+        }
+        out.push(cur);
+        if !h.is_hot_updated() || h.ctid.blk != blk {
+            break;
+        }
+        prev_xmax = Some(h.xmax);
+        cur = h.ctid.slot;
     }
+    Ok(out)
+}
 
+impl HeapFile {
     /// Follows the update chain from `tid` to the newest version that is
     /// not deleted by a committed transaction (Read Committed re-check;
     /// PostgreSQL's EvalPlanQual fetch). `None` if the row was deleted.
@@ -531,6 +683,13 @@ impl HeapFile {
     /// if a version was removed (then returning true). Clears
     /// [`page_flags::PRUNABLE`] when no version left can still become
     /// dead. `dead` of the result is left empty.
+    ///
+    /// HOT chains (PostgreSQL's heap_page_prune): along each chain from
+    /// its root, the versions up to the last dead one are removed. A
+    /// removed root becomes a redirect to the first version left, or DEAD
+    /// if none is (index entries point at the root); removed heap-only
+    /// versions become unused at once, as do dead heap-only versions no
+    /// chain reaches (left by aborted updates).
     fn prune_locked(
         &self,
         blk: BlockNumber,
@@ -542,23 +701,20 @@ impl HeapFile {
         // Versions that may still become dead: deleted ones some snapshot
         // sees, ones being deleted, and ones being inserted.
         let mut pending = 0usize;
-        let mut newly_dead = Vec::new();
+        let mut plan = PrunePlan::default();
         let mut newest_removed = Xid::INVALID;
         {
             let p = SlottedPage::open(&page[..])?;
-            for s in 0..p.slot_count() {
-                let slot = SlotId(s);
-                let Some(t) = p.get_item(slot) else {
+            let n = usize::from(p.slot_count());
+            let mut state: Vec<Option<(VacuumState, TupleHeader)>> = vec![None; n];
+            for (s, st) in state.iter_mut().enumerate() {
+                let Some(t) = p.get_item(SlotId(s as u16)) else {
                     continue;
                 };
                 let h = TupleHeader::decode(t)?;
-                match satisfies_vacuum(&h, horizon, tm)? {
-                    VacuumState::Dead => {
-                        if let Some(x) = removal_xid(&h, tm)? {
-                            newest_removed = newest_removed.max(x);
-                        }
-                        newly_dead.push(slot)
-                    }
+                let v = satisfies_vacuum(&h, horizon, tm)?;
+                match v {
+                    VacuumState::Dead => {}
                     VacuumState::Live => out.live += 1,
                     VacuumState::DeleteInProgress => {
                         out.live += 1;
@@ -570,6 +726,60 @@ impl HeapFile {
                     }
                     VacuumState::InsertInProgress => pending += 1,
                 }
+                *st = Some((v, h));
+            }
+            let mut reached = vec![false; n];
+            for s in 0..n {
+                let root = SlotId(s as u16);
+                let redirect = p.redirect_target(root).is_some();
+                match state[s] {
+                    Some((_, h)) if !h.is_heap_only() => {}
+                    None if redirect => {}
+                    _ => continue,
+                }
+                // The chain up to its first version that is neither dead
+                // nor recently dead (a later one may still be dead).
+                let mut walked = Vec::new();
+                let mut last_dead = None;
+                for slot in chain_slots(&p, blk, root)? {
+                    let i = usize::from(slot.0);
+                    let Some((v, _)) = state[i] else { break };
+                    reached[i] = true;
+                    walked.push(slot);
+                    match v {
+                        VacuumState::Dead => last_dead = Some(walked.len() - 1),
+                        VacuumState::RecentlyDead => {}
+                        _ => break,
+                    }
+                }
+                let Some(last) = last_dead else {
+                    if redirect && walked.is_empty() {
+                        plan.dead.push(root); // nothing left to point at
+                    }
+                    continue;
+                };
+                for &m in &walked[..=last] {
+                    if let Some((_, h)) = state[usize::from(m.0)]
+                        && let Some(x) = removal_xid(&h, tm)?
+                    {
+                        newest_removed = newest_removed.max(x);
+                    }
+                    if m != root {
+                        plan.unused.push(m);
+                    }
+                }
+                match walked.get(last + 1) {
+                    Some(&next) => plan.redirect.push((root, next)),
+                    None => plan.dead.push(root),
+                }
+            }
+            for s in 0..n {
+                if let Some((VacuumState::Dead, h)) = state[s]
+                    && h.is_heap_only()
+                    && !reached[s]
+                {
+                    plan.unused.push(SlotId(s as u16));
+                }
             }
         }
         let flags = page::flags(page);
@@ -577,16 +787,12 @@ impl HeapFile {
         if clear {
             page::set_flags(page, flags & !page_flags::PRUNABLE);
         }
-        let freed = !newly_dead.is_empty();
+        let freed = !plan.is_empty();
         if freed {
-            let mut p = SlottedPage::open(&mut page[..])?;
-            for &slot in &newly_dead {
-                p.mark_dead(slot)?;
-            }
-            p.compact();
+            plan.apply(page)?;
             page.mark_dirty();
             let mut b = BlockRef::new(self.rel, blk);
-            b.data = newly_dead.iter().flat_map(|s| s.0.to_le_bytes()).collect();
+            b.data = plan.encode();
             let mut rec = Record::new(RmgrId::Heap, info::PRUNE);
             rec.main = newest_removed.0.to_le_bytes().to_vec();
             self.log1(rec, b, page);
@@ -795,6 +1001,80 @@ impl HeapFile {
                 p.get_item(slot).map(|t| (Tid { blk, slot }, t.to_vec()))
             })
             .collect())
+    }
+}
+
+/// Line pointer changes of one prune (the PRUNE record's block data).
+#[derive(Debug, Default)]
+struct PrunePlan {
+    /// Chain roots that now redirect to a later version.
+    redirect: Vec<(SlotId, SlotId)>,
+    /// Chain roots with nothing left (index entries still point at them).
+    dead: Vec<SlotId>,
+    /// Removed heap-only versions, which nothing outside the page points at.
+    unused: Vec<SlotId>,
+}
+
+impl PrunePlan {
+    fn is_empty(&self) -> bool {
+        self.redirect.is_empty() && self.dead.is_empty() && self.unused.is_empty()
+    }
+
+    fn apply(&self, page: &mut [u8]) -> Result<()> {
+        let mut p = SlottedPage::open(page)?;
+        for &(slot, target) in &self.redirect {
+            p.set_redirect(slot, target)?;
+        }
+        for &slot in &self.dead {
+            p.mark_dead(slot)?;
+        }
+        for &slot in &self.unused {
+            p.remove_item(slot)?;
+        }
+        p.compact();
+        Ok(())
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&(self.redirect.len() as u16).to_le_bytes());
+        d.extend_from_slice(&(self.dead.len() as u16).to_le_bytes());
+        for (a, b) in &self.redirect {
+            d.extend_from_slice(&a.0.to_le_bytes());
+            d.extend_from_slice(&b.0.to_le_bytes());
+        }
+        for s in self.dead.iter().chain(&self.unused) {
+            d.extend_from_slice(&s.0.to_le_bytes());
+        }
+        d
+    }
+
+    fn decode(d: &[u8]) -> Result<Self> {
+        let nredirect = usize::from(u16_at(d, 0)?);
+        let ndead = usize::from(u16_at(d, 2)?);
+        let slots: Vec<SlotId> = d
+            .get(4..)
+            .ok_or(HeapError::Redo("short data"))?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| SlotId(u16::from_le_bytes(*c)))
+            .collect();
+        if slots.len() < 2 * nredirect + ndead {
+            return Err(HeapError::Redo("short data"));
+        }
+        let (pairs, rest) = slots.split_at(2 * nredirect);
+        let (dead, unused) = rest.split_at(ndead);
+        Ok(Self {
+            redirect: pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| (c[0], c[1]))
+                .collect(),
+            dead: dead.to_vec(),
+            unused: unused.to_vec(),
+        })
     }
 }
 
@@ -1013,7 +1293,7 @@ pub fn redo(info: u8, idx: usize, block: &BlockRef, page: &mut [u8]) -> Result<(
             u16_at(d, 0)?,
             d.get(2..).ok_or(HeapError::Redo("short data"))?,
         ),
-        (info::DELETE, 0) => redo_xmax(page, d, None),
+        (info::DELETE, 0) => redo_xmax(page, block.blk, d, None, false),
         (info::VACUUM, 0) => {
             let mut p = SlottedPage::open(page)?;
             for c in d.as_chunks::<2>().0 {
@@ -1022,22 +1302,15 @@ pub fn redo(info: u8, idx: usize, block: &BlockRef, page: &mut [u8]) -> Result<(
             p.compact();
             Ok(())
         }
-        (info::PRUNE, 0) => {
-            let mut p = SlottedPage::open(page)?;
-            for c in d.as_chunks::<2>().0 {
-                p.mark_dead(SlotId(u16::from_le_bytes(*c)))?;
-            }
-            p.compact();
-            Ok(())
-        }
+        (info::PRUNE, 0) => PrunePlan::decode(d)?.apply(page),
         (info::UPDATE, 0) => {
             let new = Tid {
                 blk: BlockNumber(u32_at(d, 14)?),
                 slot: SlotId(u16_at(d, 18)?),
             };
-            redo_xmax(page, d, Some(new))
+            redo_xmax(page, block.blk, d, Some(new), false)
         }
-        (info::UPDATE_SAME, 0) => {
+        (info::UPDATE_SAME | info::HOT_UPDATE, 0) => {
             let new_slot = u16_at(d, 14)?;
             redo_add(
                 page,
@@ -1048,7 +1321,7 @@ pub fn redo(info: u8, idx: usize, block: &BlockRef, page: &mut [u8]) -> Result<(
                 blk: block.blk,
                 slot: SlotId(new_slot),
             };
-            redo_xmax(page, d, Some(new))
+            redo_xmax(page, block.blk, d, Some(new), info == info::HOT_UPDATE)
         }
         _ => Err(HeapError::Redo("unknown record")),
     }
@@ -1063,7 +1336,13 @@ fn redo_add(page: &mut [u8], slot: u16, tuple: &[u8]) -> Result<()> {
     }
 }
 
-fn redo_xmax(page: &mut [u8], d: &[u8], new: Option<Tid>) -> Result<()> {
+fn redo_xmax(
+    page: &mut [u8],
+    blk: BlockNumber,
+    d: &[u8],
+    new: Option<Tid>,
+    hot: bool,
+) -> Result<()> {
     let slot = SlotId(u16_at(d, 0)?);
     let xmax = Xid(u64_at(d, 2)?);
     let cmax = CommandId(u32_at(d, 10)?);
@@ -1071,10 +1350,7 @@ fn redo_xmax(page: &mut [u8], d: &[u8], new: Option<Tid>) -> Result<()> {
     let item = p
         .get_item_mut(slot)
         .ok_or(HeapError::Redo("missing tuple"))?;
-    tuple::set_xmax(item, xmax, cmax)?;
-    if let Some(n) = new {
-        tuple::set_ctid(item, n)?;
-    }
+    set_deleter(item, Tid { blk, slot }, xmax, cmax, new, hot)?;
     mark_prunable(page);
     Ok(())
 }
@@ -1258,24 +1534,40 @@ fn check_updatable(page: &[u8], tid: Tid) -> Result<()> {
     Ok(())
 }
 
-/// Sets xmax/cmax (and ctid, for updates) on the tuple at `tid`.
+/// Sets xmax/cmax, ctid (the new version, or itself for a delete) and the
+/// HOT-updated flag on the tuple at `tid`.
 fn stamp_xmax(
     page: &mut PageMut<'_>,
     tid: Tid,
     xmax: Xid,
     cmax: CommandId,
     new_tid: Option<Tid>,
+    hot: bool,
 ) -> Result<()> {
     let mut p = SlottedPage::open(&mut page[..])?;
     let item = p
         .get_item_mut(tid.slot)
         .ok_or(HeapError::TupleNotFound { tid })?;
-    tuple::set_xmax(item, xmax, cmax)?;
-    if let Some(n) = new_tid {
-        tuple::set_ctid(item, n)?;
-    }
+    set_deleter(item, tid, xmax, cmax, new_tid, hot)?;
     mark_prunable(page);
     page.mark_dirty();
+    Ok(())
+}
+
+/// The tuple stored at `tid` is deleted (`new` is `None`) or updated by
+/// `xmax`. Both overwrite what an aborted earlier deleter left (its ctid
+/// and HOT flag).
+fn set_deleter(
+    item: &mut [u8],
+    tid: Tid,
+    xmax: Xid,
+    cmax: CommandId,
+    new: Option<Tid>,
+    hot: bool,
+) -> Result<()> {
+    tuple::set_xmax(item, xmax, cmax)?;
+    tuple::set_ctid(item, new.unwrap_or(tid))?;
+    tuple::set_flags(item, infomask::HOT_UPDATED, hot)?;
     Ok(())
 }
 
@@ -1950,13 +2242,13 @@ mod tests {
             let mut t1 = e.begin(Isolation::ReadCommitted);
             let x1 = t1.write_xid().unwrap();
             e.heap
-                .update_mvcc(tid, &row(10, x1, t1.command_id()), &mut t1)
+                .update_mvcc(tid, &row(10, x1, t1.command_id()), &mut t1, false)
                 .unwrap();
             t1.commit().unwrap();
             let xs = si.write_xid().unwrap();
             let err = e
                 .heap
-                .update_waiting(tid, &row(20, xs, si.command_id()), &mut si)
+                .update_waiting(tid, &row(20, xs, si.command_id()), &mut si, false)
                 .unwrap_err();
             assert!(matches!(
                 err,
@@ -1972,7 +2264,7 @@ mod tests {
             let x1 = t1.write_xid().unwrap();
             let TmResult::Ok(v2) = e
                 .heap
-                .update_mvcc(tid, &row(2, x1, t1.command_id()), &mut t1)
+                .update_mvcc(tid, &row(2, x1, t1.command_id()), &mut t1, false)
                 .unwrap()
             else {
                 panic!("update failed");
@@ -1983,14 +2275,14 @@ mod tests {
             let x2 = t2.write_xid().unwrap();
             let r = e
                 .heap
-                .update_waiting(tid, &row(3, x2, t2.command_id()), &mut t2)
+                .update_waiting(tid, &row(3, x2, t2.command_id()), &mut t2, false)
                 .unwrap();
             assert_eq!(r, TmResult::Updated { ctid: v2, xmax: x1 });
             let latest = e.heap.latest_version(tid, t2.tm()).unwrap();
             assert_eq!(latest, Some(v2));
             let r = e
                 .heap
-                .update_waiting(v2, &row(3, x2, t2.command_id()), &mut t2)
+                .update_waiting(v2, &row(3, x2, t2.command_id()), &mut t2, false)
                 .unwrap();
             assert!(matches!(r, TmResult::Ok(_)));
             t2.commit().unwrap();
@@ -2093,7 +2385,7 @@ mod tests {
             let x = t.write_xid().unwrap();
             let TmResult::Ok(n) = e
                 .heap
-                .update_mvcc(tid, &row(id, x, t.command_id()), &mut t)
+                .update_mvcc(tid, &row(id, x, t.command_id()), &mut t, false)
                 .unwrap()
             else {
                 panic!("not updated");
@@ -2350,6 +2642,199 @@ mod tests {
             let e = start(&mem);
             let mut r = e.begin(Isolation::ReadCommitted);
             assert_eq!(e.ids(&mut r).len(), 800, "same row count after crash");
+        }
+
+        fn update_hot(e: &Env, tid: Tid, id: i64) -> Tid {
+            let mut t = e.begin(Isolation::ReadCommitted);
+            let x = t.write_xid().unwrap();
+            let TmResult::Ok(n) = e
+                .heap
+                .update_mvcc(tid, &row(id, x, t.command_id()), &mut t, true)
+                .unwrap()
+            else {
+                panic!("not updated");
+            };
+            t.commit().unwrap();
+            n
+        }
+
+        /// The version of the chain at `tid` `txn` sees, with its id.
+        fn visible(e: &Env, txn: &mut Transaction, tid: Tid) -> Option<(Tid, i64)> {
+            let snap = txn.snapshot();
+            let me = Me {
+                xid: txn.xid(),
+                cid: txn.command_id(),
+            };
+            e.heap
+                .fetch_visible(tid, &snap, &me, txn.tm())
+                .unwrap()
+                .map(|(t, b)| (t, id_of(&b)))
+        }
+
+        fn lp_state(e: &Env, tid: Tid) -> Option<crate::storage::slotted::ItemState> {
+            let pin = e
+                .engine
+                .pool()
+                .fetch(BufferTag {
+                    rel: REL,
+                    blk: tid.blk,
+                })
+                .unwrap();
+            let page = pin.read();
+            SlottedPage::open(&page[..])
+                .unwrap()
+                .item_id(tid.slot)
+                .map(|id| id.state)
+        }
+
+        fn prune(e: &Env, blk: BlockNumber) -> Vec<Tid> {
+            let tm = e.engine.txn().clone();
+            e.heap
+                .prune_page(blk, tm.oldest_xmin(), tm.as_ref())
+                .unwrap()
+                .dead
+        }
+
+        #[test]
+        fn hot_updates_form_a_chain_its_root_leads_through() {
+            use crate::storage::slotted::ItemState;
+            let e = env();
+            let root = committed_row(&e, 0);
+            let mut old = e.begin(Isolation::SnapshotIsolation);
+            assert_eq!(e.ids(&mut old), set(&[0]));
+            let v1 = update_hot(&e, root, 1);
+            let v2 = update_hot(&e, v1, 2);
+            assert_eq!((v1.blk, v2.blk), (root.blk, root.blk));
+            let flags = |t| e.infomask(t) & (infomask::HOT_UPDATED | infomask::HEAP_ONLY);
+            assert_eq!(flags(root), infomask::HOT_UPDATED);
+            assert_eq!(flags(v1), infomask::HOT_UPDATED | infomask::HEAP_ONLY);
+            assert_eq!(flags(v2), infomask::HEAP_ONLY);
+            assert_eq!(e.heap.chain(root).unwrap().len(), 3);
+
+            // Each snapshot finds its version from the root.
+            let mut now = e.begin(Isolation::ReadCommitted);
+            assert_eq!(visible(&e, &mut old, root), Some((root, 0)));
+            assert_eq!(visible(&e, &mut now, root), Some((v2, 2)));
+            assert!(prune(&e, root.blk).is_empty());
+            assert_eq!(lp_state(&e, root), Some(ItemState::Normal), "old snapshot");
+            drop(old);
+
+            // Pruned: the root redirects to the live version, the removed
+            // heap-only version's slot is free at once (no DEAD pointer).
+            assert!(prune(&e, root.blk).is_empty());
+            assert_eq!(lp_state(&e, root), Some(ItemState::Redirect));
+            assert_eq!(lp_state(&e, v1), Some(ItemState::Unused));
+            now.statement_snapshot();
+            assert_eq!(visible(&e, &mut now, root), Some((v2, 2)));
+            let other = committed_row(&e, 9);
+            assert_eq!(other, v1, "the freed slot is reused");
+            assert_eq!(visible(&e, &mut now, root), Some((v2, 2)));
+            assert_eq!(
+                visible(&e, &mut now, other),
+                None,
+                "inserted after the snapshot"
+            );
+            drop(now);
+
+            // Recovery rebuilds the redirect; deleting the row then leaves
+            // the root DEAD for vacuum to take out of indexes.
+            e.engine.wal().flush_all();
+            let mem = e.mem.clone();
+            drop(e);
+            let e = start(&mem);
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(visible(&e, &mut r, root), Some((v2, 2)));
+            assert_eq!(e.ids(&mut r), set(&[2, 9]));
+            drop(r);
+            let mut d = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.heap.delete_mvcc(v2, &mut d).unwrap(), TmResult::Ok(v2));
+            d.commit().unwrap();
+            assert_eq!(prune(&e, root.blk), vec![root]);
+            // Unused, or gone with the line pointers past the last item.
+            assert!(matches!(lp_state(&e, v2), None | Some(ItemState::Unused)));
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(visible(&e, &mut r, root), None);
+            assert_eq!(e.ids(&mut r), set(&[9]));
+        }
+
+        #[test]
+        fn an_aborted_hot_update_is_skipped_and_pruned() {
+            use crate::storage::slotted::ItemState;
+            let e = env();
+            let root = committed_row(&e, 0);
+            let mut t = e.begin(Isolation::ReadCommitted);
+            let x = t.write_xid().unwrap();
+            let TmResult::Ok(orphan) = e
+                .heap
+                .update_mvcc(root, &row(1, x, t.command_id()), &mut t, true)
+                .unwrap()
+            else {
+                panic!("not updated");
+            };
+            t.abort().unwrap();
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(visible(&e, &mut r, root), Some((root, 0)));
+            drop(r);
+
+            // A later update overwrites the aborted one's link; the orphan,
+            // which no chain reaches, is removed by the prune.
+            let v = update_hot(&e, root, 2);
+            assert_ne!(v, orphan);
+            assert!(prune(&e, root.blk).is_empty());
+            assert_eq!(lp_state(&e, orphan), Some(ItemState::Unused));
+            assert_eq!(lp_state(&e, root), Some(ItemState::Redirect));
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(visible(&e, &mut r, root), Some((v, 2)));
+
+            // A delete after an aborted update points ctid back at itself
+            // and drops the HOT flag (it is a delete, not an update).
+            let other = committed_row(&e, 5);
+            let mut t = e.begin(Isolation::ReadCommitted);
+            let x = t.write_xid().unwrap();
+            e.heap
+                .update_mvcc(other, &row(6, x, t.command_id()), &mut t, true)
+                .unwrap();
+            t.abort().unwrap();
+            let mut d = e.begin(Isolation::ReadCommitted);
+            assert_eq!(
+                e.heap.delete_mvcc(other, &mut d).unwrap(),
+                TmResult::Ok(other)
+            );
+            let h = TupleHeader::decode(&e.heap.fetch(other).unwrap().unwrap()).unwrap();
+            assert_eq!(h.ctid, other);
+            assert_eq!(h.infomask & infomask::HOT_UPDATED, 0);
+            let xd = d.xid().unwrap();
+            d.commit().unwrap();
+            let mut later = e.begin(Isolation::ReadCommitted);
+            let xl = later.write_xid().unwrap();
+            assert_eq!(
+                e.heap
+                    .update_mvcc(other, &row(7, xl, later.command_id()), &mut later, true)
+                    .unwrap(),
+                TmResult::Deleted { xmax: xd }
+            );
+        }
+
+        #[test]
+        fn a_row_hot_updated_many_times_stays_on_its_page() {
+            let e = env();
+            let fit = versions_per_page();
+            let root = committed_row(&e, 0);
+            let mut tid = root;
+            for i in 1..=(4 * fit as i64) {
+                tid = update_hot(&e, tid, i);
+            }
+            assert_eq!(e.heap.nblocks().unwrap(), 1);
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[4 * fit as i64]));
+            assert_eq!(visible(&e, &mut r, root), Some((tid, 4 * fit as i64)));
+            drop(r);
+            e.engine.wal().flush_all();
+            let mem = e.mem.clone();
+            drop(e);
+            let e = start(&mem);
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(visible(&e, &mut r, root), Some((tid, 4 * fit as i64)));
         }
 
         #[test]

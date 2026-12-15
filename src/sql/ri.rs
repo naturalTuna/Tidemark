@@ -279,11 +279,25 @@ pub fn check_reference(
     };
     let si = txn.isolation() == Isolation::SnapshotIsolation;
     let tm = txn.tm();
-    for e in tree.scan(Bound::Included(key.clone()), Bound::Included(key))? {
-        let (_, tid) = e?;
-        let Some(t) = heap.fetch(tid)? else {
-            continue;
-        };
+    let pdesc = fk.parent.desc();
+    let mut members = Vec::new();
+    for e in tree.scan(Bound::Included(key.clone()), Bound::Included(key.clone()))? {
+        // Every version of the entry's HOT chain that has the key (an
+        // index built over a chain points at its root under each key).
+        for (_, t) in heap.chain(e?.1)? {
+            let row = deform_tuple(&pdesc, &t)?;
+            let vals: Vec<Value> = fk
+                .index
+                .columns
+                .iter()
+                .map(|&c| row[usize::from(c) - 1].clone())
+                .collect();
+            if encode(&vals, &fk.key_types)? == key {
+                members.push(t);
+            }
+        }
+    }
+    for t in members {
         let h = TupleHeader::decode(&t)?;
         let inserted = xmin_of(&h, me.xid, tm)?;
         let deleted = xmax_of(&h, me.xid, tm)?;
@@ -337,10 +351,14 @@ pub fn referencing_rows(
             Some((index, lower, upper)) => {
                 let tree = BTree::open(index, pool.clone())?;
                 let mut v = Vec::new();
+                let mut seen = std::collections::HashSet::new();
                 for e in tree.scan(lower, upper)? {
-                    let (_, tid) = e?;
-                    if let Some(t) = heap.fetch(tid)? {
-                        v.push((tid, t));
+                    // Every version of the entry's HOT chain (the key is
+                    // checked below); one chain may have several entries.
+                    for (tid, t) in heap.chain(e?.1)? {
+                        if seen.insert(tid) {
+                            v.push((tid, t));
+                        }
                     }
                 }
                 v

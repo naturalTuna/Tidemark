@@ -51,6 +51,67 @@ rN once reviewed.
   gain in PG comes with HOT (heap-only versions free their line pointers at
   prune time), the next item.
 
+### HOT updates (after step 30, not yet in DESIGN.md)
+
+Chosen by recommendation (2026-12-16), following "Pruning on update"; to
+move into DESIGN.md with it once reviewed.
+
+- When: an update whose index keys are all unchanged (the encoded key of
+  every index of the table compares equal; PostgreSQL compares the indexed
+  columns' binary values) and whose new version fits on the old one's page,
+  if need be after pruning. Decided by `sql::writer` (`hot` argument of
+  `HeapFile::update_mvcc`/`update_waiting`); the update is HOT exactly when
+  it was asked for and the new TID is on the same page. Catalog updates
+  never ask (they go through delete + insert anyway).
+- Tuple flags: `HOT_UPDATED` (0x0020) on the old version, `HEAP_ONLY`
+  (0x0040) on the new one. A later delete or update of a version whose
+  updater aborted overwrites both ctid and the flag: a delete now sets
+  ctid back to the tuple itself (before, an aborted update's ctid stayed
+  and a later committed delete read as "updated").
+- Line pointer state 2 (reserved until now) is `Redirect`: no storage,
+  `off` holds the target slot. `SlottedPage::set_redirect`, `remove_item`
+  (Normal -> Unused for heap-only tuples), `mark_dead` also from Redirect.
+- Chain walk (`chain_slots`): through a redirect, then along ctid while
+  the version is HOT-updated (xmax valid, not known aborted), the next
+  slot is a heap-only tuple and its xmin is the previous xmax.
+  `fetch_visible` returns the visible version and its own TID (index
+  scans then update/delete the right version); `chain` returns all
+  versions (RI checks and unique checks).
+- Prune: per chain from its root, the versions up to the last DEAD one
+  (walking past RECENTLY_DEAD, stopping at anything else) are removed: the
+  root becomes a redirect to the next version, or DEAD if none is left;
+  removed heap-only versions become unused at once, as do DEAD heap-only
+  versions no chain reaches (aborted updates). New PRUNE block data:
+  `nredirect u16 | ndead u16 | redirect pairs | dead slots | unused slots`
+  (format change: no WAL version check exists, old WAL with the previous
+  PRUNE layout does not replay). Vacuum is unchanged: it takes DEAD roots
+  out of the indexes; redirects stay while the chain lives.
+- Index builds over HOT chains: versions of one chain may differ in the
+  new index's columns (no index covered them when they were HOT-updated).
+  CREATE INDEX indexes every version some snapshot may still see at the
+  chain's root, once per distinct key. Readers check the key of the version
+  they reach: SQL index scans through the filter they keep anyway, plus a
+  per-scan set of returned TIDs (two keys may lead to one version); unique
+  checks count a version only under its own key; RI compares the key.
+  Stale keys stay until the chain dies. PostgreSQL instead indexes one key
+  per chain and hides the index from older snapshots (indcheckxmin); ours
+  serves old snapshots at the price of the rechecks.
+- Statistics: `n_tup_hot_upd` in `pg_stat_user_tables` (also counted in
+  `n_tup_upd`, as in PostgreSQL).
+- Measured (TPC-B scale 1, autovacuum off, 3000 transactions, 1 client,
+  prepared; release build, the commit before as the baseline, run
+  alternately): TPS 96 / 111 / 102 against 40 / 41 / 37. Heap pages
+  branches 10 -> 1, tellers 11 -> 1; their primary keys 11 / 12 -> 2
+  pages; accounts unchanged (645 pages, 276 index pages; 1826 of 3000
+  updates HOT, the rest found the page full). All branch and teller
+  updates were HOT.
+- Compared with PostgreSQL: the same scheme (HEAP_HOT_UPDATED,
+  HEAP_ONLY_TUPLE, LP_REDIRECT, heap_hot_search_buffer,
+  heap_prune_chain). Not done: fillfactor (PG leaves room on pages for
+  HOT), pruning on reads (heap_page_prune_opt also runs from scans),
+  WARM/summarizing-index exceptions (PG 16 lets BRIN-only changes stay
+  HOT).
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

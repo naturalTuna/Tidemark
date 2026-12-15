@@ -27,6 +27,8 @@ const UNIX_TO_2000_USECS: i64 = 10_957 * 86_400_000_000;
 pub struct RelCounts {
     pub inserted: u64,
     pub updated: u64,
+    /// Of `updated`, the HOT updates (no new index entries).
+    pub hot_updated: u64,
     pub deleted: u64,
 }
 
@@ -38,6 +40,7 @@ pub type XactCounts = HashMap<u32, RelCounts>;
 pub struct TableStats {
     pub n_tup_ins: u64,
     pub n_tup_upd: u64,
+    pub n_tup_hot_upd: u64,
     pub n_tup_del: u64,
     /// Estimated live tuples.
     pub n_live_tup: u64,
@@ -81,6 +84,7 @@ impl StatsCollector {
             let s = tables.entry(oid).or_default();
             s.n_tup_ins += c.inserted;
             s.n_tup_upd += c.updated;
+            s.n_tup_hot_upd += c.hot_updated;
             s.n_tup_del += c.deleted;
             if committed {
                 s.n_live_tup = (s.n_live_tup + c.inserted).saturating_sub(c.deleted);
@@ -143,6 +147,7 @@ mod tests {
             RelCounts {
                 inserted,
                 updated,
+                hot_updated: 0,
                 deleted,
             },
         )])

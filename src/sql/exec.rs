@@ -178,6 +178,7 @@ pub struct IndexScan {
     env: Arc<ExecEnv>,
     filter: Option<Expr>,
     tids: std::vec::IntoIter<Tid>,
+    seen: std::collections::HashSet<Tid>,
 }
 
 impl IndexScan {
@@ -203,6 +204,7 @@ impl IndexScan {
             env,
             filter,
             tids: tids.into_iter(),
+            seen: std::collections::HashSet::new(),
         })
     }
 
@@ -210,12 +212,17 @@ impl IndexScan {
         for tid in self.tids.by_ref() {
             let env = &self.env;
             env.check()?;
-            let Some(t) = self
-                .heap
-                .fetch_visible(tid, &env.snap, &env.me, env.tm.as_ref())?
+            let Some((tid, t)) =
+                self.heap
+                    .fetch_visible(tid, &env.snap, &env.me, env.tm.as_ref())?
             else {
                 continue;
             };
+            // Entries under several keys may lead to one version of a HOT
+            // chain (an index built over the chain; see `create_index`).
+            if !self.seen.insert(tid) {
+                continue;
+            }
             let row = deform_tuple(&self.desc, &t)?;
             if passes(&self.filter, &row)? {
                 return Ok(Some((tid, row)));

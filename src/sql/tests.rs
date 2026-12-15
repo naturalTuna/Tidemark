@@ -785,6 +785,9 @@ fn nodes(p: &plan::Plan) -> Vec<String> {
         P::Sort { input, .. } => ("Sort".into(), vec![input]),
         P::Distinct { input } => ("Distinct".into(), vec![input]),
         P::Limit { input, .. } => ("Limit".into(), vec![input]),
+        P::Append { inputs } => ("Append".into(), inputs.iter().collect()),
+        P::RecursiveUnion { base, step, .. } => ("RecursiveUnion".into(), vec![base, step]),
+        P::WorkTable { name, .. } => (format!("WorkTable {name}"), vec![]),
     };
     let mut out = vec![name];
     for k in kids {

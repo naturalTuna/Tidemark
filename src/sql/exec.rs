@@ -6,11 +6,14 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::error::{Result, SqlError};
-use super::expr::{BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, is_true};
+use super::expr::{
+    BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, in_set, is_true,
+};
 use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey};
 use crate::access::btree::BTree;
 use crate::access::heap::HeapFile;
@@ -794,6 +797,142 @@ impl Operator for Limit {
     }
 }
 
+/// UNION ALL: each input in turn.
+struct Append {
+    inputs: std::vec::IntoIter<Box<dyn Operator>>,
+    current: Option<Box<dyn Operator>>,
+}
+
+impl Operator for Append {
+    fn next(&mut self) -> Result<Option<Row>> {
+        loop {
+            if let Some(op) = &mut self.current
+                && let Some(row) = op.next()?
+            {
+                return Ok(Some(row));
+            }
+            match self.inputs.next() {
+                Some(op) => self.current = Some(op),
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+/// The rows of the previous round of a recursive union.
+struct WorkTable {
+    rows: Arc<Vec<Row>>,
+    pos: usize,
+}
+
+impl Operator for WorkTable {
+    fn next(&mut self) -> Result<Option<Row>> {
+        let r = self.rows.get(self.pos).cloned();
+        self.pos += 1;
+        Ok(r)
+    }
+}
+
+/// One round of a recursive union: a copy of the step over the previous
+/// round's rows (boxed: EXPLAIN ANALYZE finds its nodes by address).
+struct Round {
+    op: Box<dyn Operator>,
+    plan: Box<Plan>,
+    ins: Option<Instrument>,
+}
+
+/// WITH RECURSIVE, producing rows as they are asked for (so a LIMIT
+/// above stops an endless recursion, as in PostgreSQL).
+struct RecursiveUnion {
+    base: Option<Box<dyn Operator>>,
+    step: Plan,
+    id: usize,
+    distinct: bool,
+    /// UNION: the rows produced so far.
+    seen: HashSet<Vec<u8>>,
+    /// The rows of the round being produced: the next round reads them.
+    produced: Vec<Row>,
+    round: Option<Round>,
+    env: Arc<ExecEnv>,
+    /// EXPLAIN ANALYZE: the statistics of the step's nodes, in pre-order.
+    stats: Option<Vec<Rc<RefCell<NodeStats>>>>,
+}
+
+/// Sets the rows of work table `id` in `plan`.
+fn set_work_table(plan: &mut Plan, id: usize, set: &Arc<Vec<Row>>) {
+    if let Plan::WorkTable { id: i, rows, .. } = plan
+        && *i == id
+    {
+        *rows = Some(set.clone());
+    }
+    for p in plan.inputs_mut() {
+        set_work_table(p, id, set);
+    }
+}
+
+impl RecursiveUnion {
+    /// Whether `row` is new (always, for UNION ALL); keeps it for the next
+    /// round if so.
+    fn keep(&mut self, row: &Row) -> bool {
+        if self.distinct {
+            let mut k = Vec::new();
+            group_key(row, &mut k);
+            if !self.seen.insert(k) {
+                return false;
+            }
+        }
+        self.produced.push(row.clone());
+        true
+    }
+
+    fn end_round(&mut self) {
+        let (Some(round), Some(stats)) = (self.round.take(), &self.stats) else {
+            return;
+        };
+        let Some(ins) = &round.ins else { return };
+        let mut i = 0;
+        round.plan.walk(&mut |p| {
+            if let Some(s) = stats.get(i) {
+                s.borrow_mut().add(&ins.get(p).unwrap_or_default());
+            }
+            i += 1;
+        });
+    }
+}
+
+impl Operator for RecursiveUnion {
+    fn next(&mut self) -> Result<Option<Row>> {
+        loop {
+            if let Some(base) = &mut self.base {
+                match base.next()? {
+                    Some(row) if self.keep(&row) => return Ok(Some(row)),
+                    Some(_) => {}
+                    None => self.base = None,
+                }
+                continue;
+            }
+            if let Some(round) = &mut self.round {
+                match round.op.next()? {
+                    Some(row) if self.keep(&row) => return Ok(Some(row)),
+                    Some(_) => {}
+                    None => self.end_round(),
+                }
+                continue;
+            }
+            if self.produced.is_empty() {
+                return Ok(None);
+            }
+            self.env.check()?;
+            let rows = Arc::new(std::mem::take(&mut self.produced));
+            let mut plan = Box::new(self.step.clone());
+            set_work_table(&mut plan, self.id, &rows);
+            let mut ins = self.stats.as_ref().map(|_| Instrument::default());
+            let op = build_with(&plan, &self.env, ins.as_mut())?;
+            self.round = Some(Round { op, plan, ins });
+        }
+    }
+}
+
 /// What one plan node did while running (EXPLAIN ANALYZE).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct NodeStats {
@@ -805,9 +944,23 @@ pub struct NodeStats {
     /// side, a hash join's table).
     pub first: Option<Duration>,
     pub total: Duration,
+    /// Runs of the node summed here (a correlated subquery's nodes run
+    /// once per outer row); 0 for a node built once.
+    pub loops: u64,
 }
 
 impl NodeStats {
+    /// Adds the counts of one more run.
+    fn add(&mut self, run: &NodeStats) {
+        if self.first.is_none() {
+            self.first = run.first.map(|f| self.total + f);
+        }
+        self.calls += run.calls;
+        self.rows += run.rows;
+        self.total += run.total;
+        self.loops += 1;
+    }
+
     /// Accounts one call that took `took` and produced a row or not.
     pub fn record(&mut self, took: Duration, produced: bool) {
         self.calls += 1;
@@ -841,6 +994,11 @@ impl Instrument {
         self.nodes
             .get(&std::ptr::from_ref(plan))
             .map(|s| *s.borrow())
+    }
+
+    /// Sets the statistics shown for `plan`.
+    pub fn set(&mut self, plan: &Plan, stats: NodeStats) {
+        *self.node(plan).borrow_mut() = stats;
     }
 
     /// Records into the statistics of `plan` directly, for a scan run
@@ -956,6 +1114,44 @@ fn build_with(
             remaining: *limit,
             skip: *offset,
         }),
+        Plan::Append { inputs } => Box::new(Append {
+            inputs: inputs
+                .iter()
+                .map(|i| build_with(i, env, ins.as_deref_mut()))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter(),
+            current: None,
+        }),
+        Plan::RecursiveUnion {
+            base,
+            step,
+            id,
+            distinct,
+        } => {
+            // The step's nodes sum the rounds (each round builds a copy).
+            let stats = ins.as_deref_mut().map(|ins| {
+                let mut v = Vec::new();
+                step.walk(&mut |p| v.push(ins.node(p)));
+                v
+            });
+            Box::new(RecursiveUnion {
+                base: Some(build_with(base, env, ins.as_deref_mut())?),
+                step: (**step).clone(),
+                id: *id,
+                distinct: *distinct,
+                seen: HashSet::new(),
+                produced: Vec::new(),
+                round: None,
+                env: env.clone(),
+                stats,
+            })
+        }
+        Plan::WorkTable { rows, name, .. } => Box::new(WorkTable {
+            rows: rows
+                .clone()
+                .ok_or_else(|| SqlError::internal(format!("work table of \"{name}\" not set")))?,
+            pos: 0,
+        }),
     };
     Ok(match ins {
         None => op,
@@ -988,15 +1184,117 @@ pub fn run_expr_subplans(
 
 /// Runs one subquery (after those in its own plan) and stores its result.
 /// It runs before the enclosing plan, even if that plan would never use
-/// it (PostgreSQL runs an InitPlan at its first use).
+/// it (PostgreSQL runs an InitPlan at its first use). A correlated one is
+/// only made ready to run for each row.
 fn run_subplan(
     sp: &mut SubPlan,
     env: &Arc<ExecEnv>,
     mut ins: Option<&mut Instrument>,
 ) -> Result<()> {
+    if sp.correlated() {
+        sp.result = Some(SubResult::PerRow(Correlated(Arc::new(PerRow {
+            env: env.clone(),
+            stats: ins.map(|_| Mutex::new(Vec::new())),
+            loops: AtomicU64::new(0),
+        }))));
+        return Ok(());
+    }
     run_subplans(&mut sp.plan, env, ins.as_deref_mut())?;
     let mut op = build_with(&sp.plan, env, ins)?;
-    sp.result = Some(match sp.kind {
+    sp.result = Some(sub_result(&sp.kind, op.as_mut())?);
+    Ok(())
+}
+
+/// What a correlated subquery needs to run for each row of the statement:
+/// shared by the copies of its node that the operators hold.
+#[derive(Clone)]
+pub struct Correlated(Arc<PerRow>);
+
+pub struct PerRow {
+    env: Arc<ExecEnv>,
+    /// With EXPLAIN ANALYZE: the statistics of the plan's nodes summed over
+    /// the runs, in pre-order.
+    stats: Option<Mutex<Vec<NodeStats>>>,
+    loops: AtomicU64,
+}
+
+impl std::fmt::Debug for Correlated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Correlated")
+    }
+}
+
+impl PartialEq for Correlated {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Correlated {
+    /// How many times the subquery ran.
+    pub fn loops(&self) -> u64 {
+        self.0.loops.load(AtomicOrdering::Relaxed)
+    }
+
+    /// With EXPLAIN ANALYZE, the summed statistics of the nodes of `plan`
+    /// (the subquery's plan), keyed by its nodes.
+    pub fn instrument(&self, plan: &Plan) -> Option<Instrument> {
+        let stats = self.0.stats.as_ref()?;
+        let stats = stats.lock().ok()?;
+        let mut ins = Instrument::default();
+        let mut i = 0;
+        plan.walk(&mut |p| {
+            ins.set(p, stats.get(i).copied().unwrap_or_default());
+            i += 1;
+        });
+        Some(ins)
+    }
+}
+
+/// Runs the correlated subquery `sp` for the enclosing row `row`: its plan
+/// with the parameters replaced by their values over `row` (PostgreSQL
+/// passes them as executor parameters and rescans).
+pub fn eval_correlated(sp: &SubPlan, c: &Correlated, row: &[Value]) -> Result<Value> {
+    let state = &c.0;
+    state.env.check()?;
+    let values: Vec<Value> = sp
+        .params
+        .iter()
+        .map(|p| p.eval(row))
+        .collect::<Result<_>>()?;
+    let mut plan = sp.plan.clone();
+    plan.for_each_expr(&mut |e| e.bind_outer(&values))?;
+    super::planner::bind_index_bounds(&mut plan);
+    let mut fresh = state.stats.as_ref().map(|_| Instrument::default());
+    run_subplans(&mut plan, &state.env, fresh.as_mut())?;
+    let mut op = build_with(&plan, &state.env, fresh.as_mut())?;
+    let result = sub_result(&sp.kind, op.as_mut())?;
+    drop(op);
+    state.loops.fetch_add(1, AtomicOrdering::Relaxed);
+    if let (Some(stats), Some(fresh)) = (&state.stats, &fresh)
+        && let Ok(mut stats) = stats.lock()
+    {
+        let mut i = 0;
+        plan.walk(&mut |p| {
+            if stats.len() <= i {
+                stats.push(NodeStats::default());
+            }
+            stats[i].add(&fresh.get(p).unwrap_or_default());
+            i += 1;
+        });
+    }
+    Ok(match (&sp.kind, result) {
+        (SubKind::In(arg), SubResult::Set { keys, has_null }) => {
+            in_set(&arg.eval(row)?, &keys, has_null)
+        }
+        (_, SubResult::Value(v)) => v,
+        _ => return Err(SqlError::internal("subquery result")),
+    })
+}
+
+/// The result of a subquery from its plan's rows.
+fn sub_result(kind: &SubKind, op: &mut dyn Operator) -> Result<SubResult> {
+    Ok(match kind {
         SubKind::Scalar => match op.next()? {
             None => SubResult::Value(Value::Null),
             Some(row) => {
@@ -1028,8 +1326,7 @@ fn run_subplan(
                 has_null,
             }
         }
-    });
-    Ok(())
+    })
 }
 
 /// Runs `plan` to completion.

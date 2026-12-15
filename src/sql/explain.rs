@@ -19,7 +19,7 @@ use std::time::Duration;
 use super::binder::Bound;
 use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
-use super::expr::{Expr, Func, SubKind, SubPlan};
+use super::expr::{Expr, Func, SubKind, SubPlan, SubResult};
 use super::plan::{AggCall, AggFunc, JoinKind, Plan};
 use super::planner;
 use crate::types::Value;
@@ -66,6 +66,7 @@ pub fn lines(bound: &Bound, analysis: Option<&Analysis>) -> Vec<String> {
                 rows: a.rows,
                 first: Some(a.total),
                 total: a.total,
+                loops: 0,
             })
         });
         out.push(format!("{head}{}", actual.unwrap_or_default()));
@@ -106,8 +107,14 @@ fn actual(s: &NodeStats) -> String {
         return " (never executed)".to_owned();
     }
     let first = s.first.unwrap_or(s.total);
+    // Summed over the runs (PostgreSQL shows per-run averages).
+    let loops = if s.loops > 0 {
+        format!(" loops={}", s.loops)
+    } else {
+        String::new()
+    };
     format!(
-        " (actual time={}..{} rows={})",
+        " (actual time={}..{} rows={}{loops})",
         ms(first),
         ms(s.total),
         s.rows
@@ -129,6 +136,9 @@ fn qualify(plan: &Plan) -> bool {
             Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
                 scans(left) + scans(right)
             }
+            Plan::Append { inputs } => inputs.iter().map(scans).sum(),
+            Plan::RecursiveUnion { base, step, .. } => scans(base) + scans(step),
+            Plan::WorkTable { .. } => 1,
         }
     }
     scans(plan) > 1
@@ -164,8 +174,13 @@ fn subplans(e: &Expr) -> Vec<&SubPlan> {
                 if let SubKind::In(arg) = &sp.kind {
                     go(arg, out);
                 }
+                sp.params.iter().for_each(|p| go(p, out));
             }
-            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) | Expr::TxnStart => {}
+            Expr::Const(_)
+            | Expr::Column(_)
+            | Expr::Param(_)
+            | Expr::TxnStart
+            | Expr::OuterParam(_) => {}
             Expr::Neg(a) | Expr::Not(a) => go(a, out),
             Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => go(arg, out),
             Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
@@ -220,16 +235,49 @@ fn own_exprs(plan: &Plan) -> Vec<&Expr> {
             .chain(aggs.iter().filter_map(|a| a.arg.as_ref()))
             .collect(),
         Plan::Sort { keys, .. } => keys.iter().map(|k| &k.expr).collect(),
-        Plan::Distinct { .. } | Plan::Limit { .. } => Vec::new(),
+        Plan::Distinct { .. }
+        | Plan::Limit { .. }
+        | Plan::Append { .. }
+        | Plan::RecursiveUnion { .. }
+        | Plan::WorkTable { .. } => Vec::new(),
     }
 }
 
-/// Appends `InitPlan n` and the plan of each subquery, at `indent`.
+/// `InitPlan` for a subquery run once, `SubPlan` for a correlated one
+/// (run for each outer row), as in PostgreSQL.
+fn sub_label(sp: &SubPlan) -> &'static str {
+    if sp.correlated() {
+        "SubPlan"
+    } else {
+        "InitPlan"
+    }
+}
+
+/// Appends `InitPlan n` (or `SubPlan n`) and the plan of each subquery, at
+/// `indent`. The parameters of a correlated one are listed with it:
+/// `$outer1` and so on in its plan.
 fn init_plans(subs: &[&SubPlan], ctx: &Ctx<'_>, indent: usize, out: &mut Vec<String>) {
     let pad = " ".repeat(indent);
     for sp in subs {
-        out.push(format!("{pad}InitPlan {}", init_plan_number(sp)));
-        node(&sp.plan, &ctx.with(&sp.plan), indent + 2, true, out);
+        out.push(format!("{pad}{} {}", sub_label(sp), init_plan_number(sp)));
+        if !sp.correlated() {
+            node(&sp.plan, &ctx.with(&sp.plan), indent + 2, true, out);
+            continue;
+        }
+        // The nodes of a correlated subquery sum its runs; a subquery that
+        // never ran (or the statement was not analyzed) shows none.
+        let summed = match (ctx.nodes, &sp.result) {
+            (Some(_), Some(SubResult::PerRow(c))) => {
+                Some(c.instrument(&sp.plan).unwrap_or_default())
+            }
+            (Some(_), _) => Some(Instrument::default()),
+            (None, _) => None,
+        };
+        let sub = Ctx {
+            nodes: summed.as_ref(),
+            q: qualify(&sp.plan),
+        };
+        node(&sp.plan, &sub, indent + 2, true, out);
     }
 }
 
@@ -394,6 +442,16 @@ fn node_with<'p>(
             inputs.push(input);
             "Limit".to_owned()
         }
+        Plan::Append { inputs: i } => {
+            inputs.extend(i.iter());
+            "Append".to_owned()
+        }
+        Plan::RecursiveUnion { base, step, .. } => {
+            inputs.push(base);
+            inputs.push(step);
+            "Recursive Union".to_owned()
+        }
+        Plan::WorkTable { name, .. } => format!("WorkTable Scan on {name}"),
     };
     let stats = match ctx.nodes {
         None => String::new(),
@@ -431,6 +489,12 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
         | Plan::Sort { input, .. }
         | Plan::Distinct { input }
         | Plan::Limit { input, .. } => labels(input, q),
+        Plan::Append { inputs } => inputs.first().map_or_else(Vec::new, |i| labels(i, q)),
+        Plan::RecursiveUnion { base, .. } => labels(base, q),
+        Plan::WorkTable { name, columns, .. } => columns
+            .iter()
+            .map(|c| if q { format!("{name}.{c}") } else { c.clone() })
+            .collect(),
         Plan::Project { input, exprs } => {
             let l = labels(input, q);
             exprs.iter().map(|e| expr(e, &l)).collect()
@@ -501,6 +565,8 @@ fn expr(e: &Expr, l: &[String]) -> String {
         Expr::Const(v) => constant(v),
         Expr::Column(i) => l.get(*i).cloned().unwrap_or_else(|| format!("${i}")),
         Expr::Param(i) => format!("${}", i + 1),
+        // A correlated subquery's parameter: a column of the outer row.
+        Expr::OuterParam(i) => format!("$outer{}", i + 1),
         Expr::TxnStart => "now()".to_owned(),
         Expr::Neg(a) => format!("(- {})", x(a)),
         Expr::Binary { op, l: a, r: b } => format!("({} {} {})", x(a), op.symbol(), x(b)),
@@ -555,11 +621,11 @@ fn expr(e: &Expr, l: &[String]) -> String {
             format!("{name}({})", items.join(", "))
         }
         Expr::SubPlan(sp) => {
-            let n = init_plan_number(sp);
+            let n = format!("{} {}", sub_label(sp), init_plan_number(sp));
             match &sp.kind {
-                SubKind::Scalar => format!("(InitPlan {n})"),
-                SubKind::Exists => format!("EXISTS(InitPlan {n})"),
-                SubKind::In(arg) => format!("({} IN (InitPlan {n}))", x(arg)),
+                SubKind::Scalar => format!("({n})"),
+                SubKind::Exists => format!("EXISTS({n})"),
+                SubKind::In(arg) => format!("({} IN ({n}))", x(arg)),
             }
         }
     }

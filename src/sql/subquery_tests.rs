@@ -168,14 +168,6 @@ fn common_table_expressions() {
         fails(&mut s, "WITH c AS (SELECT * FROM c) SELECT * FROM c").code,
         code::UNDEFINED_TABLE
     );
-    assert_eq!(
-        fails(
-            &mut s,
-            "WITH RECURSIVE r AS (SELECT 1 UNION ALL SELECT 1 FROM r) SELECT * FROM r"
-        )
-        .code,
-        code::FEATURE_NOT_SUPPORTED
-    );
 }
 
 #[test]
@@ -288,15 +280,6 @@ fn exists_and_in_subqueries() {
         ),
         rows(&[&["t", "t"]])
     );
-    // References to the enclosing query come with the next unit.
-    assert_eq!(
-        fails(
-            &mut s,
-            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)"
-        )
-        .code,
-        code::FEATURE_NOT_SUPPORTED
-    );
     assert_eq!(
         fails(&mut s, "CREATE TABLE c (v int CHECK (v IN (SELECT 1)))").code,
         code::FEATURE_NOT_SUPPORTED
@@ -403,4 +386,401 @@ fn prepared_subqueries_use_each_executions_values() {
         s.end_group(r.is_ok()).unwrap();
         assert_eq!(r.unwrap().rows, [[crate::types::Value::Int8(want)]]);
     }
+}
+
+#[test]
+fn correlated_subqueries() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    // EXISTS, NOT EXISTS, IN and a scalar subquery reading the outer row.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id) ORDER BY id"
+        ),
+        rows(&[&["1"], &["3"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a_id = a.id)"
+        ),
+        rows(&[&["2"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT name, (SELECT sum(y) FROM b WHERE a_id = a.id) FROM a ORDER BY id"
+        ),
+        rows(&[&["one", "11"], &["two", "NULL"], &["three", "7"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE 6 IN (SELECT y FROM b WHERE a_id = a.id)"
+        ),
+        rows(&[&["1"]])
+    );
+    // An unqualified name resolves in the innermost query that has it:
+    // `id` is b.id (two rows of b have a_id = id).
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE x > (SELECT count(*) * 10 FROM b WHERE a_id = id) ORDER BY id"
+        ),
+        rows(&[&["3"]])
+    );
+    // Two levels out: the middle subquery passes the column down.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.y > 5 \
+             AND EXISTS (SELECT 1 FROM b AS c WHERE c.id = b.id AND c.a_id = a.id)) ORDER BY id"
+        ),
+        rows(&[&["1"], &["3"]])
+    );
+    // In ORDER BY, with grouping (the grouped column), in ON.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a ORDER BY (SELECT count(*) FROM b WHERE a_id = a.id), id"
+        ),
+        rows(&[&["2"], &["3"], &["1"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT a_id, (SELECT name FROM a WHERE a.id = b.a_id) FROM b GROUP BY a_id ORDER BY a_id"
+        ),
+        rows(&[&["1", "one"], &["3", "three"]])
+    );
+    assert_eq!(
+        fails(
+            &mut s,
+            "SELECT a_id, (SELECT y FROM a WHERE a.id = b.y) FROM b GROUP BY a_id"
+        )
+        .code,
+        code::GROUPING_ERROR
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id \
+             AND b.y = (SELECT max(y) FROM b AS c WHERE c.a_id = a.id) ORDER BY a.id"
+        ),
+        rows(&[&["1", "2"], &["3", "3"]])
+    );
+    // Too many rows for the one row of a scalar subquery.
+    assert_eq!(
+        fails(&mut s, "SELECT (SELECT y FROM b WHERE a_id = a.id) FROM a").code,
+        code::CARDINALITY_VIOLATION
+    );
+    // A CTE reading the outer row is inlined where it is defined.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE EXISTS (WITH c AS (SELECT y FROM b WHERE a_id = a.id) \
+             SELECT 1 FROM c WHERE y = 7)"
+        ),
+        rows(&[&["3"]])
+    );
+    assert_eq!(
+        fails(
+            &mut s,
+            "SELECT id FROM a WHERE EXISTS (WITH c AS (SELECT a.x) \
+             SELECT 1 WHERE EXISTS (SELECT 1 FROM c))"
+        )
+        .code,
+        code::FEATURE_NOT_SUPPORTED
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT (SELECT a.nope) FROM a").code,
+        code::UNDEFINED_COLUMN
+    );
+}
+
+#[test]
+fn correlated_subqueries_in_dml() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    assert_eq!(
+        ok(
+            &mut s,
+            "UPDATE a SET x = (SELECT coalesce(sum(y), 0) FROM b WHERE b.a_id = a.id) \
+             WHERE EXISTS (SELECT 1 FROM b WHERE a_id = a.id)"
+        ),
+        "UPDATE 2"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, x FROM a ORDER BY id"),
+        rows(&[&["1", "11"], &["2", "20"], &["3", "7"]])
+    );
+    assert_eq!(
+        ok(
+            &mut s,
+            "DELETE FROM b WHERE y < (SELECT max(y) FROM b AS c WHERE c.a_id = b.a_id)"
+        ),
+        "DELETE 1"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id FROM b ORDER BY id"),
+        rows(&[&["2"], &["3"]])
+    );
+}
+
+#[test]
+fn correlated_subqueries_use_indexes_and_show_sub_plans() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    // The subquery's scan uses the primary key with the outer value.
+    assert_eq!(
+        plan(
+            &mut s,
+            "EXPLAIN SELECT id, (SELECT name FROM a WHERE a.id = b.a_id) FROM b"
+        ),
+        [
+            "Seq Scan on b",
+            "  SubPlan 1",
+            "    ->  Index Scan using a_pkey on a",
+            "          Index Cond: (id = $outer1)",
+        ]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id, (SELECT name FROM a WHERE a.id = b.a_id) FROM b ORDER BY id"
+        ),
+        rows(&[&["1", "one"], &["2", "one"], &["3", "three"]])
+    );
+    // A NULL outer value bounds nothing and matches nothing.
+    ok(&mut s, "INSERT INTO b VALUES (4, NULL, 1)");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.id = b.a_id)"
+        ),
+        rows(&[&["4"]])
+    );
+    // ANALYZE sums the runs: one per outer row.
+    let lines = plan(
+        &mut s,
+        "EXPLAIN ANALYZE SELECT id FROM b WHERE EXISTS (SELECT 1 FROM a WHERE a.id = b.a_id)",
+    );
+    assert_eq!(lines[1], "  Filter: EXISTS(SubPlan 1)", "{lines:?}");
+    assert!(lines[0].ends_with("rows=3)"), "{lines:?}");
+    assert!(
+        lines[3].starts_with("    ->  Index Scan using a_pkey on a (actual time=")
+            && lines[3].ends_with("rows=3 loops=4)"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn union_and_union_all() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT a_id FROM b UNION ALL SELECT id FROM a WHERE id > 1 ORDER BY 1"
+        ),
+        rows(&[&["1"], &["1"], &["2"], &["3"], &["3"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT a_id AS k FROM b UNION SELECT id FROM a ORDER BY k DESC LIMIT 2"
+        ),
+        rows(&[&["3"], &["2"]])
+    );
+    // Column types are brought to a common type; names come from the left.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT 1 AS n UNION SELECT 2.5 UNION SELECT 1 ORDER BY n"
+        ),
+        rows(&[&["1"], &["2.5"]])
+    );
+    // A filter outside a UNION ALL reaches each branch.
+    assert_eq!(
+        plan(
+            &mut s,
+            "EXPLAIN SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) u WHERE id = 2"
+        ),
+        [
+            "Append",
+            "  ->  Index Scan using a_pkey on a",
+            "        Index Cond: (a.id = 2)",
+            "  ->  Index Scan using b_pkey on b",
+            "        Index Cond: (b.id = 2)",
+        ]
+    );
+    // Untyped literals take the other side's type.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id, NULL AS t FROM a WHERE id = 1 UNION ALL SELECT NULL, 'x' \
+             UNION ALL VALUES ('5', NULL) ORDER BY 1"
+        ),
+        rows(&[&["1", "NULL"], &["5", "NULL"], &["NULL", "x"]])
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT 1 UNION SELECT 1, 2").code,
+        code::SYNTAX_ERROR
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT 1 UNION SELECT 'x'::text").code,
+        code::DATATYPE_MISMATCH
+    );
+    assert_eq!(
+        fails(
+            &mut s,
+            "SELECT id FROM a UNION SELECT id FROM b ORDER BY id + 1"
+        )
+        .code,
+        code::FEATURE_NOT_SUPPORTED
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT 1 INTERSECT SELECT 1").code,
+        code::FEATURE_NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn recursive_common_table_expressions() {
+    let db = db();
+    let mut s = db.session();
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) \
+             SELECT sum(n), count(*) FROM t"
+        ),
+        rows(&[&["15", "5"]])
+    );
+    // A tree walk: each employee with their depth under the root.
+    ok(
+        &mut s,
+        "CREATE TABLE emp (id int PRIMARY KEY, boss int, name text)",
+    );
+    ok(
+        &mut s,
+        "INSERT INTO emp VALUES (1, NULL, 'ceo'), (2, 1, 'cto'), (3, 2, 'dev'), \
+         (4, 2, 'ops'), (5, 1, 'cfo')",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH RECURSIVE chain (id, name, depth) AS ( \
+               SELECT id, name, 0 FROM emp WHERE boss IS NULL \
+               UNION ALL \
+               SELECT e.id, e.name, c.depth + 1 FROM emp e JOIN chain c ON e.boss = c.id) \
+             SELECT name, depth FROM chain ORDER BY depth, name"
+        ),
+        rows(&[
+            &["ceo", "0"],
+            &["cfo", "1"],
+            &["cto", "1"],
+            &["dev", "2"],
+            &["ops", "2"]
+        ])
+    );
+    // UNION stops a cycle: rows already produced are not produced again.
+    ok(&mut s, "UPDATE emp SET boss = 3 WHERE id = 1");
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT e.id FROM emp e, r WHERE e.boss = r.id) \
+             SELECT count(*) FROM r"
+        ),
+        rows(&[&["5"]])
+    );
+    // An endless recursion stops at the LIMIT above it.
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 3"
+        ),
+        rows(&[&["1"], &["2"], &["3"]])
+    );
+    // The non-recursive term's types are the result's.
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH RECURSIVE t(n) AS (SELECT 1::bigint UNION ALL SELECT n + 1 FROM t WHERE n < 2) \
+             SELECT n FROM t"
+        ),
+        rows(&[&["1"], &["2"]])
+    );
+    assert_eq!(
+        fails(
+            &mut s,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1.5 FROM t) SELECT n FROM t"
+        )
+        .code,
+        code::DATATYPE_MISMATCH
+    );
+    // Errors in the form of the recursion.
+    for (sql, want) in [
+        (
+            "WITH RECURSIVE t(n) AS (SELECT n FROM t) SELECT * FROM t",
+            code::INVALID_RECURSION,
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n FROM t, t AS u) SELECT * FROM t",
+            code::INVALID_RECURSION,
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 2 WHERE EXISTS (SELECT 1 FROM t)) \
+             SELECT * FROM t",
+            code::INVALID_RECURSION,
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 FROM t UNION ALL SELECT 2) SELECT * FROM t",
+            code::INVALID_RECURSION,
+        ),
+    ] {
+        assert_eq!(fails(&mut s, sql).code, want, "{sql}");
+    }
+    // WITH RECURSIVE allows CTEs that do not recurse.
+    assert_eq!(
+        q(&mut s, "WITH RECURSIVE c AS (SELECT 7) SELECT * FROM c"),
+        rows(&[&["7"]])
+    );
+}
+
+#[test]
+fn explain_recursive_union() {
+    let db = db();
+    let mut s = db.session();
+    assert_eq!(
+        plan(
+            &mut s,
+            "EXPLAIN WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) \
+             SELECT n FROM t"
+        ),
+        [
+            "Recursive Union",
+            "  ->  Result",
+            "  ->  Filter",
+            "        Filter: (n < 3)",
+            "        ->  WorkTable Scan on t",
+        ]
+    );
+    // ANALYZE: the step's nodes sum the rounds (the last finds no row).
+    let lines = plan(
+        &mut s,
+        "EXPLAIN ANALYZE WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) \
+         SELECT n FROM t",
+    );
+    assert!(lines[0].ends_with("rows=3)"), "{lines:?}");
+    assert!(
+        lines[4].starts_with("        ->  WorkTable Scan on t (actual"),
+        "{lines:?}"
+    );
+    assert!(lines[4].ends_with("rows=3 loops=3)"), "{lines:?}");
 }

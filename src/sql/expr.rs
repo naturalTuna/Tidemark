@@ -152,20 +152,36 @@ pub enum Expr {
         func: Func,
         args: Vec<Expr>,
     },
-    /// An uncorrelated subquery, run once per execution before the plan
-    /// (`exec::run_subplans`).
+    /// A subquery: uncorrelated ones run once per execution before the
+    /// plan (`exec::run_subplans`), correlated ones once per row.
     SubPlan(Box<SubPlan>),
+    /// In a correlated subquery's plan: the value of its parameter i, a
+    /// column of the enclosing query's row. Replaced by a constant before
+    /// each run of the subquery (`exec::eval_correlated`).
+    OuterParam(usize),
 }
 
-/// A subquery in an expression that reads nothing of the enclosing row
-/// (PostgreSQL's InitPlan). Its result is kept in the node itself, so the
-/// plan that EXPLAIN ANALYZE prints is the one that ran.
+/// A subquery in an expression. One that reads nothing of the enclosing
+/// row (no `params`) runs once per execution (PostgreSQL's InitPlan); its
+/// result is kept in the node itself, so the plan that EXPLAIN ANALYZE
+/// prints is the one that ran. A correlated one (PostgreSQL's SubPlan)
+/// runs again for each enclosing row with `params` evaluated over it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubPlan {
     pub plan: Plan,
     pub kind: SubKind,
-    /// Set by running the subquery; `None` in a plan not yet run.
+    /// Expressions over the enclosing row whose values the plan reads as
+    /// `Expr::OuterParam(i)`; empty for an uncorrelated subquery.
+    pub params: Vec<Expr>,
+    /// Set by running the subquery (for a correlated one, what each row's
+    /// run needs); `None` in a plan not yet run.
     pub result: Option<SubResult>,
+}
+
+impl SubPlan {
+    pub fn correlated(&self) -> bool {
+        !self.params.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +202,28 @@ pub enum SubResult {
         keys: Arc<HashSet<Vec<u8>>>,
         has_null: bool,
     },
+    /// A correlated subquery ready to run for each row.
+    PerRow(super::exec::Correlated),
+}
+
+/// SQL's `v IN (set)`: false for no rows, else NULL when `v` or some value
+/// is NULL and nothing matched.
+pub fn in_set(v: &Value, keys: &HashSet<Vec<u8>>, has_null: bool) -> Value {
+    if keys.is_empty() && !has_null {
+        return Value::Bool(false);
+    }
+    if v.is_null() {
+        return Value::Null;
+    }
+    let mut k = Vec::new();
+    super::exec::group_key(std::slice::from_ref(v), &mut k);
+    if keys.contains(&k) {
+        Value::Bool(true)
+    } else if has_null {
+        Value::Null
+    } else {
+        Value::Bool(false)
+    }
 }
 
 fn overflow(ty: &str) -> SqlError {
@@ -446,30 +484,18 @@ impl Expr {
     pub fn eval(&self, row: &[Value]) -> Result<Value> {
         Ok(match self {
             Expr::Const(v) => v.clone(),
-            Expr::Param(_) | Expr::TxnStart => {
+            Expr::Param(_) | Expr::TxnStart | Expr::OuterParam(_) => {
                 return Err(SqlError::internal("unbound parameter"));
             }
             Expr::SubPlan(sp) => match (&sp.kind, &sp.result) {
+                (_, Some(SubResult::PerRow(c))) => return super::exec::eval_correlated(sp, c, row),
                 (SubKind::Scalar | SubKind::Exists, Some(SubResult::Value(v))) => v.clone(),
                 (SubKind::In(arg), Some(SubResult::Set { keys, has_null })) => {
-                    // SQL's x IN (...): false for no rows, else NULL when x
-                    // or some value is NULL and nothing matched.
                     if keys.is_empty() && !has_null {
+                        // Without evaluating the operand, as before.
                         return Ok(Value::Bool(false));
                     }
-                    let v = arg.eval(row)?;
-                    if v.is_null() {
-                        return Ok(Value::Null);
-                    }
-                    let mut k = Vec::new();
-                    super::exec::group_key(std::slice::from_ref(&v), &mut k);
-                    if keys.contains(&k) {
-                        Value::Bool(true)
-                    } else if *has_null {
-                        Value::Null
-                    } else {
-                        Value::Bool(false)
-                    }
+                    in_set(&arg.eval(row)?, keys, *has_null)
                 }
                 _ => return Err(SqlError::internal("subquery not run")),
             },
@@ -641,7 +667,11 @@ impl Expr {
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) | Expr::TxnStart => {}
+            Expr::Const(_)
+            | Expr::Column(_)
+            | Expr::Param(_)
+            | Expr::TxnStart
+            | Expr::OuterParam(_) => {}
             Expr::Neg(a) | Expr::Not(a) => a.walk(f),
             Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => arg.walk(f),
             Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
@@ -672,10 +702,14 @@ impl Expr {
                     e.walk(f);
                 }
             }
-            // The subquery's own plan reads its own rows, not this one's.
+            // The subquery's own plan reads its own rows, not this one's;
+            // its parameters read this row.
             Expr::SubPlan(sp) => {
                 if let SubKind::In(arg) = &sp.kind {
                     arg.walk(f);
+                }
+                for p in &sp.params {
+                    p.walk(f);
                 }
             }
         }
@@ -684,7 +718,11 @@ impl Expr {
     /// The direct subexpressions (not those inside a subquery's plan).
     fn children_mut(&mut self) -> Vec<&mut Expr> {
         match self {
-            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) | Expr::TxnStart => Vec::new(),
+            Expr::Const(_)
+            | Expr::Column(_)
+            | Expr::Param(_)
+            | Expr::TxnStart
+            | Expr::OuterParam(_) => Vec::new(),
             Expr::Neg(a) | Expr::Not(a) => vec![a],
             Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => vec![arg],
             Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => vec![l, r],
@@ -706,11 +744,44 @@ impl Expr {
                 v
             }
             Expr::Coalesce(args) | Expr::Func { args, .. } => args.iter_mut().collect(),
-            Expr::SubPlan(sp) => match &mut sp.kind {
-                SubKind::In(arg) => vec![arg],
-                _ => Vec::new(),
-            },
+            Expr::SubPlan(sp) => {
+                let sp = &mut **sp;
+                let mut v: Vec<&mut Expr> = match &mut sp.kind {
+                    SubKind::In(arg) => vec![arg],
+                    _ => Vec::new(),
+                };
+                v.extend(sp.params.iter_mut());
+                v
+            }
         }
+    }
+
+    /// Replaces the outer parameters with `values` (a cast of one is
+    /// applied to its value, so the planner sees `column = constant`), in
+    /// this expression and in the parameters of its subqueries, not in
+    /// their plans (whose outer parameters are their own).
+    pub fn bind_outer(&mut self, values: &[Value]) -> Result<()> {
+        match self {
+            Expr::OuterParam(i) => {
+                let v = values
+                    .get(*i)
+                    .cloned()
+                    .ok_or_else(|| SqlError::internal("outer parameter out of range"))?;
+                *self = Expr::Const(v);
+            }
+            Expr::Cast { arg, to, mode } if matches!(**arg, Expr::OuterParam(_)) => {
+                arg.bind_outer(values)?;
+                if let Expr::Const(v) = &**arg {
+                    *self = Expr::Const(cast(v.clone(), *to, *mode)?);
+                }
+            }
+            e => {
+                for c in e.children_mut() {
+                    c.bind_outer(values)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Calls `f` on every subquery of this expression (outermost first;
@@ -743,7 +814,11 @@ impl Expr {
     pub fn rebuild(&self, f: &mut dyn FnMut(&Expr) -> Result<Expr>) -> Result<Expr> {
         let mut b = |e: &Expr| -> Result<Box<Expr>> { Ok(Box::new(f(e)?)) };
         Ok(match self {
-            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) | Expr::TxnStart => self.clone(),
+            Expr::Const(_)
+            | Expr::Column(_)
+            | Expr::Param(_)
+            | Expr::TxnStart
+            | Expr::OuterParam(_) => self.clone(),
             Expr::Neg(a) => Expr::Neg(b(a)?),
             Expr::Not(a) => Expr::Not(b(a)?),
             Expr::IsNull { arg, negated } => Expr::IsNull {
@@ -800,6 +875,11 @@ impl Expr {
                 if let SubKind::In(arg) = &sp.kind {
                     sp.kind = SubKind::In(b(arg)?);
                 }
+                sp.params = sp
+                    .params
+                    .iter()
+                    .map(|e| Ok(*b(e)?))
+                    .collect::<Result<_>>()?;
                 Expr::SubPlan(sp)
             }
         })

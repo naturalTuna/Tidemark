@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (서브쿼리/CTE 단위 2: 식 안의 비상관 서브쿼리)
+마지막 갱신: 2026-12-16 (서브쿼리/CTE 단위 3·4: 상관 서브쿼리, UNION과 WITH RECURSIVE; DESIGN r35 반영)
 
 ## 진행률
 
@@ -9,6 +9,8 @@
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
+| 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 0/4 |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -48,8 +50,8 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 3. (완료, 2026-12-16) cluster의 lease 창 테스트 3개를 결정적으로 바꿨다(witness 후보 조회 API, grant 전 heartbeat; `docs/test-timing-review.md` "lease 창 테스트").
 3a. (완료, 2026-12-16) 통합 테스트 시간 배율 `TIDEMARK_TEST_TIME_SCALE`(`docs/test-timing-review.md` "테스트 시간 배율", 사용법은 SETUP.md "확인"). 이로써 간헐 테스트 실패(원인 미확인 4번) 정리를 마쳤다.
 4. TPC-B 프로파일링은 VM 조치(vCPU 2개, Hyper-V 확인, paravirt KVM) 뒤로 보류.
-5. (단위 완료, 2026-12-16) 갱신 시 pruning: 새 버전이 페이지에 안 들어가면 그 페이지를 prune하고 다시 시도(페이지 flag `PRUNABLE`, line pointer 256개 상한). 설계와 측정은 `docs/notes.md` "Pruning on update"(DESIGN 반영 대기). 효과는 heap bloat 절반(scale 1 TPC-B, branches·tellers 20 → 10~11페이지), TPS는 같거나 약간 낮음. 큰 효과는 HOT가 있어야 한다: 다음 추천은 HOT 갱신.
-6. (단위 완료, 2026-12-16) HOT 갱신: 인덱스 키가 하나도 안 바뀌고 같은 페이지에 들어가면 heap-only 튜플로 쓰고 인덱스 항목을 추가하지 않는다. prune은 체인의 죽은 앞부분을 지우고 root를 redirect로, heap-only 슬롯은 바로 unused로 만든다. HOT 체인 위의 CREATE INDEX는 root에 키마다 항목을 넣고 읽는 쪽이 키를 재검사한다(PG의 indcheckxmin 대신). `pg_stat_user_tables.n_tup_hot_upd` 추가. 설계와 측정은 `docs/notes.md` "HOT updates"(DESIGN 반영 대기, 갱신 시 pruning과 함께). 효과(scale 1 TPC-B, 1 클라이언트, 3000 트랜잭션, 직전 커밋과 교대 측정): TPS 37~41 → 96~111, branches·tellers heap 10~11 → 1페이지, 그 PK 11~12 → 2페이지. PRUNE 레코드 형식이 바뀌었다(옛 WAL은 재생 안 됨). 다음 추천: TPC-B 동시성(원인 미확인 1번)을 VM 조치 뒤 다시 측정, 또는 fillfactor.
+5. (단위 완료, 2026-12-16) 갱신 시 pruning: 새 버전이 페이지에 안 들어가면 그 페이지를 prune하고 다시 시도(페이지 flag `PRUNABLE`, line pointer 256개 상한). 설계는 DESIGN r35 [갱신 시 pruning과 HOT]. 효과는 heap bloat 절반(scale 1 TPC-B, branches·tellers 20 → 10~11페이지), TPS는 같거나 약간 낮음. 큰 효과는 HOT가 있어야 한다: 다음 추천은 HOT 갱신.
+6. (단위 완료, 2026-12-16) HOT 갱신: 인덱스 키가 하나도 안 바뀌고 같은 페이지에 들어가면 heap-only 튜플로 쓰고 인덱스 항목을 추가하지 않는다. prune은 체인의 죽은 앞부분을 지우고 root를 redirect로, heap-only 슬롯은 바로 unused로 만든다. HOT 체인 위의 CREATE INDEX는 root에 키마다 항목을 넣고 읽는 쪽이 키를 재검사한다(PG의 indcheckxmin 대신). `pg_stat_user_tables.n_tup_hot_upd` 추가. 설계는 DESIGN r35 [갱신 시 pruning과 HOT]. 효과(scale 1 TPC-B, 1 클라이언트, 3000 트랜잭션, 직전 커밋과 교대 측정): TPS 37~41 → 96~111, branches·tellers heap 10~11 → 1페이지, 그 PK 11~12 → 2페이지. PRUNE 레코드 형식이 바뀌었다(옛 WAL은 재생 안 됨). 다음 추천: TPC-B 동시성(원인 미확인 1번)을 VM 조치 뒤 다시 측정, 또는 fillfactor.
    (5번 관련) 같은 날 전체 `cargo test` 1회에서 `tests/fencing.rs`의 `a_reader_takes_over_the_shared_storage_after_the_writer_is_killed`가 "exited with"(158행, 프로세스 종료)로 실패했다. 출력을 걸러서 로그를 남기지 못했고, 이후 11회(fencing 9회, 전체 2회)는 통과했다. 이 테스트는 UPDATE가 없어 이번 변경의 경로를 타지 않는다. 원인 미확인(원인 미확인 표 4번에 추가). 다음에 보이면 전체 출력을 저장한다.
 
 7. (단위 완료, 2026-12-16) 대기 이벤트 계측: 뷰 `tm_wait_events`(wait_event_type, wait_event, waits, total_us, max_us; 기동 뒤 누적, Oracle v$system_event 방식. PG는 pg_stat_activity의 현재 대기만 보여 주고 누적은 샘플링에 맡긴다). 이벤트: Lock relation/transactionid/key(실제로 막힌 요청만), LWLock WALWrite(다른 세션의 WAL 쓰기를 기다림), IO WALSync(자기 WAL 쓰기+fdatasync), IO DataFileRead(버퍼 미스 읽기), IO DataFileWrite(세션이 직접 쓴 dirty victim, 그 앞의 WAL flush 포함; checkpointer·bgwriter 쓰기는 제외). 코드 `stats::wait`, 테스트 `stats::wait::tests`, `sql::tests::tm_wait_events_counts_blocked_waits`.
@@ -74,13 +76,17 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    부수 발견과 수정: strace로 세면 TPC-B 트랜잭션당 `statx` 11회. 문장마다 `HeapFile::open`이 삽입 위치를 정하려고 파일 크기(fstat)를 읽었다. 첫 삽입 때 읽도록 바꿨다(`heap.rs` `UNKNOWN_TARGET`, `HeapFile::target`): 300 트랜잭션에 3310회 → 352회. CPU로는 1~2% 수준이라 TPS 차이는 측정 변동 안에 묻힌다. 나머지 시스템 콜은 문장당 recv·send 1회씩, 커밋당 pwrite·fdatasync 1회씩으로 PG와 같은 구조다.
    스크립트는 커밋하지 않았다(측정 방법은 위 설명대로; bench/lib.sh의 함수 사용).
 
-9. (완료, 2026-12-16) EXPLAIN: 로드맵 이후 후보 중 운영성과 비교 가치가 크고 작은 것부터 골랐다(추천 순서: EXPLAIN → EXPLAIN ANALYZE → 서브쿼리/CTE → COPY → SSL → savepoint → pg_rewind). `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`가 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(PG 텍스트 형식, 비용·행 추정 없음: 통계 없는 규칙 기반 플래너). 코드 `sql::explain`, `Bound::Explain`, `planner::index_quals`; 테스트 `sql::explain_tests` 4개, `sql::prepared_tests::explain_shows_each_executions_parameter_values`. 설계는 `docs/notes.md` "EXPLAIN"(DESIGN 반영 대기). 단위 1(a68f821): 계획 표시.
+9. (완료, 2026-12-16) EXPLAIN: 로드맵 이후 후보 중 운영성과 비교 가치가 크고 작은 것부터 골랐다(추천 순서: EXPLAIN → EXPLAIN ANALYZE → 서브쿼리/CTE → COPY → SSL → savepoint → pg_rewind). `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`가 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(PG 텍스트 형식, 비용·행 추정 없음: 통계 없는 규칙 기반 플래너). 코드 `sql::explain`, `Bound::Explain`, `planner::index_quals`; 테스트 `sql::explain_tests` 4개, `sql::prepared_tests::explain_shows_each_executions_parameter_values`. 설계는 DESIGN r35 [EXPLAIN]. 단위 1(a68f821): 계획 표시.
    단위 2: EXPLAIN ANALYZE. 문장을 실제로 실행하고(DML 포함, PG와 같음) 노드마다 `(actual time=첫 행..전체 rows=n)`, 요청받지 못한 노드는 `(never executed)`, 끝에 `Execution Time`. 모든 연산자를 타이머로 감싼다(`exec::Instrument`, 시간은 입력 포함). DML 노드의 rows는 바뀐 행 수(PG는 RETURNING 없으면 0). reader 노드에서 DML의 ANALYZE는 25006. 테스트 `sql::explain_tests` 2개 추가, reader 거부 테스트에 추가. 실행 경로를 `Session::run_optimized`로 정리했다(DML마다 Rules 복제가 하나 늘었지만 측정은 안 함). VERBOSE·FORMAT·BUFFERS·옵션 목록은 0A000.
    다음 추천: 서브쿼리/CTE(SQL 범위의 가장 큰 공백), 이어서 COPY.
 
-10. (진행 중, 2026-12-16) 서브쿼리/CTE. 단위 순서(추천): 1 FROM 서브쿼리와 비재귀 WITH, 2 식 안의 비상관 서브쿼리(스칼라, IN, EXISTS), 3 상관 서브쿼리, 4 WITH RECURSIVE. 설계는 `docs/notes.md` "Subqueries and CTEs"(DESIGN 반영 대기).
+10. (완료, 2026-12-16) 서브쿼리/CTE. 단위 순서: 1 FROM 서브쿼리와 비재귀 WITH, 2 식 안의 비상관 서브쿼리(스칼라, IN, EXISTS), 3 상관 서브쿼리, 4 UNION과 WITH RECURSIVE. 설계는 DESIGN r35 [서브쿼리와 CTE].
    단위 1(완료): FROM의 서브쿼리(별칭과 컬럼 별칭, 별칭 없음 허용은 PG 16과 같음)와 WITH. CTE는 WITH 위치에서 한 번 바인딩해 검사하고(참조 안 된 CTE의 오류도 보고), 참조마다 계획을 복사한다(항상 inline; MATERIALIZED는 받아들이고 무시). 플래너가 Project를 넘어(식 치환) 그리고 Sort를 넘어 조건을 밀어 넣어 바깥 WHERE가 서브쿼리 안의 스캔과 인덱스에 닿는다(Aggregate·Distinct·Limit에서 멈춤). LATERAL, WITH RECURSIVE, DML CTE는 0A000. 테스트 `sql::subquery_tests` 4개.
-   단위 2(완료): 식 안의 비상관 서브쿼리. 스칼라(행 없으면 NULL, 두 행이면 21000), EXISTS, `x [NOT] IN (SELECT ...)`(공통 타입, 3값 논리). `Expr::SubPlan`(PG의 InitPlan)으로 바인딩하고 실행마다 본 계획 전에 한 번 돌려 결과를 노드에 제자리 저장한다(IN은 해시 집합). EXPLAIN은 쓰는 노드 아래 `InitPlan n`, ANALYZE도 서브쿼리 노드 시간을 보인다. PG와 다른 점: 쓰이지 않아도 먼저 실행(오류도 남), 서브쿼리 값으로 index scan 못 함, semi-join 변환 없음. 상관 서브쿼리는 0A000(단위 3). 테스트 `sql::subquery_tests` 5개 추가.
+   단위 2(완료): 식 안의 비상관 서브쿼리. 스칼라(행 없으면 NULL, 두 행이면 21000), EXISTS, `x [NOT] IN (SELECT ...)`(공통 타입, 3값 논리). `Expr::SubPlan`(PG의 InitPlan)으로 바인딩하고 실행마다 본 계획 전에 한 번 돌려 결과를 노드에 제자리 저장한다(IN은 해시 집합). EXPLAIN은 쓰는 노드 아래 `InitPlan n`, ANALYZE도 서브쿼리 노드 시간을 보인다. PG와 다른 점: 쓰이지 않아도 먼저 실행(오류도 남), 서브쿼리 값으로 index scan 못 함, semi-join 변환 없음. 테스트 `sql::subquery_tests` 5개 추가.
+   단위 3(완료): 상관 서브쿼리(PG SubPlan). 바깥 컬럼 참조가 서브쿼리의 파라미터가 되고(여러 단계 밖이면 사이의 서브쿼리가 차례로 넘겨받음), 계획 안에서는 `Expr::OuterParam`. 실행 때 노드에 `SubResult::PerRow`(실행 환경)를 두고, 바깥 행마다 계획을 복사해 파라미터를 상수로 바꿔 실행한다(`exec::eval_correlated`). 플래너가 `컬럼 = 바깥 파라미터`로 인덱스를 고르고 범위는 실행마다 다시 계산한다(`planner::bind_index_bounds`). EXPLAIN은 `SubPlan n`과 `$outerN`, ANALYZE는 실행을 합산하고 `loops=n`. 바깥 컬럼을 읽는 CTE는 정의된 깊이에서만 참조(0A000). 테스트 `correlated_subqueries`, `correlated_subqueries_in_dml`, `correlated_subqueries_use_indexes_and_show_sub_plans`.
+   단위 4(완료): UNION [ALL](공통 타입, 타입 없는 리터럴은 다른 쪽 타입, 결과 ORDER BY는 이름·위치만; `Plan::Append`, UNION ALL의 각 가지로 조건 밀어 넣기)과 WITH RECURSIVE(`Plan::RecursiveUnion`, `Plan::WorkTable`; 요청받는 만큼 회차를 돌려 LIMIT이 끝없는 재귀를 멈춤, UNION은 이미 낸 행을 버림; 재귀 참조는 재귀 항에서 한 번, 식 서브쿼리 밖, 아니면 42P19; 재귀 항이 타입을 넓히면 42804). INTERSECT/EXCEPT는 0A000. 테스트 `union_and_union_all`, `recursive_common_table_expressions`, `explain_recursive_union`.
+   남은 한계(DESIGN r35): 상관 서브쿼리의 semi-join 변환·결과 캐시 없음(바깥 행마다 계획 복사와 실행), 상관 서브쿼리 안의 서브쿼리는 ANALYZE에서 시간 없음, 집계 안의 바깥 컬럼만 읽는 집계는 안쪽 질의의 것(PG와 다름), 재귀 참조의 외부 조인·집계 검사 없음.
+   다음 추천: COPY(대량 적재, pg_dump/psql \copy 호환), 이어서 SSL, savepoint, pg_rewind.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 
@@ -106,7 +112,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 2. TPC-B 동시성 프로파일링(1) — perf로 잠금 대기 확인. 결과에 따라 lock manager 분할이 3보다 앞설 수 있음.
 3. 페이지 접근 시 pruning(갱신 시 pruning으로 완료, 2026-12-16), 이어서 HOT 갱신(완료, 2026-12-16).
 4. (완료, 2026-12-15) 문서: 26~30번 DESIGN r34 반영, CLAUDE.md 현재 단계 갱신.
-5. 그 뒤 후보: COPY, 서브쿼리/CTE/EXPLAIN, savepoint, SSL, pg_rewind.
+5. 그 뒤 후보: COPY, 서브쿼리/CTE/EXPLAIN(완료, 2026-12-16, DESIGN r35), savepoint, SSL, pg_rewind.
 
 상용 DB와 비교한 장단점과 강점은 docs/BENCHMARK.md 끝 "상용 DB와 비교: 강점과 약점".
 

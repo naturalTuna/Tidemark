@@ -227,9 +227,29 @@ fn push(plan: Plan, mut preds: Vec<Expr>) -> Plan {
             },
             preds,
         ),
-        leaf @ (Plan::Values { .. } | Plan::IndexScan { .. } | Plan::HashJoin { .. }) => {
-            filtered(leaf, preds)
-        }
+        // Each branch of UNION ALL gets the predicates.
+        Plan::Append { inputs } => Plan::Append {
+            inputs: inputs.into_iter().map(|i| push(i, preds.clone())).collect(),
+        },
+        // Not into a recursive union: the step reads the rows it produced.
+        Plan::RecursiveUnion {
+            base,
+            step,
+            id,
+            distinct,
+        } => filtered(
+            Plan::RecursiveUnion {
+                base: Box::new(push(*base, Vec::new())),
+                step: Box::new(push(*step, Vec::new())),
+                id,
+                distinct,
+            },
+            preds,
+        ),
+        leaf @ (Plan::Values { .. }
+        | Plan::IndexScan { .. }
+        | Plan::HashJoin { .. }
+        | Plan::WorkTable { .. }) => filtered(leaf, preds),
     }
 }
 
@@ -349,7 +369,24 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             limit,
             offset,
         },
-        leaf @ (Plan::IndexScan { .. } | Plan::Values { .. }) => leaf,
+        Plan::Append { inputs } => Plan::Append {
+            inputs: inputs
+                .into_iter()
+                .map(|i| physical(i, indexes))
+                .collect::<Result<_>>()?,
+        },
+        Plan::RecursiveUnion {
+            base,
+            step,
+            id,
+            distinct,
+        } => Plan::RecursiveUnion {
+            base: boxed(*base, indexes)?,
+            step: boxed(*step, indexes)?,
+            id,
+            distinct,
+        },
+        leaf @ (Plan::IndexScan { .. } | Plan::Values { .. } | Plan::WorkTable { .. }) => leaf,
     })
 }
 
@@ -371,11 +408,24 @@ fn equi_key(p: &Expr, lw: usize) -> Option<(Expr, Expr)> {
     }
 }
 
-/// A condition `column op constant` usable as an index bound.
+/// A condition `column op constant` usable as an index bound. In a
+/// correlated subquery the other side may be an outer parameter, whose
+/// value is known only when the subquery runs (`value` is `None`): the
+/// index is chosen with it, and the bounds are set for each run
+/// ([`bind_index_bounds`]).
 struct Cond {
     col: usize,
     op: BinOp,
-    value: Value,
+    value: Option<Value>,
+}
+
+/// Whether `e` is an outer parameter (or a cast of one).
+fn outer_param(e: &Expr) -> bool {
+    match e {
+        Expr::OuterParam(_) => true,
+        Expr::Cast { arg, .. } => matches!(**arg, Expr::OuterParam(_)),
+        _ => false,
+    }
 }
 
 fn index_cond(p: &Expr) -> Option<Cond> {
@@ -392,12 +442,22 @@ fn index_cond(p: &Expr) -> Option<Cond> {
         (Expr::Column(c), Expr::Const(v)) if !v.is_null() => Some(Cond {
             col: *c,
             op: *op,
-            value: v.clone(),
+            value: Some(v.clone()),
         }),
         (Expr::Const(v), Expr::Column(c)) if !v.is_null() => Some(Cond {
             col: *c,
             op: op.commute(),
-            value: v.clone(),
+            value: Some(v.clone()),
+        }),
+        (Expr::Column(c), p) if outer_param(p) => Some(Cond {
+            col: *c,
+            op: *op,
+            value: None,
+        }),
+        (p, Expr::Column(c)) if outer_param(p) => Some(Cond {
+            col: *c,
+            op: op.commute(),
+            value: None,
         }),
         _ => None,
     }
@@ -475,29 +535,49 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
         let cols: Vec<usize> = idx.columns.iter().map(|&c| usize::from(c) - 1).collect();
         let mut types = Vec::new();
         let mut values = Vec::new();
+        // Whether every bound value is known now.
+        let mut known = true;
         for &c in &cols {
-            let Some(eq) = conds.iter().find(|k| k.col == c && k.op == BinOp::Eq) else {
+            // A known value first: it can bound the scan.
+            let Some(eq) = conds
+                .iter()
+                .filter(|k| k.col == c && k.op == BinOp::Eq)
+                .max_by_key(|k| k.value.is_some())
+            else {
                 break;
             };
             types.push(key_type(table.columns[c].ty));
-            values.push(eq.value.clone());
+            match &eq.value {
+                Some(v) => values.push(v.clone()),
+                None => known = false,
+            }
         }
-        let eqs = values.len();
-        let Some(prefix) = encode(&types, &values) else {
-            continue;
-        };
-        let (mut lower, mut upper) = if eqs > 0 {
-            (Bound::Included(prefix.clone()), successor(&prefix))
+        let eqs = types.len();
+        let prefix = if known {
+            let Some(prefix) = encode(&types, &values) else {
+                continue;
+            };
+            Some(prefix)
         } else {
-            (Bound::Unbounded, Bound::Unbounded)
+            None
+        };
+        // Bounds to set when the subquery runs: a full scan of the index
+        // until then (the filter rechecks every row).
+        let (mut lower, mut upper) = match &prefix {
+            Some(p) if eqs > 0 => (Bound::Included(p.clone()), successor(p)),
+            _ => (Bound::Unbounded, Bound::Unbounded),
         };
         let mut ranged = false;
         if let Some(&next) = cols.get(eqs) {
             let mut t = types.clone();
             t.push(key_type(table.columns[next].ty));
             for k in conds.iter().filter(|k| k.col == next && k.op != BinOp::Eq) {
+                let (Some(value), true) = (&k.value, known) else {
+                    ranged = true;
+                    continue;
+                };
                 let mut v = values.clone();
-                v.push(k.value.clone());
+                v.push(value.clone());
                 let Some(key) = encode(&t, &v) else {
                     continue;
                 };
@@ -519,6 +599,28 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
         }
     }
     best.map(|(_, c)| c)
+}
+
+/// Sets the key bounds of the index scans in `plan` (not in its
+/// subqueries) from their filters: in a correlated subquery's plan, once
+/// the outer parameters are replaced by this run's values. A scan whose
+/// filter gives no bound (a NULL value) keeps scanning the whole index.
+pub fn bind_index_bounds(plan: &mut Plan) {
+    if let Plan::IndexScan {
+        table,
+        index,
+        lower,
+        upper,
+        filter: Some(f),
+    } = plan
+        && let Some((_, l, u)) = choose_index(table, std::slice::from_ref(index), f)
+    {
+        *lower = l;
+        *upper = u;
+    }
+    for i in plan.inputs_mut() {
+        bind_index_bounds(i);
+    }
 }
 
 /// The smallest key greater than every key starting with `key` (as an

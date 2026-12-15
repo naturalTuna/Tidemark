@@ -4,6 +4,13 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r35 (2026-12-16)
+  - [추가] [갱신 시 pruning과 HOT] (31단계): 새 버전이 들어가지 않는 페이지를 갱신 중에 prune(PRUNABLE 페이지 flag, line pointer 256개 상한), 인덱스 키가 안 바뀌고 같은 페이지에 들어가는 갱신의 heap-only 튜플, redirect line pointer, HOT 체인 위의 CREATE INDEX와 키 재검사, n_tup_hot_upd. PRUNE 레코드 형식 변경. PG와 비교. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [추가] 대기 이벤트 누적 뷰 tm_wait_events (32단계, Oracle v$system_event 방식). [Vacuum]의 통계 항목 옆.
+  - [추가] [EXPLAIN] (33단계): PG 텍스트 형식, 비용·행 추정 없음, EXPLAIN ANALYZE의 노드별 실제 시간과 행. (docs/notes.md에서 이동)
+  - [추가] [서브쿼리와 CTE] (34단계): FROM 서브쿼리, 비재귀·재귀 WITH, 식 안의 비상관(InitPlan)·상관(SubPlan) 서브쿼리, UNION [ALL]. (docs/notes.md에서 이동)
+  - [수정] [SQL 실행]의 "서브쿼리, 윈도 함수, CTE는 이후로 미룬다"(r11)를 윈도 함수만 남기고 위 항목으로 대체.
+  - [추가] tasks에 31~34번.
 - r34 (2026-12-15)
   - [추가] [카탈로그 조회 뷰] (26단계): 자체 접두사 tm_의 조회 시 계산 뷰 tm_tables/tm_columns/tm_indexes/tm_constraints/tm_users, 뷰 이름 예약, SHOW TABLES·DESCRIBE·SHOW COLUMNS. MySQL·Oracle·PG와 비교. (구현 중 추천대로 정함, docs/notes.md에서 이동)
   - [추가] [문장 취소와 statement_timeout] (27단계): 세션별 Interrupt(취소 플래그 + 문장 마감 시각), 안전 지점 폴링, 57014, CancelRequest 비밀 키, pg_cancel_backend, 동기 복제 커밋 대기의 취소, pg_sleep. (docs/notes.md에서 이동)
@@ -441,7 +448,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 
 [SQL 실행]
 - 9단계 범위: CREATE/DROP TABLE·INDEX, INSERT(VALUES, SELECT), SELECT(WHERE, INNER/LEFT JOIN, GROUP BY, 집계 count/sum/avg/min/max, HAVING, ORDER BY, LIMIT/OFFSET, DISTINCT), UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK와 격리 수준 지정.
-  서브쿼리, 윈도 함수, CTE는 이후로 미룬다.
+  윈도 함수는 이후로 미룬다. 서브쿼리·CTE·UNION은 [서브쿼리와 CTE](r35), EXPLAIN은 [EXPLAIN](r35).
 - 플래너는 비용 기반 플래너(ANALYZE 포함, 단계 미정) 전까지 규칙 기반이다 (r14: 12단계에서 플래너 통계를 수집하지 않는다): WHERE에 인덱스 선두 컬럼의 등호·범위 조건이 있으면 index scan, 등호 조인은 hash join, 나머지는 nested loop. 인덱스 조건으로 고른 행도 WHERE 전체로 다시 검사한다.
 - hash join, 집계, 정렬, DISTINCT는 메모리 안에서만 처리한다 (work_mem 초과 시 디스크 spill 없음).
 - 타입 규칙은 PG를 따른다: 정수 리터럴은 int4(넘치면 int8), 문자열 리터럴은 문맥 타입으로 변환되는 unknown, 정수 나눗셈은 정수, 정수 overflow와 0 나누기는 오류, NULL은 3값 논리.
@@ -452,6 +459,25 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 세션은 문장마다 자동 커밋하고, BEGIN 이후에는 명시적 트랜잭션이다. 트랜잭션 안에서 오류가 나면 ROLLBACK 전까지 모든 문장을 25P02로 거부한다 (PG와 동일). COMMIT은 이때 ROLLBACK으로 처리한다.
 - 문장은 참조하는 테이블을 카탈로그에서 찾은 뒤 lock을 잡고(SELECT는 AccessShare, DML은 RowExclusive), lock 후 다시 조회해 바뀌었으면 바인딩을 다시 한다.
 - RC의 UPDATE/DELETE는 대상 테이블 하나에 대해 EvalPlanQual을 한다: 최신 버전을 가져와 WHERE를 재평가하고, 통과하면 새 값을 다시 계산해 갱신한다.
+
+[EXPLAIN] (r35, 33단계)
+- `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`는 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(태그 EXPLAIN). 바인딩은 실행할 때와 같은 lock을 잡고 DML은 실행하지 않는다. prepared 문장(실행마다의 파라미터 값)과 reader 노드에서도 동작한다.
+- 형식은 PG 텍스트 형식(노드, 들여 쓴 세부, `->` 입력)이고 비용·행 추정은 없다: 통계 없는 규칙 기반 플래너라 계획은 규칙으로 정해진다(EXPLAIN은 왜 이겼는지가 아니라 어떤 규칙이 적용됐는지를 보인다). PG·Oracle은 추정 비용과 행을 보인다.
+- 자체 표기: 프로젝션은 노드가 아니다(PG와 같음). Limit은 Count/Offset, 시스템 뷰와 VALUES는 `Values Scan`(Rows: n), hash join은 입력 둘을 바로 보인다(Hash 노드 없음, 오른쪽이 build). `Index Cond`는 플래너 규칙(`planner::index_quals`)으로 필터에서 다시 계산하고 나머지는 `Filter`. 테이블이 둘 이상이면 컬럼을 테이블 이름으로 한정한다(별칭은 계획에 남지 않는다).
+- EXPLAIN ANALYZE는 문장을 실행하고(DML도, PG와 같음) 노드마다 `(actual time=첫 행..전체 rows=n)`, 요청받지 못한 노드는 `(never executed)`, 끝에 `Execution Time`. 모든 연산자를 타이머로 감싼다(`exec::Instrument`, 노드 주소로 찾음; 시간은 입력 포함). 여러 번 실행되는 노드(상관 서브쿼리, 재귀 CTE의 재귀 항)는 실행을 합산하고 `loops=n`을 붙인다(PG는 실행당 평균). DML 노드의 rows는 바뀐 행 수(PG는 RETURNING 없으면 0). 계획 시간과 BUFFERS는 없다.
+- VERBOSE, FORMAT, BUFFERS와 옵션 목록은 0A000.
+
+[서브쿼리와 CTE] (r35, 34단계; PG의 subquery pull-up·InitPlan·SubPlan, Oracle의 unnesting과 비교)
+- FROM의 서브쿼리는 자기 계획으로 바인딩하고 별칭(컬럼 별칭 포함)의 scope가 된다. 별칭 없음 허용(PG 16+). LATERAL, 컬럼 정의 목록은 0A000.
+- WITH: CTE마다 WITH 위치에서 한 번 바인딩해(참조 안 된 CTE의 오류와 lock도 PG처럼) 참조마다 계획을 복사한다(항상 inline). MATERIALIZED/NOT MATERIALIZED는 받고 무시한다. PG 12+는 부작용 없고 한 번 참조되는 CTE만 inline하고, Oracle은 휴리스틱(`MATERIALIZE`/`INLINE` 힌트)이다. 휘발성 함수가 없고 문장 스냅샷이 하나라 inline도 같은 행을 내며, 비용은 참조마다 다시 실행하는 것이다. 데이터 변경 CTE는 0A000.
+- 플래너는 프로젝션 위의 조건을 입력 위의 식으로 바꿔(컬럼을 프로젝션 식으로 치환) 밀어 넣고 Sort와 UNION ALL의 각 가지를 통과시킨다. Aggregate, Distinct, Limit, 재귀 union에서 멈춘다. PG는 서브쿼리를 끌어올려 대부분 없앤다.
+- 식 안의 서브쿼리: 스칼라(행 없으면 NULL, 두 행이면 21000), EXISTS, `x [NOT] IN (SELECT ...)`(공통 타입, 3값 논리). `Expr::SubPlan`으로 바인딩한다.
+  - 비상관(PG InitPlan): 실행마다 본 계획 전에 한 번 돌려 결과를 노드에 제자리 저장한다(IN은 해시 집합). PG와 달리 쓰이지 않아도 먼저 실행되고(오류도 남), 그 값으로 index scan을 못 한다.
+  - 상관(PG SubPlan): 바깥 컬럼을 참조하면 그 서브쿼리의 파라미터가 되고(사이의 서브쿼리는 차례로 넘겨받는다, PG의 PARAM_EXEC), 계획 안에서는 `Expr::OuterParam`이다. 바깥 행마다 계획을 복사해 파라미터를 상수로 바꾸고 실행한다. 플래너는 `컬럼 = 바깥 파라미터`로도 인덱스를 고르고, 범위는 실행마다 다시 계산한다(PG는 파라미터화된 index scan을 rescan). semi-join 변환, 결과 캐시(PG Memoize, hashed SubPlan)는 없다.
+  - 바깥 컬럼 참조는 GROUP BY 규칙을 따른다(묶이지 않은 컬럼은 42803). 집계 안에서 바깥 컬럼만 읽어도 집계는 안쪽 질의의 것이다(PG는 바깥 질의의 집계로 본다). 바깥 컬럼을 읽는 CTE는 정의된 깊이에서만 참조할 수 있다(0A000).
+  - `= ANY`/`ALL`, 행 값 `(a, b) IN (...)`, CHECK·DEFAULT·LIMIT 안의 서브쿼리는 0A000.
+- UNION [ALL]: 가지마다 공통 타입으로 맞추고(타입 없는 리터럴 `NULL`, `'x'`는 다른 쪽 타입을 따름) 컬럼 이름은 왼쪽 것. `Append`, UNION은 그 위 Distinct. 결과의 ORDER BY는 결과 컬럼 이름이나 위치만(그 밖은 0A000, PG와 같음). INTERSECT/EXCEPT는 0A000.
+- WITH RECURSIVE: 자기를 참조하는 CTE는 `기본 항 UNION [ALL] 재귀 항`이어야 하고 재귀 항에서 한 번만, 식 안의 서브쿼리 밖에서 참조한다(그 밖은 42P19). 결과 타입은 기본 항의 것이다(재귀 항이 넓히면 42804, PG와 같음). 실행(`RecursiveUnion`): 기본 항의 행을 내고, 직전 회차가 낸 행을 work table로 재귀 항을 다시 돌리기를 새 행이 없을 때까지 한다. 행을 요청받는 만큼만 만들어 위의 LIMIT이 끝없는 재귀를 멈춘다(PG와 같음). UNION은 이미 낸 행을 버려 순환을 멈춘다. 재귀 CTE 안의 WITH·ORDER BY·LIMIT은 0A000. PG가 거부하는 외부 조인의 nullable 쪽·집계 안의 재귀 참조는 검사하지 않는다(회차마다 계산된다).
 
 [제약조건]
 - NOT NULL, CHECK, PRIMARY KEY, UNIQUE, FOREIGN KEY.
@@ -494,6 +520,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   테이블 lock은 기다리지 않고 시도해 실패하면 다음 회차로 넘긴다. PG처럼 실행 중에 충돌 lock 요청이 오면 스스로 취소하는 기능은 없다 (DDL이 끝날 때까지 기다린다).
   삽입 기반 autovacuum(PG 13+)은 visibility map·freeze가 없어 두지 않는다. 설정값은 구조체로 받고 13단계에서 서버 설정으로 노출한다.
 - 통계 뷰 pg_stat_user_tables(relid, relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup, last_vacuum, last_autovacuum, vacuum_count, autovacuum_count)는 읽기 전용 가상 relation이다. 시각은 timestamp(UTC)로 낸다 (timestamptz 없음).
+- pg_stat_user_tables.n_tup_hot_upd는 HOT 갱신 수다(n_tup_upd에도 포함, PG와 같음, r35).
+- 대기 이벤트 뷰 tm_wait_events(wait_event_type, wait_event, waits, total_us, max_us; 기동 뒤 누적, r35): Lock relation/transactionid/key(실제로 막힌 요청만), LWLock WALWrite(다른 세션의 WAL 쓰기를 기다림), IO WALSync(자기 WAL 쓰기+fdatasync), IO DataFileRead(버퍼 미스 읽기), IO DataFileWrite(세션이 직접 쓴 dirty victim, 그 앞의 WAL flush 포함). Oracle v$system_event 방식이다. PG는 pg_stat_activity의 현재 대기만 보여 주고 누적은 샘플링에 맡긴다.
 - vacuum은 heap의 죽은 튜플과 인덱스의 죽은 엔트리를 함께 정리하고, 빈 B+Tree 페이지를 삭제한다.
 - 64비트 xid이므로 wraparound 방지용 freeze는 필요 없다. 다만 오래된 CLOG를 잘라내기 위한 커밋 확정 처리는 이후 추가한다.
 - 정리 기준(horizon): 각 트랜잭션이 자기 스냅샷의 xmin을 실행 중 목록에 등록한다 (PG의 MyProc->xmin). horizon = min(등록된 xmin, 실행 중 xid, next_xid).
@@ -505,6 +533,16 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: FSM은 참고 정보라 오래된 값이어도 정합성에 영향이 없다 (PG FSM도 WAL로 엄밀히 보호되지 않는다).
 - B+Tree 페이지 삭제는 부모에 다른 자식이 있고 가장 오른쪽이 아닌 빈 leaf만 대상으로 한다 (부모 downlink 제거 = HALF_DEAD, 형제 링크 연결 = DELETED, right-link 유지).
   삭제된 페이지는 당분간 재사용하지 않는다 (재사용 시점 판단은 이후).
+
+[갱신 시 pruning과 HOT] (r35, 31단계; PG의 heap_page_prune_opt, HOT과 비교)
+- 갱신의 새 버전이 옛 버전의 페이지에 들어가지 않으면 이미 잡은 페이지 lock 아래에서 그 페이지를 prune하고 다시 시도한다(`HeapFile::prune_if_full`). vacuum과 같은 PRUNE 레코드(reader용 충돌 xid 포함). 삽입과 읽기는 prune하지 않는다.
+- 힌트: 페이지 flag `PRUNABLE`(flags의 bit 0). DELETE/UPDATE가 xmax를 찍을 때(redo도) 켜고, 더 죽을 수 있는 버전이 남지 않은 prune이 끈다(지운 것 없이 끄면 hint bit처럼 기록). flag는 힌트라 사본끼리 달라도 된다. PG는 pd_prune_xid(가장 오래된 xmax)로 horizon이 지날 때까지 미룬다.
+- 상한: line pointer가 256개(페이지의 1/8)인 페이지는 갱신 중에 prune하지 않고 다른 페이지로 간다. HOT 없는 버전은 vacuum까지 DEAD line pointer를 남겨, 상한 없이는 한 행이 몰린 페이지를 갱신마다 prune했다. PG의 MaxHeapTuplesPerPage(291)는 모든 삽입을 막고, 이쪽 상한은 prune만 멈춘다.
+- HOT: 테이블의 모든 인덱스 키(인코딩한 키)가 같고 새 버전이 (필요하면 prune 뒤) 같은 페이지에 들어가는 갱신은 heap-only 튜플로 쓰고 인덱스 항목을 넣지 않는다. 옛 버전에 `HOT_UPDATED`(0x0020), 새 버전에 `HEAP_ONLY`(0x0040). 카탈로그 갱신은 HOT을 쓰지 않는다. PG는 인덱스 컬럼의 바이너리 값을 비교한다.
+- line pointer 상태 2는 `Redirect`(저장 공간 없음, off가 대상 슬롯). 체인은 redirect를 지나 ctid를 따라 HOT 갱신된 버전(xmax 유효, abort 아님)에서 다음이 heap-only이고 그 xmin이 앞의 xmax인 동안 이어진다. 인덱스 scan은 보이는 버전과 그 TID를 받고(갱신·삭제가 맞는 버전을 가리킴), RI와 unique 검사는 체인의 모든 버전을 본다.
+- prune은 체인마다 root에서 마지막 DEAD까지(RECENTLY_DEAD는 지나가고 그 밖에서 멈춤) 지운다: root는 다음 버전으로의 redirect(남은 것이 없으면 DEAD), 지운 heap-only 버전과 어느 체인에서도 닿지 않는 DEAD heap-only 버전은 바로 unused. PRUNE 블록 데이터는 `nredirect u16 | ndead u16 | redirect 쌍 | dead 슬롯 | unused 슬롯`이다(형식 변경, 옛 WAL은 재생 안 됨). vacuum은 그대로 DEAD root를 인덱스에서 빼고, redirect는 체인이 사는 동안 남는다.
+- HOT 체인 위의 CREATE INDEX: 체인의 버전들은 새 인덱스 컬럼이 다를 수 있어, 어떤 스냅샷이 아직 볼 수 있는 버전마다 키를 root에 넣는다(키가 같으면 한 번). 읽는 쪽이 도달한 버전의 키를 재검사한다(SQL index scan은 원래 두는 필터와 scan마다의 반환 TID 집합, unique 검사는 버전 자신의 키로만 셈, RI는 키 비교). 낡은 키는 체인이 죽을 때까지 남는다. PG는 체인마다 키 하나를 넣고 옛 스냅샷에서 인덱스를 숨긴다(indcheckxmin): 이쪽은 재검사 비용으로 옛 스냅샷도 인덱스를 쓴다.
+- 없는 것: fillfactor, 읽기 시 prune, PG 16의 요약 인덱스 예외.
 
 [내구성]
 - WAL 기반. fsync 의미(파일 및 디렉토리 fsync)를 정확히 지킨다.
@@ -886,6 +924,10 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 28. 패키징 (정적 바이너리, Makefile의 make / make install; 29단계 뒤 make 기본은 native, r34)
 29. 비교 벤치마크 (같은 하드웨어에서 PG 등과 처리량, 복구 시간, 전환 RTO)
 30. 카탈로그 캐시 + prepared 문장의 계획 재사용 (r34)
+31. 갱신 시 pruning + HOT 갱신 (r35)
+32. 대기 이벤트 누적 뷰 tm_wait_events (r35)
+33. EXPLAIN / EXPLAIN ANALYZE (r35)
+34. 서브쿼리(FROM, 비상관·상관), CTE(WITH, WITH RECURSIVE), UNION [ALL] (r35)
 </tasks>
 
 <rust_guidelines>

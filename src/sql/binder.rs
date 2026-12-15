@@ -1390,9 +1390,19 @@ pub struct Binder<'a> {
     reusable: bool,
     /// The CTEs visible where binding is (innermost WITH last).
     ctes: Vec<BoundCte>,
-    /// The scopes of the queries enclosing the subquery being bound
-    /// (innermost last), to report references to them.
-    outer: Vec<Scope>,
+    /// The queries enclosing the subquery being bound (innermost last).
+    outer: Vec<OuterQuery>,
+    /// Work tables numbered so far (recursive CTEs).
+    work_tables: usize,
+}
+
+/// A query enclosing a subquery being bound.
+struct OuterQuery {
+    scope: Scope,
+    /// The parameters of the subquery directly inside (expressions over
+    /// this query's row): the columns it reads of this query and of those
+    /// outside it, passed down.
+    params: Vec<Expr>,
 }
 
 /// A common table expression, bound where its WITH clause is.
@@ -1400,6 +1410,131 @@ struct BoundCte {
     name: String,
     plan: Plan,
     columns: Vec<OutCol>,
+    /// The subquery depth of the WITH (`Binder::outer`'s length) if the
+    /// CTE reads an enclosing query's columns: its outer parameters are
+    /// those of that depth, so it can be inlined only there.
+    correlated_at: Option<usize>,
+    /// While its recursive term is bound: the CTE as seen from there.
+    self_ref: Option<SelfRef>,
+}
+
+/// A recursive CTE seen from its own recursive term (as the work table).
+struct SelfRef {
+    /// The subquery depth of the recursive term: a reference from an
+    /// expression's subquery is refused (42P19), as in PostgreSQL.
+    depth: usize,
+    refs: usize,
+}
+
+/// How many times `v` names the relation `name` (unqualified).
+fn relation_refs<V: sqlparser::ast::Visit>(v: &V, name: &str) -> usize {
+    let mut n = 0;
+    let _ = ast::visit_relations(v, |r| {
+        if let [ast::ObjectNamePart::Identifier(i)] = r.0.as_slice()
+            && ident(i) == name
+        {
+            n += 1;
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    n
+}
+
+/// Whether a UNION keeps duplicates (ALL).
+fn union_all(op: &ast::SetOperator, q: &ast::SetQuantifier) -> Result<bool> {
+    if !matches!(op, ast::SetOperator::Union) {
+        return Err(SqlError::unsupported(format!("{op}")));
+    }
+    match q {
+        ast::SetQuantifier::All => Ok(true),
+        ast::SetQuantifier::Distinct | ast::SetQuantifier::None => Ok(false),
+        other => Err(SqlError::unsupported(format!("UNION {other}"))),
+    }
+}
+
+/// `plan` with its columns (`cols`) converted to `types`. A column that
+/// was an untyped literal (`untyped`, bound as text) takes any type, as an
+/// unknown-type literal does in PostgreSQL.
+fn cast_columns(plan: Plan, cols: &[OutCol], untyped: &[bool], types: &[DataType]) -> Result<Plan> {
+    if cols.iter().zip(types).all(|(c, t)| c.ty == *t) {
+        return Ok(plan);
+    }
+    let exprs = cols
+        .iter()
+        .zip(types)
+        .enumerate()
+        .map(|(i, (c, t))| {
+            let mode = if untyped.get(i).copied().unwrap_or(false) {
+                Coercion::Explicit
+            } else {
+                Coercion::Implicit
+            };
+            coerce(BExpr::known(Expr::Column(i), c.ty), *t, mode)
+        })
+        .collect::<Result<_>>()?;
+    Ok(Plan::Project {
+        input: Box::new(plan),
+        exprs,
+    })
+}
+
+/// Which output columns of a set operation's side are untyped literals
+/// (a string or NULL in every row); all false when not known.
+fn untyped_columns(e: &ast::SetExpr, width: usize) -> Vec<bool> {
+    fn untyped(e: &ast::Expr) -> bool {
+        match e {
+            ast::Expr::Value(v) => matches!(
+                v.value,
+                ast::Value::Null | ast::Value::SingleQuotedString(_)
+            ),
+            ast::Expr::Nested(e) => untyped(e),
+            _ => false,
+        }
+    }
+    let found = match e {
+        ast::SetExpr::Select(s) => s
+            .projection
+            .iter()
+            .map(|p| match p {
+                ast::SelectItem::UnnamedExpr(e)
+                | ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(untyped(e)),
+                _ => None,
+            })
+            .collect::<Option<Vec<bool>>>(),
+        ast::SetExpr::Values(v) => Some(
+            (0..width)
+                .map(|c| v.rows.iter().all(|r| r.get(c).is_some_and(untyped)))
+                .collect(),
+        ),
+        ast::SetExpr::Query(q) => Some(untyped_columns(&q.body, width)),
+        _ => None,
+    };
+    match found {
+        Some(v) if v.len() == width => v,
+        _ => vec![false; width],
+    }
+}
+
+fn same_width(l: &[OutCol], r: &[OutCol]) -> Result<()> {
+    if l.len() != r.len() {
+        return Err(err(
+            code::SYNTAX_ERROR,
+            "each UNION query must have the same number of columns",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `plan` (not counting its subqueries' plans) reads an outer
+/// parameter.
+fn reads_outer(plan: &Plan) -> bool {
+    let mut plan = plan.clone();
+    let mut found = false;
+    let _ = plan.for_each_expr(&mut |e| {
+        e.walk(&mut |x| found |= matches!(x, Expr::OuterParam(_)));
+        Ok(())
+    });
+    found
 }
 
 /// What a statement may see of its session and database.
@@ -1432,6 +1567,7 @@ impl<'a> Binder<'a> {
             reusable: true,
             ctes: Vec::new(),
             outer: Vec::new(),
+            work_tables: 0,
         }
     }
 
@@ -1710,8 +1846,35 @@ impl<'a> Binder<'a> {
                 ..
             } if with_hints.is_empty() => {
                 if let [ast::ObjectNamePart::Identifier(i)] = name.0.as_slice()
-                    && let Some(cte) = self.ctes.iter().rev().find(|c| c.name == ident(i))
+                    && let Some(pos) = self.ctes.iter().rposition(|c| c.name == ident(i))
                 {
+                    let depth = self.outer.len();
+                    let cte = &mut self.ctes[pos];
+                    if let Some(r) = &mut cte.self_ref {
+                        let recursion = |what: &str| {
+                            err(
+                                code::INVALID_RECURSION,
+                                format!(
+                                    "recursive reference to query \"{}\" must not appear {what}",
+                                    cte.name
+                                ),
+                            )
+                        };
+                        if r.depth != depth {
+                            return Err(recursion("within a subquery"));
+                        }
+                        r.refs += 1;
+                        if r.refs > 1 {
+                            return Err(recursion("more than once"));
+                        }
+                    }
+                    let cte = &self.ctes[pos];
+                    if cte.correlated_at.is_some_and(|d| d != depth) {
+                        return Err(SqlError::unsupported(format!(
+                            "a reference to WITH query \"{}\" from a subquery, when it reads an outer query's columns",
+                            cte.name
+                        )));
+                    }
                     // Inlined: every reference runs the CTE's query.
                     let (plan, columns) = (cte.plan.clone(), cte.columns.clone());
                     return derived(&cte.name.clone(), alias.as_ref(), plan, &columns);
@@ -1762,11 +1925,9 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Binds a WITH clause: each CTE sees the ones before it.
+    /// Binds a WITH clause: each CTE sees the ones before it (with
+    /// RECURSIVE, also itself).
     fn bind_with(&mut self, w: &ast::With) -> Result<()> {
-        if w.recursive {
-            return Err(SqlError::unsupported("WITH RECURSIVE"));
-        }
         let first = self.ctes.len();
         for c in &w.cte_tables {
             if c.from.is_some() {
@@ -1781,22 +1942,229 @@ impl<'a> Binder<'a> {
             }
             // Bound once here so that errors in an unreferenced CTE are
             // still reported, as in PostgreSQL; references copy the plan.
-            let (plan, mut columns) = self.bind_query(&c.query)?;
-            let (_, names) = aliased(
-                &name,
-                columns.iter().map(|c| c.name.clone()).collect(),
-                Some(&c.alias),
-            )?;
-            for (col, n) in columns.iter_mut().zip(names) {
-                col.name = n;
-            }
+            let (plan, columns) = if w.recursive && relation_refs(&*c.query, &name) > 0 {
+                self.bind_recursive_cte(&name, c)?
+            } else {
+                let (plan, mut columns) = self.bind_query(&c.query)?;
+                rename_columns(&name, &mut columns, &c.alias)?;
+                (plan, columns)
+            };
+            let correlated_at = reads_outer(&plan).then_some(self.outer.len());
             self.ctes.push(BoundCte {
                 name,
                 plan,
                 columns,
+                correlated_at,
+                self_ref: None,
             });
         }
         Ok(())
+    }
+
+    /// Binds a CTE that reads itself: `base UNION [ALL] step`, where the
+    /// step reads the CTE once, as the rows of the previous round. The
+    /// result has the base's column types (PostgreSQL's rule).
+    fn bind_recursive_cte(&mut self, name: &str, c: &ast::Cte) -> Result<(Plan, Vec<OutCol>)> {
+        let q = &c.query;
+        if q.with.is_some()
+            || q.order_by.is_some()
+            || q.limit_clause.is_some()
+            || q.fetch.is_some()
+            || !q.locks.is_empty()
+        {
+            return Err(SqlError::unsupported(format!(
+                "WITH, ORDER BY or LIMIT in recursive query \"{name}\""
+            )));
+        }
+        let ast::SetExpr::SetOperation {
+            left,
+            op: op @ ast::SetOperator::Union,
+            set_quantifier,
+            right,
+        } = q.body.as_ref()
+        else {
+            return Err(err(
+                code::INVALID_RECURSION,
+                format!(
+                    "recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term"
+                ),
+            ));
+        };
+        let all = union_all(op, set_quantifier)?;
+        if relation_refs(&**left, name) > 0 {
+            return Err(err(
+                code::INVALID_RECURSION,
+                format!(
+                    "recursive reference to query \"{name}\" must not appear within its non-recursive term"
+                ),
+            ));
+        }
+        let (base, mut columns) = self.bind_set_expr(left)?;
+        rename_columns(name, &mut columns, &c.alias)?;
+        let id = self.work_tables;
+        self.work_tables += 1;
+        let mark = self.ctes.len();
+        self.ctes.push(BoundCte {
+            name: name.to_owned(),
+            plan: Plan::WorkTable {
+                id,
+                name: name.to_owned(),
+                columns: columns.iter().map(|c| c.name.clone()).collect(),
+                rows: None,
+            },
+            columns: columns.clone(),
+            correlated_at: None,
+            self_ref: Some(SelfRef {
+                depth: self.outer.len(),
+                refs: 0,
+            }),
+        });
+        let r = self.bind_set_expr(right);
+        let refs = self
+            .ctes
+            .get(mark)
+            .and_then(|c| c.self_ref.as_ref())
+            .map_or(0, |r| r.refs);
+        self.ctes.truncate(mark);
+        let (step, step_cols) = r?;
+        same_width(&columns, &step_cols)?;
+        let types: Vec<DataType> = columns.iter().map(|c| c.ty).collect();
+        for (i, (b, s)) in columns.iter().zip(&step_cols).enumerate() {
+            let overall = known(&common_type(
+                &[&Ty::Known(b.ty), &Ty::Known(s.ty)],
+                "UNION",
+            )?)?;
+            if overall != b.ty {
+                return Err(err(
+                    code::DATATYPE_MISMATCH,
+                    format!(
+                        "recursive query \"{name}\" column {} has type {} in non-recursive term but type {overall} overall",
+                        i + 1,
+                        b.ty
+                    ),
+                ));
+            }
+        }
+        let step = cast_columns(step, &step_cols, &[], &types)?;
+        if refs == 0 {
+            // Not recursive after all (the name was shadowed).
+            let plan = Plan::Append {
+                inputs: vec![base, step],
+            };
+            return Ok((distinct_unless(all, plan), columns));
+        }
+        Ok((
+            Plan::RecursiveUnion {
+                base: Box::new(base),
+                step: Box::new(step),
+                id,
+                distinct: !all,
+            },
+            columns,
+        ))
+    }
+
+    /// Binds one side of a set operation (no ORDER BY of its own).
+    fn bind_set_expr(&mut self, e: &ast::SetExpr) -> Result<(Plan, Vec<OutCol>)> {
+        match e {
+            ast::SetExpr::Select(s) => self.bind_select(s, &[]),
+            ast::SetExpr::Values(v) => self.bind_values(v),
+            ast::SetExpr::Query(q) => self.bind_query(q),
+            ast::SetExpr::SetOperation {
+                left,
+                op,
+                set_quantifier,
+                right,
+            } => {
+                let all = union_all(op, set_quantifier)?;
+                let (lp, lc) = self.bind_set_expr(left)?;
+                let (rp, rc) = self.bind_set_expr(right)?;
+                same_width(&lc, &rc)?;
+                let lu = untyped_columns(left, lc.len());
+                let ru = untyped_columns(right, rc.len());
+                let ty = |c: &OutCol, untyped: bool| {
+                    if untyped {
+                        Ty::Unknown
+                    } else {
+                        Ty::Known(c.ty)
+                    }
+                };
+                let mut types = Vec::new();
+                for (i, (l, r)) in lc.iter().zip(&rc).enumerate() {
+                    types.push(known(&common_type(
+                        &[&ty(l, lu[i]), &ty(r, ru[i])],
+                        "UNION",
+                    )?)?);
+                }
+                let columns = lc
+                    .iter()
+                    .zip(&types)
+                    .map(|(c, t)| OutCol {
+                        name: c.name.clone(),
+                        ty: *t,
+                    })
+                    .collect();
+                let plan = Plan::Append {
+                    inputs: vec![
+                        cast_columns(lp, &lc, &lu, &types)?,
+                        cast_columns(rp, &rc, &ru, &types)?,
+                    ],
+                };
+                Ok((distinct_unless(all, plan), columns))
+            }
+            other => Err(SqlError::unsupported(format!("query {other}"))),
+        }
+    }
+
+    /// ORDER BY over a UNION: by output column name or position only.
+    fn order_set_result(
+        &mut self,
+        plan: Plan,
+        columns: &[OutCol],
+        order: &[ast::OrderByExpr],
+    ) -> Result<Plan> {
+        if order.is_empty() {
+            return Ok(plan);
+        }
+        let mut keys = Vec::new();
+        for o in order {
+            if o.with_fill.is_some() {
+                return Err(SqlError::unsupported("WITH FILL"));
+            }
+            let desc = match o.options.sort {
+                None | Some(ast::OrderBySort::Asc) => false,
+                Some(ast::OrderBySort::Desc) => true,
+                Some(ast::OrderBySort::Using(_)) => {
+                    return Err(SqlError::unsupported("ORDER BY USING"));
+                }
+            };
+            let nulls_first = o.options.nulls_first.unwrap_or(desc);
+            let col = match &o.expr {
+                ast::Expr::Value(v) => match &v.value {
+                    ast::Value::Number(n, _) => ordinal(n, columns.len(), "ORDER BY")?,
+                    _ => return Err(set_order_error()),
+                },
+                ast::Expr::Identifier(i) => {
+                    let name = ident(i);
+                    columns.iter().position(|c| c.name == name).ok_or_else(|| {
+                        err(
+                            code::UNDEFINED_COLUMN,
+                            format!("column \"{name}\" does not exist"),
+                        )
+                    })?
+                }
+                _ => return Err(set_order_error()),
+            };
+            keys.push(SortKey {
+                expr: Expr::Column(col),
+                desc,
+                nulls_first,
+            });
+        }
+        Ok(Plan::Sort {
+            input: Box::new(plan),
+            keys,
+        })
     }
 
     // ---- SELECT ----
@@ -1837,6 +2205,10 @@ impl<'a> Binder<'a> {
                 self.bind_values(v)?
             }
             ast::SetExpr::Query(inner) if order.is_empty() => self.bind_query(inner)?,
+            body @ ast::SetExpr::SetOperation { .. } => {
+                let (plan, columns) = self.bind_set_expr(body)?;
+                (self.order_set_result(plan, &columns, order)?, columns)
+            }
             other => return Err(SqlError::unsupported(format!("query {other}"))),
         };
         if limit.is_some() || offset > 0 {
@@ -2645,7 +3017,7 @@ impl<'a> Binder<'a> {
         to_bool(b, &what)
     }
 
-    fn resolve_column(&self, parts: &[String], scope: &Scope) -> Result<BExpr> {
+    fn resolve_column(&mut self, parts: &[String], scope: &Scope) -> Result<BExpr> {
         let (table, name) = match parts {
             [n] => (None, n),
             [t, n] => (Some(t), n),
@@ -2656,54 +3028,50 @@ impl<'a> Binder<'a> {
                 )));
             }
         };
-        let outer_ref = || {
-            self.outer.iter().any(|s| {
-                s.cols
-                    .iter()
-                    .any(|c| &c.name == name && table.is_none_or(|t| &c.table == t))
-            })
-        };
-        let correlated = || SqlError::unsupported("a correlated subquery");
-        if let Some(t) = table
-            && !scope.cols.iter().any(|c| &c.table == t)
-        {
-            if outer_ref() {
-                return Err(correlated());
+        let full = parts.join(".");
+        if let Some(i) = find_column(scope, table, name, &full)? {
+            return Ok(BExpr::known(Expr::Column(i), scope.cols[i].ty));
+        }
+        // An enclosing query's column (innermost first): the subqueries in
+        // between each get it as a parameter (PostgreSQL's PARAM_EXEC).
+        for level in (0..self.outer.len()).rev() {
+            let outer = &self.outer[level].scope;
+            if let Some(i) = find_column(outer, table, name, &full)? {
+                let ty = outer.cols[i].ty;
+                let mut e = Expr::Column(i);
+                for q in &mut self.outer[level..] {
+                    let k = match q.params.iter().position(|p| *p == e) {
+                        Some(k) => k,
+                        None => {
+                            q.params.push(e);
+                            q.params.len() - 1
+                        }
+                    };
+                    e = Expr::OuterParam(k);
+                }
+                return Ok(BExpr::known(e, ty));
             }
-            return Err(err(
+        }
+        Err(match table {
+            Some(t) if !scope.cols.iter().any(|c| &c.table == t) => err(
                 code::UNDEFINED_TABLE,
                 format!("missing FROM-clause entry for table \"{t}\""),
-            ));
-        }
-        let hits: Vec<usize> = scope
-            .cols
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| &c.name == name && table.is_none_or(|t| &c.table == t))
-            .map(|(i, _)| i)
-            .collect();
-        let full = parts.join(".");
-        match hits.as_slice() {
-            [i] => Ok(BExpr::known(Expr::Column(*i), scope.cols[*i].ty)),
-            [] if outer_ref() => Err(correlated()),
-            [] => Err(err(
+            ),
+            _ => err(
                 code::UNDEFINED_COLUMN,
                 format!("column \"{full}\" does not exist"),
-            )),
-            _ => Err(err(
-                code::AMBIGUOUS_COLUMN,
-                format!("column reference \"{full}\" is ambiguous"),
-            )),
-        }
+            ),
+        })
     }
 
-    /// Binds a subquery in an expression over `scope`.
+    /// Binds a subquery in an expression over `scope`: its plan, columns
+    /// and parameters (the expressions over `scope`'s row it reads).
     fn bind_subquery(
         &mut self,
         q: &ast::Query,
         scope: &Scope,
         clause: Clause,
-    ) -> Result<(Plan, Vec<OutCol>)> {
+    ) -> Result<(Plan, Vec<OutCol>, Vec<Expr>)> {
         if matches!(clause, Clause::Check | Clause::Default | Clause::Limit) {
             return Err(SqlError::unsupported(format!(
                 "a subquery in {}",
@@ -2712,12 +3080,16 @@ impl<'a> Binder<'a> {
         }
         let aggs = std::mem::take(&mut self.aggs);
         let in_agg = std::mem::replace(&mut self.in_agg, false);
-        self.outer.push(scope.clone());
+        self.outer.push(OuterQuery {
+            scope: scope.clone(),
+            params: Vec::new(),
+        });
         let r = self.bind_query(q);
-        self.outer.pop();
+        let params = self.outer.pop().map(|o| o.params).unwrap_or_default();
         self.aggs = aggs;
         self.in_agg = in_agg;
-        r
+        let (plan, columns) = r?;
+        Ok((plan, columns, params))
     }
 
     /// Binds a subquery that must return one column: its plan and type.
@@ -2726,10 +3098,10 @@ impl<'a> Binder<'a> {
         q: &ast::Query,
         scope: &Scope,
         clause: Clause,
-    ) -> Result<(Plan, DataType)> {
-        let (plan, columns) = self.bind_subquery(q, scope, clause)?;
+    ) -> Result<(Plan, DataType, Vec<Expr>)> {
+        let (plan, columns, params) = self.bind_subquery(q, scope, clause)?;
         match columns.as_slice() {
-            [c] => Ok((plan, c.ty)),
+            [c] => Ok((plan, c.ty, params)),
             _ => Err(err(
                 code::SYNTAX_ERROR,
                 "subquery must return only one column",
@@ -2739,10 +3111,11 @@ impl<'a> Binder<'a> {
 
     fn bind_expr(&mut self, e: &ast::Expr, scope: &Scope, clause: Clause) -> Result<BExpr> {
         use ast::Expr as E;
-        let sub = |plan: Plan, kind: SubKind| {
+        let sub = |plan: Plan, kind: SubKind, params: Vec<Expr>| {
             Expr::SubPlan(Box::new(SubPlan {
                 plan,
                 kind,
+                params,
                 result: None,
             }))
         };
@@ -2751,12 +3124,15 @@ impl<'a> Binder<'a> {
         };
         Ok(match e {
             E::Subquery(q) => {
-                let (plan, ty) = self.bind_column_subquery(q, scope, clause)?;
-                BExpr::known(sub(plan, SubKind::Scalar), ty)
+                let (plan, ty, params) = self.bind_column_subquery(q, scope, clause)?;
+                BExpr::known(sub(plan, SubKind::Scalar, params), ty)
             }
             E::Exists { subquery, negated } => {
-                let (plan, _) = self.bind_subquery(subquery, scope, clause)?;
-                BExpr::known(not_if(*negated, sub(plan, SubKind::Exists)), DataType::Bool)
+                let (plan, _, params) = self.bind_subquery(subquery, scope, clause)?;
+                BExpr::known(
+                    not_if(*negated, sub(plan, SubKind::Exists, params)),
+                    DataType::Bool,
+                )
             }
             E::In {
                 expr,
@@ -2765,7 +3141,7 @@ impl<'a> Binder<'a> {
                 ..
             } => {
                 let x = self.bind_expr(expr, scope, clause)?;
-                let (mut plan, col) = self.bind_column_subquery(q, scope, clause)?;
+                let (mut plan, col, params) = self.bind_column_subquery(q, scope, clause)?;
                 let ty = comparison_type(common_type(&[&x.ty, &Ty::Known(col)], "IN")?)?;
                 if col != ty {
                     plan = Plan::Project {
@@ -2779,7 +3155,7 @@ impl<'a> Binder<'a> {
                 }
                 let arg = Box::new(coerce(x, ty, Coercion::Implicit)?);
                 BExpr::known(
-                    not_if(*negated, sub(plan, SubKind::In(arg))),
+                    not_if(*negated, sub(plan, SubKind::In(arg), params)),
                     DataType::Bool,
                 )
             }
@@ -3454,6 +3830,72 @@ fn ordinal(n: &str, len: usize, what: &str) -> Result<usize> {
         _ => Err(err(
             code::INVALID_COLUMN_REFERENCE,
             format!("{what} position {n} is not in select list"),
+        )),
+    }
+}
+
+/// The CTE `name`'s columns renamed by its column list.
+fn rename_columns(name: &str, columns: &mut [OutCol], alias: &ast::TableAlias) -> Result<()> {
+    let (_, names) = aliased(
+        name,
+        columns.iter().map(|c| c.name.clone()).collect(),
+        Some(alias),
+    )?;
+    for (col, n) in columns.iter_mut().zip(names) {
+        col.name = n;
+    }
+    Ok(())
+}
+
+/// UNION without ALL: duplicates removed.
+fn distinct_unless(all: bool, plan: Plan) -> Plan {
+    if all {
+        plan
+    } else {
+        Plan::Distinct {
+            input: Box::new(plan),
+        }
+    }
+}
+
+fn set_order_error() -> SqlError {
+    err(
+        code::FEATURE_NOT_SUPPORTED,
+        "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names or positions can be used",
+    )
+}
+
+/// The position of column `name` (of `table`, if given) in `scope`:
+/// `None` if `scope` has no such column (with `table`, no such table);
+/// an error if it is ambiguous or `table` has no such column.
+fn find_column(
+    scope: &Scope,
+    table: Option<&String>,
+    name: &str,
+    full: &str,
+) -> Result<Option<usize>> {
+    if let Some(t) = table
+        && !scope.cols.iter().any(|c| &c.table == t)
+    {
+        return Ok(None);
+    }
+    let hits: Vec<usize> = scope
+        .cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name == name && table.is_none_or(|t| &c.table == t))
+        .map(|(i, _)| i)
+        .collect();
+    match hits.as_slice() {
+        [i] => Ok(Some(*i)),
+        [] if table.is_some() => Err(err(
+            code::UNDEFINED_COLUMN,
+            format!("column \"{full}\" does not exist"),
+        )),
+        [] => Ok(None),
+        _ => Err(err(
+            code::AMBIGUOUS_COLUMN,
+            format!("column reference \"{full}\" is ambiguous"),
         )),
     }
 }

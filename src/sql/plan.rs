@@ -9,7 +9,7 @@ use std::ops::Bound;
 use super::error::Result;
 use super::expr::{Expr, SubPlan};
 use crate::catalog::{IndexInfo, RelationInfo};
-use crate::types::DataType;
+use crate::types::{DataType, Value};
 
 /// A result column: name and type (RowDescription).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +119,28 @@ pub enum Plan {
         limit: Option<u64>,
         offset: u64,
     },
+    /// UNION ALL: the rows of each input in turn (all of the same width).
+    Append {
+        inputs: Vec<Plan>,
+    },
+    /// WITH RECURSIVE: the rows of `base`, then of `step` run again over
+    /// the rows the previous round produced (the [`Plan::WorkTable`] with
+    /// the same `id` inside it), until a round produces none. `distinct`
+    /// (UNION) drops rows already produced.
+    RecursiveUnion {
+        base: Box<Plan>,
+        step: Box<Plan>,
+        id: usize,
+        distinct: bool,
+    },
+    /// The recursive CTE `name` inside its recursive term: the previous
+    /// round's rows, set before each round (`None` in the plan as bound).
+    WorkTable {
+        id: usize,
+        name: String,
+        columns: Vec<String>,
+        rows: Option<std::sync::Arc<Vec<Vec<Value>>>>,
+    },
 }
 
 impl Plan {
@@ -136,8 +158,62 @@ impl Plan {
                 left.width() + right.width()
             }
             Plan::Aggregate { group_by, aggs, .. } => group_by.len() + aggs.len(),
+            Plan::Append { inputs } => inputs.first().map_or(0, Plan::width),
+            Plan::RecursiveUnion { base, .. } => base.width(),
+            Plan::WorkTable { columns, .. } => columns.len(),
         }
     }
+    /// The direct inputs of this node.
+    pub fn inputs(&self) -> Vec<&Plan> {
+        match self {
+            Plan::Scan { .. }
+            | Plan::IndexScan { .. }
+            | Plan::Values { .. }
+            | Plan::WorkTable { .. } => Vec::new(),
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::Aggregate { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Distinct { input }
+            | Plan::Limit { input, .. } => vec![input],
+            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+                vec![left, right]
+            }
+            Plan::RecursiveUnion { base, step, .. } => vec![base, step],
+            Plan::Append { inputs } => inputs.iter().collect(),
+        }
+    }
+
+    /// The direct inputs of this node, to change.
+    pub fn inputs_mut(&mut self) -> Vec<&mut Plan> {
+        match self {
+            Plan::Scan { .. }
+            | Plan::IndexScan { .. }
+            | Plan::Values { .. }
+            | Plan::WorkTable { .. } => Vec::new(),
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::Aggregate { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Distinct { input }
+            | Plan::Limit { input, .. } => vec![input],
+            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+                vec![left, right]
+            }
+            Plan::RecursiveUnion { base, step, .. } => vec![base, step],
+            Plan::Append { inputs } => inputs.iter_mut().collect(),
+        }
+    }
+
+    /// Calls `f` on this node and its inputs, in pre-order (not on the
+    /// plans of subqueries).
+    pub fn walk(&self, f: &mut dyn FnMut(&Plan)) {
+        f(self);
+        for i in self.inputs() {
+            i.walk(f);
+        }
+    }
+
     /// Calls `f` on every subquery in the expressions of this plan and its
     /// inputs (not those nested in a subquery's own plan).
     pub fn for_each_subplan(
@@ -203,6 +279,12 @@ impl Plan {
                 input.for_each_expr(f)
             }
             Plan::Distinct { input } | Plan::Limit { input, .. } => input.for_each_expr(f),
+            Plan::Append { inputs } => inputs.iter_mut().try_for_each(|i| i.for_each_expr(f)),
+            Plan::RecursiveUnion { base, step, .. } => {
+                base.for_each_expr(f)?;
+                step.for_each_expr(f)
+            }
+            Plan::WorkTable { .. } => Ok(()),
         }
     }
 }

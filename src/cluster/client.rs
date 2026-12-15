@@ -257,16 +257,36 @@ mod tests {
         )
     }
 
+    /// Waits until the witness's candidates are `names`.
+    fn wait_for_candidates(w: &Witness, names: &[&str]) {
+        let start = Instant::now();
+        while w.candidates() != names {
+            assert!(
+                start.elapsed() < crate::test_util::DEADLINE,
+                "candidates {:?}, expected {names:?}",
+                w.candidates()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn lease_then_failover_over_tcp() {
         let t = tempfile::tempdir().unwrap();
-        // Long enough for the exchanges before the failover to fit in the
-        // lease on a loaded machine (b's first heartbeat must be told who
-        // leads, not to promote).
-        let w = Witness::start(t.path(), &config(1000, 500), SECRET.to_vec()).unwrap();
+        let w = Witness::start(t.path(), &config(200, 100), SECRET.to_vec()).unwrap();
         let mut a = client(&w);
         let mut b = client(&w);
 
+        // b heartbeats before there is a leader, so that nothing below
+        // has to fit in the lease: with no lease granted yet it is told
+        // that no one leads.
+        assert_eq!(
+            b.heartbeat("b", Lsn(10)).unwrap(),
+            Heartbeat::Leader {
+                epoch: 0,
+                leader: String::new()
+            }
+        );
         let before = Instant::now();
         let Renewal::Granted {
             epoch,
@@ -276,8 +296,9 @@ mod tests {
         else {
             panic!("no lease");
         };
-        assert_eq!((epoch, time), (1, Duration::from_millis(1000)));
+        assert_eq!((epoch, time), (1, Duration::from_millis(200)));
         assert!(requested >= before && requested <= Instant::now());
+        // Another writer is told who leads, whatever the time.
         assert_eq!(
             b.renew("b", 0, &[]).unwrap(),
             Renewal::NotLeader {
@@ -285,29 +306,26 @@ mod tests {
                 leader: "a".into()
             }
         );
-        assert_eq!(
-            b.heartbeat("b", Lsn(10)).unwrap(),
-            Heartbeat::Leader {
-                epoch: 1,
-                leader: "a".into()
-            }
-        );
 
         // The leader stops renewing: after lease + margin the standby is
         // told to promote, and not before.
-        let last = Instant::now();
         let promoted = loop {
             match b.heartbeat("b", Lsn(10)).unwrap() {
-                Heartbeat::Leader { .. } => std::thread::sleep(Duration::from_millis(20)),
+                Heartbeat::Leader { epoch, leader } => {
+                    assert_eq!((epoch, leader.as_str()), (1, "a"));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 Heartbeat::Promote { epoch, time, .. } => {
-                    assert_eq!((epoch, time), (2, Duration::from_millis(1000)));
+                    assert_eq!((epoch, time), (2, Duration::from_millis(200)));
                     break Instant::now();
                 }
             }
-            assert!(last.elapsed() < crate::test_util::DEADLINE, "no promotion");
+            assert!(
+                requested.elapsed() < crate::test_util::DEADLINE,
+                "no promotion"
+            );
         };
-        // `last` was taken after the grant, so the bound is exact.
-        assert!(promoted.duration_since(requested) >= Duration::from_millis(1500));
+        assert!(promoted.duration_since(requested) >= Duration::from_millis(300));
         assert_eq!(
             a.renew("a", 1, &[]).unwrap(),
             Renewal::NotLeader {
@@ -331,53 +349,44 @@ mod tests {
     #[test]
     fn a_closed_connection_drops_the_standby_from_the_candidates() {
         let t = tempfile::tempdir().unwrap();
-        // The lease is long enough that the setup below fits in it even
-        // on a loaded machine: a heartbeat of c after the lease ran out
-        // would promote c itself, and b, no longer in the cleared sync
-        // list, never.
-        let lease = Duration::from_millis(2000);
-        let w = Witness::start(t.path(), &config(2000, 0), SECRET.to_vec()).unwrap();
-        let mut a = client(&w);
-        let sync = ["b".to_owned(), "c".to_owned()];
-        let Renewal::Granted { requested, .. } = a.renew("a", 0, &sync).unwrap() else {
-            panic!("no lease");
-        };
+        let w = Witness::start(t.path(), &config(200, 0), SECRET.to_vec()).unwrap();
         let mut b = client(&w);
         let mut c = client(&w);
-        b.heartbeat("b", Lsn(10)).unwrap();
-        // c heartbeats half a lease later, so that it would still count
-        // for half a lease after the leader's lease runs out had its
-        // connection not closed.
-        std::thread::sleep(lease / 2);
-        let c_sent = Instant::now();
-        let answer = c.heartbeat("c", Lsn(20)).unwrap();
-        assert!(
-            matches!(answer, Heartbeat::Leader { .. }),
-            "the setup took longer than the lease ({:?} after the grant): {answer:?}",
-            c_sent.duration_since(requested)
-        );
-        // c, the one ahead, goes away.
+        // Both heartbeat before the lease is granted, so that neither can
+        // be promoted during the setup however long it takes. c is ahead.
+        assert!(matches!(
+            b.heartbeat("b", Lsn(10)).unwrap(),
+            Heartbeat::Leader { epoch: 0, .. }
+        ));
+        assert!(matches!(
+            c.heartbeat("c", Lsn(20)).unwrap(),
+            Heartbeat::Leader { epoch: 0, .. }
+        ));
+        let mut a = client(&w);
+        let sync = ["b".to_owned(), "c".to_owned()];
+        assert!(matches!(
+            a.renew("a", 0, &sync).unwrap(),
+            Renewal::Granted { epoch: 1, .. }
+        ));
+        assert_eq!(w.candidates(), ["b", "c"]);
+
+        // c goes away: the witness drops it when the connection closes,
+        // not when its heartbeat goes stale (the Core tests cover that a
+        // dropped standby no longer holds the others back).
         drop(c);
-        let promoted = loop {
+        wait_for_candidates(&w, &["b"]);
+        let start = Instant::now();
+        loop {
             match b.heartbeat("b", Lsn(10)).unwrap() {
                 Heartbeat::Promote { epoch, .. } => {
                     assert_eq!(epoch, 2);
-                    break Instant::now();
+                    break;
                 }
                 Heartbeat::Leader { .. } => std::thread::sleep(Duration::from_millis(20)),
             }
-            assert!(
-                c_sent.elapsed() < crate::test_util::DEADLINE,
-                "no promotion"
-            );
-        };
-        // Before c's heartbeat went stale: the closed connection is what
-        // dropped it.
-        assert!(
-            promoted < c_sent + lease,
-            "promoted {:?} after c's heartbeat",
-            promoted.duration_since(c_sent)
-        );
+            assert!(start.elapsed() < crate::test_util::DEADLINE, "no promotion");
+        }
+        assert_eq!(w.state().leader, "b");
     }
 
     #[test]

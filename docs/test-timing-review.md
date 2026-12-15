@@ -78,8 +78,16 @@
 - D(단위): `fast_deadlock()`과 `deadlocks_are_detected`의 lock_timeout 120초, attach 테스트 2개는 `readers.configure(60s)`.
 
 남은 것:
-- C 2건(`cluster::client`, `cluster::node`의 lease 창)은 창만 넓힌 상태. 결정적으로 바꾸려면 witness 후보 목록을 조회하는 테스트용 API가 필요하다.
 - `tests/standby.rs` reader 테스트의 `attached < 14s`: writer의 주기적 running-xacts 목록(15초, 설정 불가)과 구분하는 상한이라 15초 넘는 멈춤은 구분할 수 없다.
 - `sql::tests::statement_timeout_and_pg_sleep`의 "pg_sleep(0.06) 두 번이 각각 100ms 안"은 40ms 넘게 멈추면 timeout이 날 수 있다(D 유형).
 - `tests/psql.rs`의 취소는 1초 뒤 SIGINT를 보낸다. psql이 그때까지 질의를 보내지 못했으면 다르게 실패한다(C 유형, 수동 실행 테스트).
 - 통합 테스트의 제품 시간(lease, sync_timeout 등)은 `TIDEMARK_TEST_TIME_SCALE` 설계를 먼저 보여 준다(다음 순서 4번).
+
+## lease 창 테스트 (2026-12-16)
+
+남아 있던 C 유형 3개를 결정적으로 바꿨다. lease 길이는 다시 200~300ms로 줄였다(시간 창이 없어 짧아도 된다).
+- 테스트용 조회 `Witness::candidates()`(`#[cfg(test)]`, heartbeat 중인 대기 사본·reader 이름).
+- heartbeat는 lease grant **전에** 보낸다: leader가 없을 때의 heartbeat는 Leader{epoch 0}로 답하고 승격하지 않으므로, 준비 단계가 얼마나 걸려도 승격이 일어나지 않는다.
+- `a_closed_connection_drops_the_standby_from_the_candidates`: 연결을 닫은 뒤 후보 목록에서 c가 빠지는 것을 직접 기다린다(시각 상한 단언 제거). 연결 종료 처리를 빼면 기한까지 기다리다 실패하는 것을 확인했다.
+- `cluster::node`의 테스트는 `a_reader_is_ordered_to_lead_and_renews_on_the_same_connection`으로 이름을 바꿨다. 대기 사본 b를 sync 목록에서 빼 어떤 순서로도 승격되지 않게 했다. "reader가 sync 대기 사본보다 먼저"는 Core 단위 테스트 `a_reader_is_promoted_before_any_standby`가 맡는다.
+- 하한 단언(`>= lease + margin`)의 기준을 grant 응답을 받은 시각에서 요청을 보낸 시각(`requested`, grant보다 앞섬)으로 바꿨다. 응답이 늦게 도착하면 "too early"로 실패했다(vCPU 2개 반복 3회 중 1회 재현).

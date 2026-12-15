@@ -765,36 +765,46 @@ mod tests {
         ));
     }
     #[test]
-    fn a_reader_is_ordered_to_lead_before_a_synchronous_standby() {
+    fn a_reader_is_ordered_to_lead_and_renews_on_the_same_connection() {
         let t = tempfile::tempdir().unwrap();
-        // Long enough that the reader heartbeats before the lease runs
-        // out even on a loaded machine: a standby heartbeat after that
-        // with no reader seen yet would promote the standby.
-        let w = Witness::start(t.path(), &config(0, 1500, 100), SECRET.to_vec()).unwrap();
-        let mut a = client(&w);
-        assert!(matches!(
-            a.renew("a", 0, &["b".to_owned()]).unwrap(),
-            Renewal::Granted { epoch: 1, .. }
-        ));
+        let w = Witness::start(t.path(), &config(0, 300, 100), SECRET.to_vec()).unwrap();
+        // b heartbeats alongside the reader but is not in the sync list,
+        // so it is never promoted however the heartbeats interleave with
+        // the lease. Which of a reader and a synchronous standby goes
+        // first is decided by the Core (`a_reader_is_promoted_before_any_standby`).
         let standby = Heartbeats::start(client(&w), "b".into(), Duration::from_millis(20), || {
             Lsn(100)
         })
         .unwrap();
         let reader =
             Heartbeats::start_reader(client(&w), "r".into(), Duration::from_millis(20)).unwrap();
+        let mut a = client(&w);
+        let Renewal::Granted {
+            epoch: 1,
+            requested,
+            ..
+        } = a.renew("a", 0, &[]).unwrap()
+        else {
+            panic!("no lease");
+        };
         // The writer stops renewing: the reader gets the order once the
         // lease and its margin have run out.
-        let start = Instant::now();
         let p = loop {
             if let Some(p) = reader.promotion() {
                 break p;
             }
-            assert!(start.elapsed() < crate::test_util::DEADLINE, "no promotion");
+            assert!(
+                requested.elapsed() < crate::test_util::DEADLINE,
+                "no promotion"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert!(start.elapsed() >= Duration::from_millis(1500), "too early");
-        assert_eq!((p.epoch, p.time), (2, Duration::from_millis(1500)));
-        assert_eq!(standby.promotion(), None);
+        // The request went out before the grant, so the bound is exact.
+        assert!(
+            requested.elapsed() >= Duration::from_millis(400),
+            "too early"
+        );
+        assert_eq!((p.epoch, p.time), (2, Duration::from_millis(300)));
         assert_eq!(w.state().leader, "r");
         // The reader's first renewal, on the heartbeats' connection.
         let mut c = reader.stop().unwrap();

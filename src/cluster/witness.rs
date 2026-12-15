@@ -593,6 +593,14 @@ impl Core {
     pub fn disconnect(&mut self, conn: u64) {
         self.standbys.remove(&conn);
     }
+
+    /// The names of the heartbeating standbys and readers, sorted.
+    #[cfg(test)]
+    pub(crate) fn candidates(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.standbys.values().map(|s| s.name.clone()).collect();
+        v.sort();
+        v
+    }
 }
 
 #[derive(Debug)]
@@ -694,6 +702,12 @@ impl Witness {
     /// The current epoch and leader.
     pub fn state(&self) -> State {
         self.shared.core.lock().state().clone()
+    }
+
+    /// The names of the heartbeating standbys and readers, sorted.
+    #[cfg(test)]
+    pub(crate) fn candidates(&self) -> Vec<String> {
+        self.shared.core.lock().candidates()
     }
 
     /// Stops accepting and closes the node connections.

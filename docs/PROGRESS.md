@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (시간 의존 테스트 수정)
+마지막 갱신: 2026-12-16 (lease 창 테스트를 결정적으로)
 
 ## 진행률
 
@@ -45,7 +45,8 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 다음 순서:
 1. (완료, 2026-12-16) C 유형 4개 수정, A·B·D 정리.
 2. 위 변경을 커밋하고 push. 그다음 `/clear`.
-3. 통합 테스트 시간 배율(`TIDEMARK_TEST_TIME_SCALE`)은 설계를 먼저 보여 준다. cluster의 lease 창 테스트 2개를 결정적으로 바꿀지(witness 후보 조회 API)도 함께 본다.
+3. (완료, 2026-12-16) cluster의 lease 창 테스트 3개를 결정적으로 바꿨다(witness 후보 조회 API, grant 전 heartbeat; `docs/test-timing-review.md` "lease 창 테스트").
+3a. 다음: 통합 테스트 시간 배율(`TIDEMARK_TEST_TIME_SCALE`) 설계를 먼저 보여 준다.
 4. TPC-B 프로파일링은 VM 조치(vCPU 2개, Hyper-V 확인, paravirt KVM) 뒤로 보류.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).

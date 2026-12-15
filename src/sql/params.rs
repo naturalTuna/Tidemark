@@ -232,6 +232,16 @@ pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Res
             };
             Ok(Expr::Const(cast(value(values, i)?, *to, *mode)?))
         }
+        Expr::SubPlan(_) => {
+            let mut e = e.rebuild(&mut |c| instantiate_expr(c, values, now))?;
+            if let Expr::SubPlan(sp) = &mut e {
+                sp.plan.for_each_expr(&mut |x| {
+                    *x = instantiate_expr(x, values, now)?;
+                    Ok(())
+                })?;
+            }
+            Ok(e)
+        }
         e => e.rebuild(&mut |c| instantiate_expr(c, values, now)),
     }
 }

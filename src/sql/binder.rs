@@ -9,7 +9,7 @@ use sqlparser::ast;
 
 use super::datum::parse_value;
 use super::error::{Result, SqlError, code};
-use super::expr::{BinOp, CastMode, Expr, Func, cast};
+use super::expr::{BinOp, CastMode, Expr, Func, SubKind, SubPlan, cast};
 use super::params::{self, ParamType};
 use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, SortKey};
 use super::sysviews;
@@ -1390,6 +1390,9 @@ pub struct Binder<'a> {
     reusable: bool,
     /// The CTEs visible where binding is (innermost WITH last).
     ctes: Vec<BoundCte>,
+    /// The scopes of the queries enclosing the subquery being bound
+    /// (innermost last), to report references to them.
+    outer: Vec<Scope>,
 }
 
 /// A common table expression, bound where its WITH clause is.
@@ -1428,6 +1431,7 @@ impl<'a> Binder<'a> {
             params: None,
             reusable: true,
             ctes: Vec::new(),
+            outer: Vec::new(),
         }
     }
 
@@ -2652,9 +2656,20 @@ impl<'a> Binder<'a> {
                 )));
             }
         };
+        let outer_ref = || {
+            self.outer.iter().any(|s| {
+                s.cols
+                    .iter()
+                    .any(|c| &c.name == name && table.is_none_or(|t| &c.table == t))
+            })
+        };
+        let correlated = || SqlError::unsupported("a correlated subquery");
         if let Some(t) = table
             && !scope.cols.iter().any(|c| &c.table == t)
         {
+            if outer_ref() {
+                return Err(correlated());
+            }
             return Err(err(
                 code::UNDEFINED_TABLE,
                 format!("missing FROM-clause entry for table \"{t}\""),
@@ -2670,6 +2685,7 @@ impl<'a> Binder<'a> {
         let full = parts.join(".");
         match hits.as_slice() {
             [i] => Ok(BExpr::known(Expr::Column(*i), scope.cols[*i].ty)),
+            [] if outer_ref() => Err(correlated()),
             [] => Err(err(
                 code::UNDEFINED_COLUMN,
                 format!("column \"{full}\" does not exist"),
@@ -2681,9 +2697,92 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Binds a subquery in an expression over `scope`.
+    fn bind_subquery(
+        &mut self,
+        q: &ast::Query,
+        scope: &Scope,
+        clause: Clause,
+    ) -> Result<(Plan, Vec<OutCol>)> {
+        if matches!(clause, Clause::Check | Clause::Default | Clause::Limit) {
+            return Err(SqlError::unsupported(format!(
+                "a subquery in {}",
+                clause.name()
+            )));
+        }
+        let aggs = std::mem::take(&mut self.aggs);
+        let in_agg = std::mem::replace(&mut self.in_agg, false);
+        self.outer.push(scope.clone());
+        let r = self.bind_query(q);
+        self.outer.pop();
+        self.aggs = aggs;
+        self.in_agg = in_agg;
+        r
+    }
+
+    /// Binds a subquery that must return one column: its plan and type.
+    fn bind_column_subquery(
+        &mut self,
+        q: &ast::Query,
+        scope: &Scope,
+        clause: Clause,
+    ) -> Result<(Plan, DataType)> {
+        let (plan, columns) = self.bind_subquery(q, scope, clause)?;
+        match columns.as_slice() {
+            [c] => Ok((plan, c.ty)),
+            _ => Err(err(
+                code::SYNTAX_ERROR,
+                "subquery must return only one column",
+            )),
+        }
+    }
+
     fn bind_expr(&mut self, e: &ast::Expr, scope: &Scope, clause: Clause) -> Result<BExpr> {
         use ast::Expr as E;
+        let sub = |plan: Plan, kind: SubKind| {
+            Expr::SubPlan(Box::new(SubPlan {
+                plan,
+                kind,
+                result: None,
+            }))
+        };
+        let not_if = |negated: bool, e: Expr| {
+            if negated { Expr::Not(Box::new(e)) } else { e }
+        };
         Ok(match e {
+            E::Subquery(q) => {
+                let (plan, ty) = self.bind_column_subquery(q, scope, clause)?;
+                BExpr::known(sub(plan, SubKind::Scalar), ty)
+            }
+            E::Exists { subquery, negated } => {
+                let (plan, _) = self.bind_subquery(subquery, scope, clause)?;
+                BExpr::known(not_if(*negated, sub(plan, SubKind::Exists)), DataType::Bool)
+            }
+            E::In {
+                expr,
+                target: ast::InTarget::Subquery(q),
+                negated,
+                ..
+            } => {
+                let x = self.bind_expr(expr, scope, clause)?;
+                let (mut plan, col) = self.bind_column_subquery(q, scope, clause)?;
+                let ty = comparison_type(common_type(&[&x.ty, &Ty::Known(col)], "IN")?)?;
+                if col != ty {
+                    plan = Plan::Project {
+                        input: Box::new(plan),
+                        exprs: vec![coerce(
+                            BExpr::known(Expr::Column(0), col),
+                            ty,
+                            Coercion::Implicit,
+                        )?],
+                    };
+                }
+                let arg = Box::new(coerce(x, ty, Coercion::Implicit)?);
+                BExpr::known(
+                    not_if(*negated, sub(plan, SubKind::In(arg))),
+                    DataType::Bool,
+                )
+            }
             E::Identifier(i) => self.resolve_column(&[ident(i)], scope)?,
             E::CompoundIdentifier(parts) => {
                 let p: Vec<String> = parts.iter().map(ident).collect();
@@ -2943,9 +3042,7 @@ impl<'a> Binder<'a> {
                 clause,
             )?,
             E::Function(f) => self.bind_function(f, scope, clause)?,
-            E::Subquery(_) | E::Exists { .. } | E::In { .. } => {
-                return Err(SqlError::unsupported("subqueries"));
-            }
+            E::In { .. } => return Err(SqlError::unsupported(format!("expression {e}"))),
             other => return Err(SqlError::unsupported(format!("expression {other}"))),
         })
     }

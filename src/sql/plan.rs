@@ -7,7 +7,7 @@
 use std::ops::Bound;
 
 use super::error::Result;
-use super::expr::Expr;
+use super::expr::{Expr, SubPlan};
 use crate::catalog::{IndexInfo, RelationInfo};
 use crate::types::DataType;
 
@@ -138,6 +138,15 @@ impl Plan {
             Plan::Aggregate { group_by, aggs, .. } => group_by.len() + aggs.len(),
         }
     }
+    /// Calls `f` on every subquery in the expressions of this plan and its
+    /// inputs (not those nested in a subquery's own plan).
+    pub fn for_each_subplan(
+        &mut self,
+        f: &mut dyn FnMut(&mut SubPlan) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_expr(&mut |e| e.for_each_subplan(&mut *f))
+    }
+
     /// Calls `f` on every expression of this plan and its inputs.
     pub fn for_each_expr(&mut self, f: &mut dyn FnMut(&mut Expr) -> Result<()>) -> Result<()> {
         let opt = |e: &mut Option<Expr>, f: &mut dyn FnMut(&mut Expr) -> Result<()>| match e {

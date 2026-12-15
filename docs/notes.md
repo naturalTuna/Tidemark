@@ -177,6 +177,34 @@ subqueries, 4 WITH RECURSIVE. DESIGN r11 had deferred all of them.
   subquery pull-up makes most of them disappear). They stop at Aggregate,
   Distinct and Limit. EXPLAIN shows no Subquery Scan node (projections are
   not nodes).
+- Unit 2. Uncorrelated subqueries in expressions: scalar `(SELECT ...)`
+  (one column; no row is NULL, a second row is 21000), `EXISTS`, and
+  `x [NOT] IN (SELECT ...)` (both sides brought to a common type; the
+  subquery's column is cast in a projection over its plan). Bound as
+  `Expr::SubPlan` holding the subquery's plan (PG's InitPlan). Every
+  subquery runs once per execution before the statement's plan
+  (`exec::run_subplans`, innermost first, from `Session::run_optimized`;
+  UPDATE assignments too), and its result is stored in the node in place:
+  a value, or for IN a hash set of `group_key` encodings plus whether a
+  NULL was seen (SQL's three-valued IN: empty is false, a NULL operand or a
+  NULL in the set without a match is NULL). Storing in place keeps plan
+  node addresses, so EXPLAIN ANALYZE times the subquery's nodes too; the
+  prepared statement cache keeps the unrun copy. EXISTS stops at the first
+  row; scalar stops at the second.
+- Differences from PG: an InitPlan runs even when the outer plan never
+  needs it (PG runs it at first use), so an error in it (21000, division
+  by zero) is raised even for an empty outer table. The planner cannot use
+  a subquery's value as an index key (PG passes InitPlan results as
+  executor parameters into index scans), so `WHERE id = (SELECT ...)` is a
+  sequential scan with a filter; IN is never turned into a semi-join.
+  Comparison: PG hashes `IN (subquery)` (hashed SubPlan) or pulls it up
+  into a semi-join; Oracle unnests subqueries into joins. `= ANY`/`ALL`,
+  row-valued `(a, b) IN (...)` and subqueries in CHECK, DEFAULT and LIMIT
+  are 0A000; a reference to an enclosing query's column is 0A000 until
+  unit 3.
+- EXPLAIN lists `InitPlan n` under the node whose expressions use it
+  (UPDATE assignments under `Update on`), numbered in print order; in
+  expressions `(InitPlan n)`, `EXISTS(InitPlan n)`, `(x IN (InitPlan n))`.
 
 ## Constraints to enforce later
 

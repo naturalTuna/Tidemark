@@ -11,7 +11,7 @@
 use std::ops::Bound;
 
 use super::error::Result;
-use super::expr::{BinOp, Expr};
+use super::expr::{BinOp, Expr, SubPlan};
 use super::plan::{JoinKind, Plan};
 use crate::access::btree::key::encode_key;
 use crate::catalog::{IndexInfo, RelationInfo};
@@ -22,7 +22,25 @@ pub type IndexLookup<'a> = dyn FnMut(&RelationInfo) -> Result<Vec<IndexInfo>> + 
 
 /// Rewrites `plan` (see the module documentation).
 pub fn optimize(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
-    physical(push(plan, Vec::new()), indexes)
+    let mut plan = physical(push(plan, Vec::new()), indexes)?;
+    plan.for_each_subplan(&mut |sp| optimize_subplan(sp, indexes))?;
+    Ok(plan)
+}
+
+/// Optimizes the plans of the subqueries in `e` (outside any plan, such
+/// as an UPDATE's assignments).
+pub fn optimize_expr(e: &mut Expr, indexes: &mut IndexLookup<'_>) -> Result<()> {
+    e.for_each_subplan(&mut |sp| optimize_subplan(sp, indexes))
+}
+
+fn optimize_subplan(sp: &mut SubPlan, indexes: &mut IndexLookup<'_>) -> Result<()> {
+    let placeholder = Plan::Values {
+        rows: Vec::new(),
+        width: 0,
+    };
+    let plan = std::mem::replace(&mut sp.plan, placeholder);
+    sp.plan = optimize(plan, indexes)?;
+    Ok(())
 }
 
 /// Splits an AND tree into its conjuncts.

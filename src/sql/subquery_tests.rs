@@ -199,3 +199,208 @@ fn prepared_statements_with_subqueries_take_new_values() {
         assert_eq!(r.rows, [[crate::types::Value::Text(want.to_owned())]]);
     }
 }
+
+#[test]
+fn scalar_subqueries() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT name, (SELECT max(y) FROM b) FROM a WHERE x > (SELECT min(x) FROM a) \
+             ORDER BY id"
+        ),
+        rows(&[&["two", "7"], &["three", "7"]])
+    );
+    // No row: NULL. Nested, and in an aggregated query and HAVING.
+    assert_eq!(
+        q(&mut s, "SELECT (SELECT id FROM a WHERE id > 9) IS NULL"),
+        rows(&[&["t"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*), (SELECT (SELECT 40) + 2) FROM a \
+             HAVING count(*) > (SELECT count(*) FROM b WHERE y > 5)"
+        ),
+        rows(&[&["3", "42"]])
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT (SELECT id FROM a)").code,
+        code::CARDINALITY_VIOLATION
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT (SELECT id, x FROM a WHERE id = 1)").code,
+        code::SYNTAX_ERROR
+    );
+}
+
+#[test]
+fn exists_and_in_subqueries() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE id IN (SELECT a_id FROM b) ORDER BY id"
+        ),
+        rows(&[&["1"], &["3"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b)"
+        ),
+        rows(&[&["2"]])
+    );
+    // A NULL in the subquery makes NOT IN unknown for every other value.
+    ok(&mut s, "INSERT INTO b VALUES (4, NULL, 8)");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM a WHERE id NOT IN (SELECT a_id FROM b)"
+        ),
+        rows(&[&["0"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT 1 IN (SELECT a_id FROM b), 2 IN (SELECT a_id FROM b), \
+             NULL::int IN (SELECT 1 WHERE false), 2 IN (SELECT 1 WHERE false)"
+        ),
+        rows(&[&["t", "NULL", "f", "f"]])
+    );
+    // The two sides are brought to a common type.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM a WHERE x::bigint IN (SELECT 20::bigint) \
+             OR id IN (SELECT 3.0)"
+        ),
+        rows(&[&["2"], &["3"]])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT EXISTS (SELECT 1 FROM b WHERE y > 7), NOT EXISTS (SELECT * FROM b WHERE y > 8)"
+        ),
+        rows(&[&["t", "t"]])
+    );
+    // References to the enclosing query come with the next unit.
+    assert_eq!(
+        fails(
+            &mut s,
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)"
+        )
+        .code,
+        code::FEATURE_NOT_SUPPORTED
+    );
+    assert_eq!(
+        fails(&mut s, "CREATE TABLE c (v int CHECK (v IN (SELECT 1)))").code,
+        code::FEATURE_NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn subqueries_in_dml() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    assert_eq!(
+        ok(
+            &mut s,
+            "UPDATE a SET x = (SELECT max(y) FROM b) WHERE id IN (SELECT a_id FROM b)"
+        ),
+        "UPDATE 2"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, x FROM a ORDER BY id"),
+        rows(&[&["1", "7"], &["2", "20"], &["3", "7"]])
+    );
+    assert_eq!(
+        ok(
+            &mut s,
+            "INSERT INTO a VALUES ((SELECT max(id) + 1 FROM a), 0, 'four')"
+        ),
+        "INSERT 0 1"
+    );
+    assert_eq!(
+        ok(
+            &mut s,
+            "DELETE FROM b WHERE a_id NOT IN (SELECT id FROM a WHERE x > 10) \
+             AND EXISTS (SELECT 1 FROM a WHERE id = 4)"
+        ),
+        "DELETE 3"
+    );
+}
+
+#[test]
+fn explain_lists_init_plans() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    assert_eq!(
+        plan(
+            &mut s,
+            "EXPLAIN SELECT (SELECT max(y) FROM b) FROM a WHERE id IN (SELECT a_id FROM b)"
+        ),
+        [
+            "Seq Scan on a",
+            "  Filter: (id IN (InitPlan 1))",
+            "  InitPlan 1",
+            "    ->  Seq Scan on b",
+            "  InitPlan 2",
+            "    ->  Aggregate",
+            "          ->  Seq Scan on b",
+        ]
+    );
+    assert_eq!(
+        plan(
+            &mut s,
+            "EXPLAIN UPDATE a SET x = (SELECT 1) WHERE EXISTS (SELECT 1 FROM b)"
+        ),
+        [
+            "Update on a",
+            "  InitPlan 1",
+            "    ->  Result",
+            "  ->  Seq Scan on a",
+            "        Filter: EXISTS(InitPlan 2)",
+            "        InitPlan 2",
+            "          ->  Seq Scan on b",
+        ]
+    );
+    // ANALYZE: the subquery's nodes ran (before the scan).
+    let lines = plan(
+        &mut s,
+        "EXPLAIN ANALYZE SELECT * FROM a WHERE x = (SELECT max(y) FROM b)",
+    );
+    assert!(
+        lines[0].starts_with("Seq Scan on a (actual time="),
+        "{lines:?}"
+    );
+    assert!(lines[0].ends_with("rows=0)"), "{lines:?}");
+    assert_eq!(lines[1], "  Filter: (x = (InitPlan 1))");
+    assert!(lines[3].starts_with("    ->  Aggregate (actual") && lines[3].ends_with("rows=1)"));
+}
+
+#[test]
+fn prepared_subqueries_use_each_executions_values() {
+    let db = db();
+    let mut s = db.session();
+    setup(&mut s);
+    let stmt = super::session::parse(
+        "SELECT count(*) FROM a WHERE id IN (SELECT a_id FROM b WHERE y >= $1)",
+    )
+    .unwrap()
+    .remove(0);
+    let types = [super::params::ParamType::from_oid(23)];
+    let mut cache = super::params::PlanCache::default();
+    for (v, want) in [("5", 2i64), ("7", 1), ("9", 0)] {
+        s.begin_group(false);
+        let r = s.run_prepared(&stmt, &types, vec![Some(v.to_owned())], &mut cache);
+        s.end_group(r.is_ok()).unwrap();
+        assert_eq!(r.unwrap().rows, [[crate::types::Value::Int8(want)]]);
+    }
+}

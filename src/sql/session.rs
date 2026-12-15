@@ -1913,13 +1913,13 @@ impl Session {
             columns,
         } = bound
         {
-            let inner = self.optimize_bound(txn, *inner)?;
+            let mut inner = self.optimize_bound(txn, *inner)?;
             let analysis = match analyze {
                 false => None,
                 true => {
                     let mut nodes = exec::Instrument::default();
                     let start = Instant::now();
-                    let rows = match self.run_optimized(txn, &inner, Some(&mut nodes))? {
+                    let rows = match self.run_optimized(txn, &mut inner, Some(&mut nodes))? {
                         Outcome::Rows(r) => r.len() as u64,
                         Outcome::Count(n) => n,
                     };
@@ -1942,8 +1942,8 @@ impl Session {
                 reports: Vec::new(),
             });
         }
-        let bound = self.optimize_bound(txn, bound)?;
-        let outcome = self.run_optimized(txn, &bound, None)?;
+        let mut bound = self.optimize_bound(txn, bound)?;
+        let outcome = self.run_optimized(txn, &mut bound, None)?;
         Ok(match (bound, outcome) {
             (Bound::Query { columns, .. }, Outcome::Rows(rows)) => QueryResult {
                 tag: format!("SELECT {}", rows.len()),
@@ -1963,9 +1963,29 @@ impl Session {
     fn run_optimized(
         &self,
         txn: &mut Transaction,
-        bound: &Bound,
-        ins: Option<&mut exec::Instrument>,
+        bound: &mut Bound,
+        mut ins: Option<&mut exec::Instrument>,
     ) -> Result<Outcome> {
+        {
+            // Subqueries first: the plan reads their results.
+            let env = self.env(txn);
+            let i = &mut ins;
+            match bound {
+                Bound::Query { plan, .. } => exec::run_subplans(plan, &env, i.as_deref_mut())?,
+                Bound::Insert { source, .. } => exec::run_subplans(source, &env, i.as_deref_mut())?,
+                Bound::Update {
+                    scan, assignments, ..
+                } => {
+                    exec::run_subplans(scan, &env, i.as_deref_mut())?;
+                    for (_, e) in assignments.iter_mut() {
+                        exec::run_expr_subplans(e, &env, i.as_deref_mut())?;
+                    }
+                }
+                Bound::Delete { scan, .. } => exec::run_subplans(scan, &env, i.as_deref_mut())?,
+                Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
+            }
+        }
+        let bound = &*bound;
         let run = |txn: &mut Transaction, plan: &Plan, ins: Option<&mut exec::Instrument>| {
             let env = self.env(txn);
             match ins {
@@ -2020,14 +2040,20 @@ impl Session {
             Bound::Update {
                 table,
                 scan,
-                assignments,
+                mut assignments,
                 rules,
-            } => Bound::Update {
-                table,
-                scan: self.optimize(txn, scan)?,
-                assignments,
-                rules,
-            },
+            } => {
+                let cat = &self.db.catalog;
+                for (_, e) in assignments.iter_mut() {
+                    planner::optimize_expr(e, &mut |t| Ok(cat.indexes_of(txn, t.oid)?))?;
+                }
+                Bound::Update {
+                    table,
+                    scan: self.optimize(txn, scan)?,
+                    assignments,
+                    rules,
+                }
+            }
             Bound::Delete { table, scan, rules } => Bound::Delete {
                 table,
                 scan: self.optimize(txn, scan)?,

@@ -5,9 +5,12 @@
 //! by position and its operands already have matching types.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::datum::{format_value, parse_value};
 use super::error::{Result, SqlError, code};
+use super::plan::Plan;
 use crate::types::numeric::ToIntError;
 use crate::types::{DataType, Numeric, Value};
 
@@ -148,6 +151,40 @@ pub enum Expr {
     Func {
         func: Func,
         args: Vec<Expr>,
+    },
+    /// An uncorrelated subquery, run once per execution before the plan
+    /// (`exec::run_subplans`).
+    SubPlan(Box<SubPlan>),
+}
+
+/// A subquery in an expression that reads nothing of the enclosing row
+/// (PostgreSQL's InitPlan). Its result is kept in the node itself, so the
+/// plan that EXPLAIN ANALYZE prints is the one that ran.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubPlan {
+    pub plan: Plan,
+    pub kind: SubKind,
+    /// Set by running the subquery; `None` in a plan not yet run.
+    pub result: Option<SubResult>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubKind {
+    /// `(SELECT x ...)`: the only value, NULL with no row.
+    Scalar,
+    /// `EXISTS (SELECT ...)`
+    Exists,
+    /// `arg IN (SELECT x ...)`, `arg` and `x` of the same type.
+    In(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubResult {
+    Value(Value),
+    /// The subquery's non-null values as `exec::group_key` encodings.
+    Set {
+        keys: Arc<HashSet<Vec<u8>>>,
+        has_null: bool,
     },
 }
 
@@ -412,6 +449,30 @@ impl Expr {
             Expr::Param(_) | Expr::TxnStart => {
                 return Err(SqlError::internal("unbound parameter"));
             }
+            Expr::SubPlan(sp) => match (&sp.kind, &sp.result) {
+                (SubKind::Scalar | SubKind::Exists, Some(SubResult::Value(v))) => v.clone(),
+                (SubKind::In(arg), Some(SubResult::Set { keys, has_null })) => {
+                    // SQL's x IN (...): false for no rows, else NULL when x
+                    // or some value is NULL and nothing matched.
+                    if keys.is_empty() && !has_null {
+                        return Ok(Value::Bool(false));
+                    }
+                    let v = arg.eval(row)?;
+                    if v.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    let mut k = Vec::new();
+                    super::exec::group_key(std::slice::from_ref(&v), &mut k);
+                    if keys.contains(&k) {
+                        Value::Bool(true)
+                    } else if *has_null {
+                        Value::Null
+                    } else {
+                        Value::Bool(false)
+                    }
+                }
+                _ => return Err(SqlError::internal("subquery not run")),
+            },
             Expr::Column(i) => row
                 .get(*i)
                 .cloned()
@@ -611,7 +672,60 @@ impl Expr {
                     e.walk(f);
                 }
             }
+            // The subquery's own plan reads its own rows, not this one's.
+            Expr::SubPlan(sp) => {
+                if let SubKind::In(arg) = &sp.kind {
+                    arg.walk(f);
+                }
+            }
         }
+    }
+
+    /// The direct subexpressions (not those inside a subquery's plan).
+    fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) | Expr::TxnStart => Vec::new(),
+            Expr::Neg(a) | Expr::Not(a) => vec![a],
+            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => vec![arg],
+            Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => vec![l, r],
+            Expr::Case { whens, otherwise } => {
+                let mut v: Vec<&mut Expr> = Vec::new();
+                for (c, t) in whens {
+                    v.push(c);
+                    v.push(t);
+                }
+                if let Some(o) = otherwise {
+                    v.push(o);
+                }
+                v
+            }
+            Expr::Like { arg, pattern, .. } => vec![arg, pattern],
+            Expr::InList { arg, list, .. } => {
+                let mut v: Vec<&mut Expr> = vec![arg];
+                v.extend(list.iter_mut());
+                v
+            }
+            Expr::Coalesce(args) | Expr::Func { args, .. } => args.iter_mut().collect(),
+            Expr::SubPlan(sp) => match &mut sp.kind {
+                SubKind::In(arg) => vec![arg],
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// Calls `f` on every subquery of this expression (outermost first;
+    /// not those nested in a subquery's plan).
+    pub fn for_each_subplan(
+        &mut self,
+        f: &mut dyn FnMut(&mut SubPlan) -> Result<()>,
+    ) -> Result<()> {
+        if let Expr::SubPlan(sp) = self {
+            f(sp)?;
+        }
+        for c in self.children_mut() {
+            c.for_each_subplan(f)?;
+        }
+        Ok(())
     }
 
     /// Rewrites column references with `f` (e.g. to shift them when the
@@ -681,6 +795,13 @@ impl Expr {
                 func: *func,
                 args: args.iter().map(|e| Ok(*b(e)?)).collect::<Result<_>>()?,
             },
+            Expr::SubPlan(sp) => {
+                let mut sp = sp.clone();
+                if let SubKind::In(arg) = &sp.kind {
+                    sp.kind = SubKind::In(b(arg)?);
+                }
+                Expr::SubPlan(sp)
+            }
         })
     }
 }

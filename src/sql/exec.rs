@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::error::{Result, SqlError};
-use super::expr::{BinOp, Expr, compare, compare_nulls_last, is_true};
+use super::expr::{BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, is_true};
 use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey};
 use crate::access::btree::BTree;
 use crate::access::heap::HeapFile;
@@ -965,6 +965,71 @@ fn build_with(
             Box::new(Timed { input: op, stats })
         }
     })
+}
+
+/// Runs the subqueries in the expressions of `plan` and keeps their
+/// results in place (with `ins`, timing their nodes).
+pub fn run_subplans(
+    plan: &mut Plan,
+    env: &Arc<ExecEnv>,
+    mut ins: Option<&mut Instrument>,
+) -> Result<()> {
+    plan.for_each_subplan(&mut |sp| run_subplan(sp, env, ins.as_deref_mut()))
+}
+
+/// Runs the subqueries of `e`, as [`run_subplans`].
+pub fn run_expr_subplans(
+    e: &mut Expr,
+    env: &Arc<ExecEnv>,
+    mut ins: Option<&mut Instrument>,
+) -> Result<()> {
+    e.for_each_subplan(&mut |sp| run_subplan(sp, env, ins.as_deref_mut()))
+}
+
+/// Runs one subquery (after those in its own plan) and stores its result.
+/// It runs before the enclosing plan, even if that plan would never use
+/// it (PostgreSQL runs an InitPlan at its first use).
+fn run_subplan(
+    sp: &mut SubPlan,
+    env: &Arc<ExecEnv>,
+    mut ins: Option<&mut Instrument>,
+) -> Result<()> {
+    run_subplans(&mut sp.plan, env, ins.as_deref_mut())?;
+    let mut op = build_with(&sp.plan, env, ins)?;
+    sp.result = Some(match sp.kind {
+        SubKind::Scalar => match op.next()? {
+            None => SubResult::Value(Value::Null),
+            Some(row) => {
+                if op.next()?.is_some() {
+                    return Err(SqlError::new(
+                        super::error::code::CARDINALITY_VIOLATION,
+                        "more than one row returned by a subquery used as an expression",
+                    ));
+                }
+                SubResult::Value(row.into_iter().next().unwrap_or(Value::Null))
+            }
+        },
+        SubKind::Exists => SubResult::Value(Value::Bool(op.next()?.is_some())),
+        SubKind::In(_) => {
+            let mut keys = HashSet::new();
+            let mut has_null = false;
+            while let Some(row) = op.next()? {
+                match row.first() {
+                    None | Some(Value::Null) => has_null = true,
+                    Some(v) => {
+                        let mut k = Vec::new();
+                        group_key(std::slice::from_ref(v), &mut k);
+                        keys.insert(k);
+                    }
+                }
+            }
+            SubResult::Set {
+                keys: Arc::new(keys),
+                has_null,
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Runs `plan` to completion.

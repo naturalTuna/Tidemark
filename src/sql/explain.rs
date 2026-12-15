@@ -9,13 +9,17 @@
 //! EXPLAIN ANALYZE runs the statement and adds to each node its actual
 //! time to the first row and in all (milliseconds, including its inputs)
 //! and its row count, then the whole statement's execution time.
+//!
+//! Subqueries in expressions are shown as `InitPlan n`, listed under the
+//! node whose expressions use them, numbered in the order they are printed.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use super::binder::Bound;
 use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
-use super::expr::{Expr, Func};
+use super::expr::{Expr, Func, SubKind, SubPlan};
 use super::plan::{AggCall, AggFunc, JoinKind, Plan};
 use super::planner;
 use crate::types::Value;
@@ -31,6 +35,7 @@ pub struct Analysis {
 /// The lines of the plan of `bound` (already optimized; with `analysis`,
 /// the plan it was run with).
 pub fn lines(bound: &Bound, analysis: Option<&Analysis>) -> Vec<String> {
+    INIT_PLANS.with(|r| r.borrow_mut().clear());
     let mut out = Vec::new();
     let ctx = Ctx {
         nodes: analysis.map(|a| &a.nodes),
@@ -64,6 +69,10 @@ pub fn lines(bound: &Bound, analysis: Option<&Analysis>) -> Vec<String> {
             })
         });
         out.push(format!("{head}{}", actual.unwrap_or_default()));
+        if let Bound::Update { assignments, .. } = bound {
+            let subs: Vec<&SubPlan> = assignments.iter().flat_map(|(_, e)| subplans(e)).collect();
+            init_plans(&subs, &ctx, 2, &mut out);
+        }
         node(plan, &ctx.with(plan), 2, true, &mut out);
     }
     if let Some(a) = analysis {
@@ -125,8 +134,120 @@ fn qualify(plan: &Plan) -> bool {
     scans(plan) > 1
 }
 
+thread_local! {
+    /// The subqueries numbered so far by the EXPLAIN being printed (by
+    /// address; `InitPlan n` is entry n - 1).
+    static INIT_PLANS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The number shown for subquery `sp`, assigned when first printed.
+fn init_plan_number(sp: &SubPlan) -> usize {
+    let addr = sp as *const SubPlan as usize;
+    INIT_PLANS.with(|r| {
+        let mut r = r.borrow_mut();
+        match r.iter().position(|&a| a == addr) {
+            Some(i) => i + 1,
+            None => {
+                r.push(addr);
+                r.len()
+            }
+        }
+    })
+}
+
+/// The subqueries in `e` (not those inside their plans).
+fn subplans(e: &Expr) -> Vec<&SubPlan> {
+    fn go<'a>(e: &'a Expr, out: &mut Vec<&'a SubPlan>) {
+        match e {
+            Expr::SubPlan(sp) => {
+                out.push(sp);
+                if let SubKind::In(arg) = &sp.kind {
+                    go(arg, out);
+                }
+            }
+            Expr::Const(_) | Expr::Column(_) | Expr::Param(_) | Expr::TxnStart => {}
+            Expr::Neg(a) | Expr::Not(a) => go(a, out),
+            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => go(arg, out),
+            Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
+                go(l, out);
+                go(r, out);
+            }
+            Expr::Case { whens, otherwise } => {
+                for (c, t) in whens {
+                    go(c, out);
+                    go(t, out);
+                }
+                if let Some(o) = otherwise {
+                    go(o, out);
+                }
+            }
+            Expr::Like { arg, pattern, .. } => {
+                go(arg, out);
+                go(pattern, out);
+            }
+            Expr::InList { arg, list, .. } => {
+                go(arg, out);
+                list.iter().for_each(|x| go(x, out));
+            }
+            Expr::Coalesce(args) | Expr::Func { args, .. } => args.iter().for_each(|x| go(x, out)),
+        }
+    }
+    let mut out = Vec::new();
+    go(e, &mut out);
+    out
+}
+
+/// The expressions of `plan` itself (not of its inputs).
+fn own_exprs(plan: &Plan) -> Vec<&Expr> {
+    match plan {
+        Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => filter.iter().collect(),
+        Plan::Values { rows, .. } => rows.iter().flatten().collect(),
+        Plan::Filter { pred, .. } => vec![pred],
+        Plan::Project { exprs, .. } => exprs.iter().collect(),
+        Plan::NestedLoop { on, .. } => on.iter().collect(),
+        Plan::HashJoin {
+            left_keys,
+            right_keys,
+            residual,
+            ..
+        } => left_keys
+            .iter()
+            .chain(right_keys)
+            .chain(residual.iter())
+            .collect(),
+        Plan::Aggregate { group_by, aggs, .. } => group_by
+            .iter()
+            .chain(aggs.iter().filter_map(|a| a.arg.as_ref()))
+            .collect(),
+        Plan::Sort { keys, .. } => keys.iter().map(|k| &k.expr).collect(),
+        Plan::Distinct { .. } | Plan::Limit { .. } => Vec::new(),
+    }
+}
+
+/// Appends `InitPlan n` and the plan of each subquery, at `indent`.
+fn init_plans(subs: &[&SubPlan], ctx: &Ctx<'_>, indent: usize, out: &mut Vec<String>) {
+    let pad = " ".repeat(indent);
+    for sp in subs {
+        out.push(format!("{pad}InitPlan {}", init_plan_number(sp)));
+        node(&sp.plan, &ctx.with(&sp.plan), indent + 2, true, out);
+    }
+}
+
 /// Appends the lines of `plan` at `indent`; `child` adds the `->` arrow.
 fn node(plan: &Plan, ctx: &Ctx<'_>, indent: usize, child: bool, out: &mut Vec<String>) {
+    node_with(plan, ctx, indent, child, Vec::new(), out)
+}
+
+/// [`node`], also listing `above`: the subqueries of projections folded
+/// into this node.
+fn node_with<'p>(
+    plan: &'p Plan,
+    ctx: &Ctx<'_>,
+    indent: usize,
+    child: bool,
+    mut above: Vec<&'p SubPlan>,
+    out: &mut Vec<String>,
+) {
     let q = ctx.q;
     let pad = " ".repeat(indent);
     let arrow = if child { "->  " } else { "" };
@@ -172,7 +293,10 @@ fn node(plan: &Plan, ctx: &Ctx<'_>, indent: usize, child: bool, out: &mut Vec<St
             "Filter".to_owned()
         }
         // Projections are folded into their input.
-        Plan::Project { input, .. } => return node(input, ctx, indent, child, out),
+        Plan::Project { input, exprs } => {
+            above.extend(exprs.iter().flat_map(subplans));
+            return node_with(input, ctx, indent, child, above, out);
+        }
         Plan::NestedLoop {
             left,
             right,
@@ -280,6 +404,9 @@ fn node(plan: &Plan, ctx: &Ctx<'_>, indent: usize, child: bool, out: &mut Vec<St
         out.push(format!("{detail}{d}"));
     }
     let next = indent + if child { 6 } else { 2 };
+    let mut subs: Vec<&SubPlan> = own_exprs(plan).into_iter().flat_map(subplans).collect();
+    subs.extend(above);
+    init_plans(&subs, ctx, next, out);
     for i in inputs {
         node(i, ctx, next, true, out);
     }
@@ -426,6 +553,14 @@ fn expr(e: &Expr, l: &[String]) -> String {
             };
             let items: Vec<String> = args.iter().map(x).collect();
             format!("{name}({})", items.join(", "))
+        }
+        Expr::SubPlan(sp) => {
+            let n = init_plan_number(sp);
+            match &sp.kind {
+                SubKind::Scalar => format!("(InitPlan {n})"),
+                SubKind::Exists => format!("EXISTS(InitPlan {n})"),
+                SubKind::In(arg) => format!("({} IN (InitPlan {n}))", x(arg)),
+            }
         }
     }
 }

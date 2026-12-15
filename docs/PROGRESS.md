@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (서브쿼리/CTE 단위 1: FROM 서브쿼리와 WITH)
+마지막 갱신: 2026-12-16 (서브쿼리/CTE 단위 2: 식 안의 비상관 서브쿼리)
 
 ## 진행률
 
@@ -80,6 +80,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 
 10. (진행 중, 2026-12-16) 서브쿼리/CTE. 단위 순서(추천): 1 FROM 서브쿼리와 비재귀 WITH, 2 식 안의 비상관 서브쿼리(스칼라, IN, EXISTS), 3 상관 서브쿼리, 4 WITH RECURSIVE. 설계는 `docs/notes.md` "Subqueries and CTEs"(DESIGN 반영 대기).
    단위 1(완료): FROM의 서브쿼리(별칭과 컬럼 별칭, 별칭 없음 허용은 PG 16과 같음)와 WITH. CTE는 WITH 위치에서 한 번 바인딩해 검사하고(참조 안 된 CTE의 오류도 보고), 참조마다 계획을 복사한다(항상 inline; MATERIALIZED는 받아들이고 무시). 플래너가 Project를 넘어(식 치환) 그리고 Sort를 넘어 조건을 밀어 넣어 바깥 WHERE가 서브쿼리 안의 스캔과 인덱스에 닿는다(Aggregate·Distinct·Limit에서 멈춤). LATERAL, WITH RECURSIVE, DML CTE는 0A000. 테스트 `sql::subquery_tests` 4개.
+   단위 2(완료): 식 안의 비상관 서브쿼리. 스칼라(행 없으면 NULL, 두 행이면 21000), EXISTS, `x [NOT] IN (SELECT ...)`(공통 타입, 3값 논리). `Expr::SubPlan`(PG의 InitPlan)으로 바인딩하고 실행마다 본 계획 전에 한 번 돌려 결과를 노드에 제자리 저장한다(IN은 해시 집합). EXPLAIN은 쓰는 노드 아래 `InitPlan n`, ANALYZE도 서브쿼리 노드 시간을 보인다. PG와 다른 점: 쓰이지 않아도 먼저 실행(오류도 남), 서브쿼리 값으로 index scan 못 함, semi-join 변환 없음. 상관 서브쿼리는 0A000(단위 3). 테스트 `sql::subquery_tests` 5개 추가.
 
 원격 저장소 이름이 바뀌었다: `git@github.com:naturalTuna/Tidemark.git` (옛 StampDB).
 

@@ -67,9 +67,10 @@ sudo 없이 홈 디렉터리에 소스 빌드한다 (RHEL 9 기준, 이 VM에서
 # 없으면 `dnf download perl-FindBin ...` 후 rpm2cpio로 ~/pgsrc/perlrpm에 풀고 PERL5LIB로 지정
 export PATH=$HOME/pgsrc/local/bin:$PATH
 export PERL5LIB=$HOME/pgsrc/perlrpm/usr/share/perl5:$HOME/pgsrc/perlrpm/usr/lib64/perl5/vendor_perl
+# libpq TLS(sslmode, channel_binding)에는 --with-openssl과 openssl-devel이 필요하다 (2026-12-17 sudo dnf install openssl-devel 후 다시 빌드)
 cd ~/pgsrc/postgresql-18.3
-./configure --prefix=$HOME/pg18 --without-readline --without-zlib --without-icu --without-zstd --without-lz4
-make -j4 && make install
+./configure --prefix=$HOME/pg18 --without-readline --without-zlib --without-icu --without-zstd --without-lz4 --with-openssl
+make -j2 && make install
 
 # C locale 클러스터, 유닉스 소켓만 (TCP 수신 없음)
 ~/pg18/bin/initdb -D ~/pgdata --locale=C -E UTF8 -A trust -U postgres
@@ -100,14 +101,14 @@ echo 'my-secret' > ~/pw
 - 설정은 `<dir>/tidemark.conf`(PG 형식)와 `-c 이름=값`. 외부 접속은 `listen_addresses`와 `<dir>/access.conf` 규칙이 함께 허용해야 된다.
 - 사용자: initdb의 `-U`(기본 $USER)가 부트스트랩 superuser, `--pwfile`의 첫 줄이 그 비밀번호(SCRAM verifier로 저장). 나머지는 SQL로 `CREATE USER bob PASSWORD '...'`, `ALTER ROLE bob SUPERUSER`, `DROP ROLE bob` (superuser만). 테이블 권한(GRANT)은 없다: 로그인한 사용자는 모든 테이블을 쓸 수 있다.
 - `access.conf`: 한 줄에 `<사용자|all> <IP|CIDR|loopback|all> <trust|scram-sha-256|reject>`, 위에서부터 첫 일치. 기본은 `all loopback trust`, `all all scram-sha-256`. 파일을 고치면 다음 접속부터 반영된다(재시작·reload 없음; 틀린 새 버전은 서버 로그에 남기고 이전 규칙 유지).
-- TLS(36번): 데이터 디렉터리에 `server.crt`(체인 포함 가능)와 `server.key`(`chmod 600`)를 두고 `ssl = on`. 클라이언트가 SSLRequest를 보내면 TLS로 넘어간다(psql `sslmode=require`/`verify-full`). 평문 접속도 계속 받는다. 확인용 자체 서명: `openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -days 365 -subj /CN=localhost -addext subjectAltName=DNS:localhost`. ~/pg18의 psql은 OpenSSL 없이 빌드됐으므로 TLS를 확인하려면 PG를 `--with-openssl`로 다시 빌드하거나 `openssl s_client -connect 127.0.0.1:5432 -starttls postgres`를 쓴다. 인증서를 바꾸면 재시작해야 한다. access.conf 규칙 끝에 `ssl`을 붙이면 TLS 접속에만, `nossl`이면 평문 접속에만 적용된다(예: `all all scram-sha-256 ssl` 다음 줄 `all all reject`로 원격은 TLS 강제). 세션별 TLS는 `SELECT * FROM pg_stat_ssl;`. TLS 연결의 scram-sha-256 규칙은 SCRAM-SHA-256-PLUS(채널 바인딩)도 알린다: libpq `channel_binding=require`로 중간자의 다른 인증서를 거부할 수 있다(RSA-PSS·Ed25519 인증서는 바인딩 없음).
+- TLS(36번): 데이터 디렉터리에 `server.crt`(체인 포함 가능)와 `server.key`(`chmod 600`)를 두고 `ssl = on`. 클라이언트가 SSLRequest를 보내면 TLS로 넘어간다(psql `sslmode=require`/`verify-full`). 평문 접속도 계속 받는다. 확인용 자체 서명: `openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -days 365 -subj /CN=localhost -addext subjectAltName=DNS:localhost`. ~/pg18의 psql은 `--with-openssl`로 빌드되어 `sslmode`·`channel_binding`을 쓸 수 있다(`openssl s_client -connect 127.0.0.1:5432 -starttls postgres`로도 확인 가능). 키가 RSA-PSS(PKCS#8 `rsassaPss`)이면 rustls가 읽지 못해 기동이 실패한다: RSA 키에 PSS 서명(`-sigopt rsa_padding_mode:pss`)은 된다. 인증서를 바꾸면 재시작해야 한다. access.conf 규칙 끝에 `ssl`을 붙이면 TLS 접속에만, `nossl`이면 평문 접속에만 적용된다(예: `all all scram-sha-256 ssl` 다음 줄 `all all reject`로 원격은 TLS 강제). 세션별 TLS는 `SELECT * FROM pg_stat_ssl;`. TLS 연결의 scram-sha-256 규칙은 SCRAM-SHA-256-PLUS(채널 바인딩)도 알린다: libpq `channel_binding=require`로 중간자의 다른 인증서를 거부할 수 있다(RSA-PSS 서명·Ed25519 인증서는 -PLUS를 알리지 않으므로 `require`는 실패하고 `prefer`는 일반 SCRAM으로 붙는다).
 - 25번 이전에 만든 데이터 디렉터리는 sys_user가 없어 기동할 수 없다: initdb를 다시 한다. 예전 `allowed_clients` 설정이 tidemark.conf에 있으면 지운다(알 수 없는 설정으로 기동 오류).
 - 스키마 조회: `SHOW TABLES;`, `DESCRIBE t;`(또는 `DESC t`, `SHOW COLUMNS FROM t`), 뷰 `tm_tables`, `tm_columns`, `tm_indexes`, `tm_constraints`, `tm_users`. 대기 통계: `SELECT * FROM tm_wait_events;`(기동 뒤 누적, 마이크로초). psql의 `\d` 계열은 pg_catalog가 없어 동작하지 않는다.
 - 문장 취소: psql에서 Ctrl+C(클라이언트의 CancelRequest), 또는 다른 세션에서 `SELECT pg_cancel_backend(<pid>);`(pid는 `pg_stat_activity`; superuser는 모든 세션, 그 밖은 자기 사용자의 세션만). 실행 중인 문장은 57014로 끝나고 블록은 실패 상태가 된다. 인자는 정수 리터럴만 받는다(`... FROM pg_stat_activity` 형태는 아직 없음).
 - `statement_timeout`: `SET statement_timeout = '30s';` 또는 tidemark.conf의 `statement_timeout = 30s`(기본 0 = 없음). 문장마다 적용된다(한 메시지의 여러 문장도 각각). 테스트나 확인에는 `SELECT pg_sleep(5);`.
 - 종료는 Ctrl+C 또는 `kill -TERM <pid>` (세션에 57P01을 보내고 체크포인트 후 종료).
 - 아래 절들의 `tidemark_base_backup()`·`pg_switch_wal()`은 superuser만 부를 수 있고, 다른 호스트에서 붙는 psql은 기본 규칙(`all all scram-sha-256`)에 따라 비밀번호가 있는 사용자여야 한다.
-- 실제 psql로 서버를 확인하는 테스트 (SCRAM 로그인, 사용자 생성·권한, SHOW TABLES/DESCRIBE, Ctrl+C 취소 포함): `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+- 실제 psql로 서버를 확인하는 테스트 (SCRAM 로그인, 사용자 생성·권한, SHOW TABLES/DESCRIBE, Ctrl+C 취소, TLS 채널 바인딩 포함; 채널 바인딩 테스트는 OpenSSL로 빌드한 psql 필요): `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
 ## WAL 아카이브, 베이스 백업, 시점 복구 (DESIGN r16, r17)
 

@@ -1,13 +1,16 @@
 //! The server with a real psql (libpq): SCRAM-SHA-256 login, simple and
 //! extended protocol, role management, SHOW TABLES/DESCRIBE, COPY FROM
-//! STDIN and TO STDOUT, cancel (Ctrl-C). Ignored by default: run with the
-//! path of a PostgreSQL 18 psql, e.g.
+//! STDIN and TO STDOUT, cancel (Ctrl-C), and SCRAM-SHA-256-PLUS channel
+//! binding over TLS (needs a psql built with OpenSSL). Ignored by default:
+//! run with the path of a PostgreSQL 18 psql, e.g.
 //! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
 mod common;
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const SCRIPT: &str = r"
@@ -38,13 +41,15 @@ SELECT count(*) FROM acct;
 COPY (SELECT id, owner, bal FROM acct ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER);
 ";
 
-/// Runs `script` through psql as `user` with `password`; returns the
-/// non-empty stdout lines and stderr.
+/// Runs `script` through psql as `user` with `password`, connecting with
+/// `db` (a database name or a conninfo string); returns the non-empty
+/// stdout lines and stderr.
 fn run_psql(
     psql: &str,
     port: &str,
     user: &str,
     password: &str,
+    db: &str,
     script: &str,
 ) -> (Vec<String>, String) {
     let mut child = Command::new(psql)
@@ -59,7 +64,8 @@ fn run_psql(
             "-U",
             user,
             "-d",
-            "shop",
+            db,
+            "-w",
         ])
         .env("PGPASSWORD", password)
         .stdin(Stdio::piped())
@@ -82,19 +88,20 @@ fn run_psql(
     (lines, String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
-#[test]
-#[ignore = "needs TIDEMARK_PSQL"]
-fn psql_session() {
+fn psql_path() -> String {
     let Ok(psql) = std::env::var("TIDEMARK_PSQL") else {
         panic!("set TIDEMARK_PSQL to a psql binary");
     };
-    let bin = env!("CARGO_BIN_EXE_tidemark");
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let data = dir.path().join("data");
-    let pwfile = dir.path().join("pw");
+    psql
+}
+
+/// Creates a cluster in `data` whose bootstrap superuser `alice` logs in
+/// with SCRAM-SHA-256 everywhere.
+fn initdb(data: &Path) {
+    let pwfile = data.with_extension("pw");
     std::fs::write(&pwfile, "al1ce-secret\n").unwrap();
     assert!(
-        Command::new(bin)
+        Command::new(env!("CARGO_BIN_EXE_tidemark"))
             .args([
                 "initdb",
                 "-U",
@@ -105,39 +112,62 @@ fn psql_session() {
             ])
             .arg(&pwfile)
             .arg("-D")
-            .arg(&data)
+            .arg(data)
             .status()
             .unwrap()
             .success()
     );
+}
+
+/// Starts the server on a free loopback port with the extra `-c`
+/// settings and waits until it accepts connections.
+fn start_server(data: &Path, settings: &[&str]) -> (Child, String) {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port()
         .to_string();
-    let mut server = Command::new(bin)
-        .args(["server", "-D"])
-        .arg(&data)
-        .args([
-            "-c",
-            &format!("port={port}"),
-            "-c",
-            "listen_addresses=127.0.0.1",
-        ])
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tidemark"));
+    cmd.args(["server", "-D"]).arg(data).args([
+        "-c",
+        &format!("port={port}"),
+        "-c",
+        "listen_addresses=127.0.0.1",
+    ]);
+    for setting in settings {
+        cmd.args(["-c", setting]);
+    }
+    let server = cmd.stderr(Stdio::null()).spawn().unwrap();
     let deadline = Instant::now() + common::DEADLINE;
     while std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
+    (server, port)
+}
+
+fn stop_server(mut server: Child) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &server.id().to_string()])
+        .status();
+    assert!(server.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "needs TIDEMARK_PSQL"]
+fn psql_session() {
+    let psql = psql_path();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = dir.path().join("data");
+    initdb(&data);
+    let (server, port) = start_server(&data, &[]);
     let (alice, alice_err) = run_psql(
         &psql,
         &port,
         "alice",
         "al1ce-secret",
+        "shop",
         &format!("{SCRIPT}{COPY_SCRIPT}"),
     );
     let (bob, bob_err) = run_psql(
@@ -145,10 +175,11 @@ fn psql_session() {
         &port,
         "bob",
         "b0b-secret",
+        "shop",
         "SELECT current_user, owner FROM acct ORDER BY id;\nDROP ROLE alice;\n",
     );
-    let (_, wrong_err) = run_psql(&psql, &port, "bob", "wrong", "SELECT 1;\n");
-    let (_, ghost_err) = run_psql(&psql, &port, "ghost", "wrong", "SELECT 1;\n");
+    let (_, wrong_err) = run_psql(&psql, &port, "bob", "wrong", "shop", "SELECT 1;\n");
+    let (_, ghost_err) = run_psql(&psql, &port, "ghost", "wrong", "shop", "SELECT 1;\n");
     // Ctrl-C: psql sends a cancel request on a new connection.
     let started = Instant::now();
     let sleeper = Command::new(&psql)
@@ -176,10 +207,7 @@ fn psql_session() {
     let canceled = sleeper.wait_with_output().unwrap();
     let cancel_err = String::from_utf8_lossy(&canceled.stderr).into_owned();
     assert!(started.elapsed() < Duration::from_secs(300), "not canceled");
-    let _ = Command::new("kill")
-        .args(["-TERM", &server.id().to_string()])
-        .status();
-    assert!(server.wait().unwrap().success());
+    stop_server(server);
     assert!(
         cancel_err.contains("ERROR:  canceling statement due to user request"),
         "{cancel_err}"
@@ -234,5 +262,84 @@ fn psql_session() {
             err.contains("password authentication failed for user"),
             "{err}"
         );
+    }
+}
+
+/// libpq's `channel_binding=require` against the server's
+/// tls-server-end-point binding: the hash follows the certificate's
+/// signature (SHA-256 for RSA, SHA-384 for P-384), and an Ed25519
+/// certificate offers no -PLUS, so libpq refuses `require` but `prefer`
+/// logs in with plain SCRAM-SHA-256.
+#[test]
+#[ignore = "needs TIDEMARK_PSQL built with OpenSSL"]
+fn psql_channel_binding() {
+    let psql = psql_path();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = dir.path().join("data");
+    initdb(&data);
+    let ssl_row = "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid();\n";
+    for (alg, binds) in [
+        (&rcgen::PKCS_RSA_SHA256, true),
+        (&rcgen::PKCS_ECDSA_P384_SHA384, true),
+        (&rcgen::PKCS_ED25519, false),
+    ] {
+        let key = rcgen::KeyPair::generate_for(alg).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_file = data.join("server.crt");
+        std::fs::write(&cert_file, cert.pem()).unwrap();
+        let key_file = data.join("server.key");
+        std::fs::write(&key_file, key.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (server, port) = start_server(&data, &["ssl=on"]);
+        let conninfo = |cb: &str| {
+            format!(
+                "dbname=shop sslmode=verify-full sslrootcert={} channel_binding={cb}",
+                cert_file.display()
+            )
+        };
+        let (required, required_err) = run_psql(
+            &psql,
+            &port,
+            "alice",
+            "al1ce-secret",
+            &conninfo("require"),
+            ssl_row,
+        );
+        let (preferred, preferred_err) = run_psql(
+            &psql,
+            &port,
+            "alice",
+            "al1ce-secret",
+            &conninfo("prefer"),
+            ssl_row,
+        );
+        let (_, wrong_err) = run_psql(
+            &psql,
+            &port,
+            "alice",
+            "wrong",
+            &conninfo("require"),
+            ssl_row,
+        );
+        stop_server(server);
+        assert_eq!(preferred, ["t|TLSv1.3"], "{alg:?}: {preferred_err}");
+        if binds {
+            assert_eq!(required, ["t|TLSv1.3"], "{alg:?}: {required_err}");
+            assert!(
+                wrong_err.contains("password authentication failed for user \"alice\""),
+                "{alg:?}: {wrong_err}"
+            );
+        } else {
+            assert!(required.is_empty(), "{alg:?}: {required:?}");
+            assert!(
+                required_err.contains(
+                    "server did not offer an authentication method that supports channel binding"
+                ),
+                "{alg:?}: {required_err}"
+            );
+        }
     }
 }

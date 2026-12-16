@@ -32,14 +32,15 @@ use pgwire::messages::{
     DecodeContext, PgWireBackendMessage as B, PgWireFrontendMessage as F, ProtocolVersion,
     SslNegotiationMetaMessage,
 };
-use rustls::ServerConfig;
 use sqlparser::ast;
 
 use super::Shared;
 use super::access::Method;
 use super::log::log;
-use super::tls::Stream;
-use crate::auth::scram::{ScramError, ServerExchange, Verifier};
+use super::tls::{Stream, TlsServer};
+use crate::auth::scram::{
+    Binding, MECHANISM, MECHANISM_PLUS, ScramError, ServerExchange, Verifier,
+};
 use crate::catalog::UserInfo;
 use crate::sql::binder::{CopySource, Kind, classify};
 use crate::sql::datum::format_value;
@@ -49,9 +50,6 @@ use crate::sql::plan::OutCol;
 use crate::sql::settings::SERVER_VERSION;
 use crate::sql::{CopyOut, Database, QueryResult, Session};
 use crate::types::{DataType, Value};
-
-/// The only SASL mechanism offered (no -PLUS: no TLS to bind to).
-const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
 
 /// Flush the output buffer once it holds this much.
 const FLUSH_AT: usize = 64 * 1024;
@@ -116,7 +114,7 @@ enum PortalStmt {
 pub fn serve(
     db: Option<&Arc<Database>>,
     shared: &Shared,
-    tls: Option<&Arc<ServerConfig>>,
+    tls: Option<&Arc<TlsServer>>,
     stream: TcpStream,
     peer: SocketAddr,
 ) {
@@ -147,7 +145,7 @@ pub fn serve(
 struct Conn {
     stream: Stream,
     /// The TLS configuration when ssl = on.
-    tls: Option<Arc<ServerConfig>>,
+    tls: Option<Arc<TlsServer>>,
     input: BytesMut,
     out: BytesMut,
     ctx: DecodeContext,
@@ -273,7 +271,7 @@ impl Conn {
                 "received unencrypted data after SSL request".into(),
             ));
         }
-        let (config, sock) = (config.clone(), sock.try_clone()?);
+        let (config, sock) = (config.config.clone(), sock.try_clone()?);
         self.out.put_u8(b'S');
         self.flush()?;
         self.stream = Stream::accept_tls(sock, config)?;
@@ -481,18 +479,25 @@ impl Conn {
         Ok(Some(info))
     }
 
-    /// The SASL SCRAM-SHA-256 exchange; `None` if the client left or
-    /// broke the protocol.
+    /// The SASL SCRAM-SHA-256 exchange, offering SCRAM-SHA-256-PLUS
+    /// first over TLS when the certificate allows channel binding;
+    /// `None` if the client left or broke the protocol.
     fn scram(
         &mut self,
         verifier: Option<Verifier>,
         user: &str,
         secret: &[u8],
     ) -> Result<Option<std::result::Result<(), ScramError>>> {
-        let mut exchange = ServerExchange::new(verifier, user, secret);
-        self.send(B::Authentication(Authentication::SASL(vec![
-            SCRAM_MECHANISM.to_owned(),
-        ])))?;
+        let end_point = match (&self.stream, &self.tls) {
+            (Stream::Tls(_), Some(tls)) => tls.end_point.clone(),
+            _ => None,
+        };
+        let mut mechanisms = vec![MECHANISM.to_owned()];
+        if end_point.is_some() {
+            // The preferred one first, as PostgreSQL lists them.
+            mechanisms.insert(0, MECHANISM_PLUS.to_owned());
+        }
+        self.send(B::Authentication(Authentication::SASL(mechanisms)))?;
         self.flush()?;
         let Some(m) = self.password_message()? else {
             return Ok(None);
@@ -500,13 +505,19 @@ impl Conn {
         let first = m
             .into_sasl_initial_response()
             .map_err(|e| ConnError::Protocol(e.to_string()))?;
-        if first.auth_method != SCRAM_MECHANISM {
-            self.fatal(
-                code::PROTOCOL_VIOLATION,
-                "client selected an invalid SASL authentication mechanism",
-            )?;
-            return Ok(None);
-        }
+        let binding = match (first.auth_method.as_str(), end_point) {
+            (MECHANISM, None) => Binding::NotOffered,
+            (MECHANISM, Some(_)) => Binding::Offered,
+            (MECHANISM_PLUS, Some(data)) => Binding::Used(data),
+            _ => {
+                self.fatal(
+                    code::PROTOCOL_VIOLATION,
+                    "client selected an invalid SASL authentication mechanism",
+                )?;
+                return Ok(None);
+            }
+        };
+        let mut exchange = ServerExchange::new(verifier, user, secret, binding);
         let server_first = match exchange.client_first(first.data.as_deref().unwrap_or(&[])) {
             Ok(s) => s,
             Err(e) => return Ok(Some(Err(e))),

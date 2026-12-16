@@ -9,10 +9,12 @@
 //!
 //! The server stores only a verifier (StoredKey, ServerKey), in
 //! PostgreSQL's text format, so a stolen catalog does not reveal the
-//! password and cannot be replayed as one. There is no TLS, so channel
-//! binding (SCRAM-SHA-256-PLUS, gs2 flag `p`) is not offered. Passwords are
-//! not SASLprep-normalized (see docs/notes.md): ASCII passwords match
-//! PostgreSQL clients exactly.
+//! password and cannot be replayed as one. Over TLS the server also offers
+//! SCRAM-SHA-256-PLUS with `tls-server-end-point` channel binding (RFC
+//! 5929): the client mixes the hash of the server's certificate into the
+//! proof, so a man in the middle holding another certificate cannot relay
+//! the exchange. Passwords are not SASLprep-normalized (see
+//! docs/notes.md): ASCII passwords match PostgreSQL clients exactly.
 
 use std::fmt;
 
@@ -25,6 +27,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// The SASL mechanism name.
 pub const MECHANISM: &str = "SCRAM-SHA-256";
+/// The mechanism with channel binding.
+pub const MECHANISM_PLUS: &str = "SCRAM-SHA-256-PLUS";
+/// The one channel binding type supported (PostgreSQL's too).
+pub const BINDING_TYPE: &str = "tls-server-end-point";
 /// PBKDF2 iterations for new verifiers (PostgreSQL's default).
 pub const ITERATIONS: u32 = 4096;
 /// Salt length for new verifiers (PostgreSQL's default).
@@ -40,8 +46,18 @@ pub enum ScramError {
     #[error("malformed SCRAM message: {0}")]
     Malformed(&'static str),
 
-    #[error("channel binding is not supported")]
-    ChannelBinding,
+    #[error("unsupported SCRAM channel-binding type \"{0}\"")]
+    UnsupportedBinding(String),
+
+    /// Flag `y` on a connection where the server offered binding: the
+    /// client was led to believe it does not (a downgrade).
+    #[error(
+        "SCRAM channel binding negotiation error: the client supports SCRAM channel binding but thinks the server does not, however this server does support channel binding"
+    )]
+    BindingNegotiation,
+
+    #[error("SCRAM channel binding check failed")]
+    BindingCheck,
 
     #[error("client uses authorization identity, but it is not supported")]
     AuthorizationIdentity,
@@ -198,6 +214,18 @@ fn valid_nonce(n: &str) -> bool {
     !n.is_empty() && n.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b',')
 }
 
+/// What the connection offers and the client chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// No binding offered: plaintext, or a certificate whose hash type is
+    /// not defined.
+    NotOffered,
+    /// Offered, but the client chose plain SCRAM-SHA-256.
+    Offered,
+    /// The client chose SCRAM-SHA-256-PLUS; the server's binding data.
+    Used(Vec<u8>),
+}
+
 enum ServerState {
     Initial,
     SentFirst {
@@ -214,16 +242,23 @@ pub struct ServerExchange {
     verifier: Verifier,
     /// False for a mock exchange: it always fails at the end.
     genuine: bool,
+    binding: Binding,
     state: ServerState,
 }
 
 impl ServerExchange {
     /// `verifier` is the user's, or `None` for a mock exchange.
-    pub fn new(verifier: Option<Verifier>, user: &str, mock_secret: &[u8]) -> Self {
+    pub fn new(
+        verifier: Option<Verifier>,
+        user: &str,
+        mock_secret: &[u8],
+        binding: Binding,
+    ) -> Self {
         let genuine = verifier.is_some();
         Self {
             verifier: verifier.unwrap_or_else(|| Verifier::mock(user, mock_secret)),
             genuine,
+            binding,
             state: ServerState::Initial,
         }
     }
@@ -243,9 +278,29 @@ impl ServerExchange {
         let (flag, rest) = s
             .split_once(',')
             .ok_or(ScramError::Malformed("missing gs2 header"))?;
+        // PostgreSQL's checks, in its order (read_client_first_message).
+        let used = matches!(self.binding, Binding::Used(_));
         match flag {
-            "n" | "y" => {}
-            f if f.starts_with("p=") => return Err(ScramError::ChannelBinding),
+            "n" | "y" if used => {
+                return Err(ScramError::Malformed(
+                    "the client selected SCRAM-SHA-256-PLUS, but the SCRAM message does not include channel binding data",
+                ));
+            }
+            "n" => {}
+            "y" if self.binding == Binding::Offered => {
+                return Err(ScramError::BindingNegotiation);
+            }
+            "y" => {}
+            f if f.starts_with("p=") => {
+                if !used {
+                    return Err(ScramError::Malformed(
+                        "the client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data",
+                    ));
+                }
+                if &f[2..] != BINDING_TYPE {
+                    return Err(ScramError::UnsupportedBinding(f[2..].to_owned()));
+                }
+            }
             _ => return Err(ScramError::Malformed("bad channel binding flag")),
         }
         let (authzid, bare) = rest
@@ -302,8 +357,18 @@ impl ServerExchange {
         let mut parts = s.split(',');
         let binding = base64::decode(attr(parts.next(), 'c')?)
             .ok_or(ScramError::Malformed("bad channel binding"))?;
-        if binding != gs2_header.as_bytes() {
-            return Err(ScramError::Malformed("unexpected channel binding"));
+        match &self.binding {
+            Binding::Used(data) => {
+                let mut expected = gs2_header.into_bytes();
+                expected.extend_from_slice(data);
+                if !ct_eq(&binding, &expected) {
+                    return Err(ScramError::BindingCheck);
+                }
+            }
+            _ if binding != gs2_header.as_bytes() => {
+                return Err(ScramError::Malformed("unexpected channel binding"));
+            }
+            _ => {}
         }
         if attr(parts.next(), 'r')? != nonce {
             return Err(ScramError::Malformed("nonce mismatch"));
@@ -334,19 +399,41 @@ impl ServerExchange {
 /// The client side, for tests and tools.
 pub struct Client {
     password: Vec<u8>,
+    gs2_header: String,
+    /// The channel binding data under SCRAM-SHA-256-PLUS.
+    binding: Vec<u8>,
     client_first_bare: String,
     nonce: String,
     server_signature: Option<Key>,
 }
 
 impl Client {
+    /// Plain SCRAM-SHA-256 (gs2 flag `n`).
     pub fn new(password: &str) -> Result<Self> {
         Ok(Self::with_nonce("", password, &random_nonce()?))
+    }
+
+    /// SCRAM-SHA-256-PLUS with `tls-server-end-point` data `binding`.
+    pub fn plus(password: &str, binding: &[u8]) -> Result<Self> {
+        let mut c = Self::new(password)?;
+        c.gs2_header = format!("p={BINDING_TYPE},,");
+        c.binding = binding.to_vec();
+        Ok(c)
+    }
+
+    /// Plain SCRAM-SHA-256 with gs2 flag `y`: the client supports binding
+    /// but believes the server does not.
+    pub fn without_binding_offered(password: &str) -> Result<Self> {
+        let mut c = Self::new(password)?;
+        c.gs2_header = "y,,".to_owned();
+        Ok(c)
     }
 
     fn with_nonce(user: &str, password: &str, nonce: &str) -> Self {
         Self {
             password: password.as_bytes().to_vec(),
+            gs2_header: "n,,".to_owned(),
+            binding: Vec::new(),
             client_first_bare: format!("n={user},r={nonce}"),
             nonce: nonce.to_owned(),
             server_signature: None,
@@ -354,7 +441,7 @@ impl Client {
     }
 
     pub fn client_first(&self) -> String {
-        format!("n,,{}", self.client_first_bare)
+        format!("{}{}", self.gs2_header, self.client_first_bare)
     }
 
     /// Takes server-first, returns client-final.
@@ -372,7 +459,9 @@ impl Client {
         let salted = salted_password(&self.password, &salt, iterations)?;
         let client_key = hmac(&salted, b"Client Key")?;
         let stored_key = sha256(&client_key);
-        let without_proof = format!("c={},r={nonce}", base64::encode(b"n,,"));
+        let mut cbind_input = self.gs2_header.as_bytes().to_vec();
+        cbind_input.extend_from_slice(&self.binding);
+        let without_proof = format!("c={},r={nonce}", base64::encode(&cbind_input));
         let auth_message = format!("{},{msg},{without_proof}", self.client_first_bare);
         let signature = hmac(&stored_key, auth_message.as_bytes())?;
         let mut proof = client_key;
@@ -416,7 +505,7 @@ mod tests {
 
     #[test]
     fn rfc7677_server() {
-        let mut ex = ServerExchange::new(Some(rfc_verifier()), "user", b"x");
+        let mut ex = ServerExchange::new(Some(rfc_verifier()), "user", b"x", Binding::NotOffered);
         let first = format!("n,,n=user,r={CLIENT_NONCE}");
         assert_eq!(
             ex.client_first_with_nonce(first.as_bytes(), SERVER_NONCE)
@@ -448,7 +537,7 @@ mod tests {
 
     /// Runs a full exchange; the result of the server's last step.
     fn exchange(stored: Option<Verifier>, password: &str) -> Result<()> {
-        let mut server = ServerExchange::new(stored, "alice", b"secret");
+        let mut server = ServerExchange::new(stored, "alice", b"secret", Binding::NotOffered);
         let mut client = Client::new(password)?;
         let first = server.client_first(client.client_first().as_bytes())?;
         let fin = client.server_first(&first)?;
@@ -510,10 +599,11 @@ mod tests {
     #[test]
     fn rejects_unsupported_client_first() {
         let v = rfc_verifier();
-        let ex = || ServerExchange::new(Some(v.clone()), "u", b"k");
+        let ex = || ServerExchange::new(Some(v.clone()), "u", b"k", Binding::NotOffered);
+        // Binding data on a mechanism without binding.
         assert!(matches!(
             ex().client_first(b"p=tls-server-end-point,,n=,r=abc"),
-            Err(ScramError::ChannelBinding)
+            Err(ScramError::Malformed(_))
         ));
         assert!(matches!(
             ex().client_first(b"n,a=bob,n=,r=abc"),
@@ -542,7 +632,7 @@ mod tests {
     fn rejects_tampered_client_final() {
         let v = rfc_verifier();
         let start = || {
-            let mut ex = ServerExchange::new(Some(v.clone()), "user", b"k");
+            let mut ex = ServerExchange::new(Some(v.clone()), "user", b"k", Binding::NotOffered);
             let first = format!("n,,n=user,r={CLIENT_NONCE}");
             ex.client_first_with_nonce(first.as_bytes(), SERVER_NONCE)
                 .unwrap();
@@ -570,10 +660,77 @@ mod tests {
             Err(ScramError::Failed)
         ));
         // client-final before client-first.
-        let mut ex = ServerExchange::new(Some(v.clone()), "user", b"k");
+        let mut ex = ServerExchange::new(Some(v.clone()), "user", b"k", Binding::NotOffered);
         assert!(matches!(
             ex.client_final(CLIENT_FINAL.as_bytes()),
             Err(ScramError::OutOfOrder)
+        ));
+    }
+
+    /// A full exchange with `client` against a server offering `binding`.
+    fn exchange_with(client: &mut Client, binding: Binding) -> Result<()> {
+        let v = Verifier::new("pw").unwrap();
+        let mut server = ServerExchange::new(Some(v), "alice", b"k", binding);
+        let first = server.client_first(client.client_first().as_bytes())?;
+        let fin = client.server_first(&first)?;
+        let last = server.client_final(fin.as_bytes())?;
+        client.server_final(&last)
+    }
+
+    #[test]
+    fn channel_binding() {
+        let data = b"certificate hash".to_vec();
+        let used = || Binding::Used(data.clone());
+        // -PLUS with the server's data.
+        let mut c = Client::plus("pw", &data).unwrap();
+        assert!(
+            c.client_first()
+                .starts_with("p=tls-server-end-point,,n=,r=")
+        );
+        exchange_with(&mut c, used()).unwrap();
+        // Other data (a man in the middle's certificate) fails the check,
+        // before the proof is looked at.
+        let mut c = Client::plus("pw", b"another certificate").unwrap();
+        assert!(matches!(
+            exchange_with(&mut c, used()),
+            Err(ScramError::BindingCheck)
+        ));
+        // -PLUS chosen, but no binding in the message ('n' or 'y').
+        for mut c in [
+            Client::new("pw").unwrap(),
+            Client::without_binding_offered("pw").unwrap(),
+        ] {
+            assert!(matches!(
+                exchange_with(&mut c, used()),
+                Err(ScramError::Malformed(_))
+            ));
+        }
+        // An unknown binding type.
+        let mut ex = ServerExchange::new(None, "u", b"k", used());
+        assert!(matches!(
+            ex.client_first(b"p=tls-unique,,n=,r=abc"),
+            Err(ScramError::UnsupportedBinding(t)) if t == "tls-unique"
+        ));
+        // Binding offered, the client says it supports binding but thinks
+        // the server does not: a downgrade.
+        let mut c = Client::without_binding_offered("pw").unwrap();
+        assert!(matches!(
+            exchange_with(&mut c, Binding::Offered),
+            Err(ScramError::BindingNegotiation)
+        ));
+        // Not offered: 'y' is fine; plain 'n' is fine either way.
+        let mut c = Client::without_binding_offered("pw").unwrap();
+        exchange_with(&mut c, Binding::NotOffered).unwrap();
+        let mut c = Client::new("pw").unwrap();
+        exchange_with(&mut c, Binding::Offered).unwrap();
+        // A mock exchange checks the binding first, like a real one.
+        let mut ex = ServerExchange::new(None, "nobody", b"k", used());
+        let mut c = Client::plus("pw", b"wrong").unwrap();
+        let first = ex.client_first(c.client_first().as_bytes()).unwrap();
+        let fin = c.server_first(&first).unwrap();
+        assert!(matches!(
+            ex.client_final(fin.as_bytes()),
+            Err(ScramError::BindingCheck)
         ));
     }
 }

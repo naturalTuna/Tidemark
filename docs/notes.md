@@ -124,8 +124,19 @@ rN once reviewed. Changes DESIGN r15 "SSLRequest gets 'N'" when `ssl = on`.
   rules by connection type (an optional `ssl`/`nossl` column, PG's
   hostssl/hostnossl) and the TLS version and cipher per session in
   tm_stat_activity (PG: pg_stat_ssl); 3 SCRAM-SHA-256-PLUS with
-  tls-server-end-point channel binding, which changes the DESIGN decision
-  "no -PLUS without TLS": needs an explicit go-ahead.
+  tls-server-end-point channel binding (done; the DESIGN change is r36).
+- Channel binding (unit 3, DESIGN r36): the `tls-server-end-point` hash
+  is computed at load from the first certificate's DER, reading the
+  signatureAlgorithm OID with a small DER walk (no X.509 crate): RSA
+  PKCS#1 and ECDSA with SHA-224/256/384/512, MD5 and SHA-1 mapped to
+  SHA-256, DSA with SHA-224/256. RSA-PSS (hash in the parameters) and
+  EdDSA get no -PLUS offer; PG offers it and fails during the exchange.
+  rcgen's default key is ECDSA P-384, so the test CA signs with
+  ecdsa-with-SHA384 and the binding hash is SHA-384. Errors are 08P01 as
+  PG's (`SCRAM channel binding check failed`, `... negotiation error`,
+  `malformed SCRAM message`, `unsupported SCRAM channel-binding type`),
+  without PG's DETAIL lines (folded into the message). Not checked against
+  libpq: ~/pg18 is built without OpenSSL.
 
 ## Constraints to enforce later
 

@@ -152,6 +152,8 @@ struct Client {
     s: Box<dyn Io>,
     buf: BytesMut,
     ctx: DecodeContext,
+    /// The server's certificate (DER) over TLS.
+    peer_cert: Option<Vec<u8>>,
 }
 
 impl Client {
@@ -172,6 +174,7 @@ impl Client {
             s,
             buf: BytesMut::new(),
             ctx,
+            peer_cert: None,
         }
     }
 
@@ -194,7 +197,10 @@ impl Client {
         while conn.is_handshaking() {
             conn.complete_io(&mut sock)?;
         }
-        Ok(Self::over(Box::new(rustls::StreamOwned::new(conn, sock))))
+        let cert = conn.peer_certificates().map(|c| c[0].to_vec());
+        let mut c = Self::over(Box::new(rustls::StreamOwned::new(conn, sock)));
+        c.peer_cert = cert;
+        Ok(c)
     }
 
     /// Connects as `user` with extra startup parameters; returns the
@@ -789,24 +795,46 @@ fn binary_initdb_server_and_sigterm() {
 /// Connects as `user` with `password` by SCRAM-SHA-256; the messages
 /// after the exchange (up to ReadyForQuery or FATAL).
 fn scram_connect(addr: SocketAddr, user: &str, password: &str) -> (Client, Vec<B>) {
-    let mut c = Client::raw(addr);
+    let scram = ScramClient::new(password).unwrap();
+    scram_over(
+        Client::raw(addr),
+        user,
+        "SCRAM-SHA-256",
+        scram,
+        &["SCRAM-SHA-256"],
+    )
+}
+
+/// The SCRAM exchange over `c` choosing `mechanism` with `scram`, after
+/// checking that the server offers `offered`; the messages after it.
+fn scram_over(
+    mut c: Client,
+    user: &str,
+    mechanism: &str,
+    mut scram: ScramClient,
+    offered: &[&str],
+) -> (Client, Vec<B>) {
     c.send(F::Startup(startup(
         0,
         BTreeMap::from([("user".into(), user.into())]),
     )));
     match c.recv() {
-        Some(B::Authentication(Authentication::SASL(m))) => assert_eq!(m, ["SCRAM-SHA-256"]),
+        Some(B::Authentication(Authentication::SASL(m))) => assert_eq!(m, offered),
         other => return (c, other.into_iter().collect()),
     }
-    let mut scram = ScramClient::new(password).unwrap();
     c.send(F::PasswordMessageFamily(
         PasswordMessageFamily::SASLInitialResponse(SASLInitialResponse::new(
-            "SCRAM-SHA-256".into(),
+            mechanism.into(),
             Some(Bytes::from(scram.client_first())),
         )),
     ));
-    let Some(B::Authentication(Authentication::SASLContinue(first))) = c.recv() else {
-        panic!("expected SASLContinue");
+    let first = match c.recv() {
+        Some(B::Authentication(Authentication::SASLContinue(first))) => first,
+        other => {
+            let mut m: Vec<B> = other.into_iter().collect();
+            m.extend(c.until_ready());
+            return (c, m);
+        }
     };
     let last = scram
         .server_first(std::str::from_utf8(&first).unwrap())
@@ -1042,4 +1070,75 @@ fn tls_access_rules_and_pg_stat_ssl() {
     assert_eq!(r[1], "D f|t|t", "{r:?}");
     let r = show(&p.query("SELECT count(*), count(cipher) FROM pg_stat_ssl"));
     assert_eq!(r[1], "D 3|1", "{r:?}");
+}
+
+#[test]
+fn scram_channel_binding() {
+    use sha2::{Digest, Sha256, Sha384};
+    let srv = start_with(|c| c.ssl = true, Some("all all scram-sha-256\n"));
+    let tls = common::tls_client_config(&srv.ca.clone().unwrap(), &[]);
+    let both = ["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"];
+    let connect = |mechanism: &str, scram: ScramClient, offered: &[&str]| {
+        let c = Client::tls(srv.addr, tls.clone()).unwrap();
+        scram_over(c, "carol", mechanism, scram, offered)
+    };
+    // The binding data is the hash of the certificate the client got,
+    // by the certificate's signature hash: the test CA's key is rcgen's
+    // default ECDSA P-384, so ecdsa-with-SHA384 and SHA-384 (not the
+    // SHA-256 of the SCRAM mechanism).
+    let cert = Client::tls(srv.addr, tls.clone())
+        .unwrap()
+        .peer_cert
+        .unwrap();
+    let data = Sha384::digest(&cert).to_vec();
+    assert_ne!(data, Sha256::digest(&cert).to_vec());
+    let plus = |d: &[u8]| ScramClient::plus("secret", d).unwrap();
+    let (mut c, m) = connect("SCRAM-SHA-256-PLUS", plus(&data), &both);
+    assert_eq!(show(&m)[0], "Authentication(Ok)");
+    assert_eq!(show(&c.query("SELECT current_user"))[1], "D carol");
+
+    // Another certificate's hash (a man in the middle) fails, even with
+    // the right password.
+    let (_, m) = connect("SCRAM-SHA-256-PLUS", plus(b"another"), &both);
+    assert_eq!(show(&m), ["E 08P01 SCRAM channel binding check failed"]);
+    // Plain SCRAM over TLS still works ('n').
+    let (_, m) = connect("SCRAM-SHA-256", ScramClient::new("secret").unwrap(), &both);
+    assert_eq!(show(&m)[0], "Authentication(Ok)");
+    // 'y' when the server offered binding is a downgrade.
+    let y = ScramClient::without_binding_offered("secret").unwrap();
+    let (_, m) = connect("SCRAM-SHA-256", y, &both);
+    let m = show(&m);
+    assert!(
+        m[0].starts_with("E 08P01 SCRAM channel binding negotiation error"),
+        "{m:?}"
+    );
+    // -PLUS chosen without binding data, and binding data under the plain
+    // mechanism.
+    let n = ScramClient::new("secret").unwrap();
+    let (_, m) = connect("SCRAM-SHA-256-PLUS", n, &both);
+    assert!(
+        show(&m)[0].starts_with("E 08P01 malformed SCRAM message"),
+        "{m:?}"
+    );
+    let (_, m) = connect("SCRAM-SHA-256", plus(&data), &both);
+    assert!(
+        show(&m)[0].starts_with("E 08P01 malformed SCRAM message"),
+        "{m:?}"
+    );
+
+    // Plaintext: -PLUS is not offered and cannot be chosen.
+    let only = ["SCRAM-SHA-256"];
+    let (_, m) = scram_over(
+        Client::raw(srv.addr),
+        "carol",
+        "SCRAM-SHA-256-PLUS",
+        plus(&data),
+        &only,
+    );
+    assert_eq!(
+        show(&m),
+        ["E 08P01 client selected an invalid SASL authentication mechanism"]
+    );
+    let (_, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(show(&m)[0], "Authentication(Ok)");
 }

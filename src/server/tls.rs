@@ -5,6 +5,9 @@
 //! The handshake follows an SSLRequest answered with 'S', as in
 //! PostgreSQL. rustls with the aws-lc-rs provider: TLS 1.2 and 1.3 with
 //! rustls' default cipher suites.
+//!
+//! The certificate's `tls-server-end-point` hash (RFC 5929) is computed
+//! once at load, for SCRAM-SHA-256-PLUS.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -15,6 +18,7 @@ use std::sync::Arc;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 use super::config::{Config, TlsVersion};
 use crate::sql::activity::SslInfo;
@@ -38,9 +42,20 @@ pub enum TlsError {
     Config(#[from] rustls::Error),
 }
 
+/// The server side of TLS: the rustls configuration and the channel
+/// binding data of its certificate.
+#[derive(Debug)]
+pub struct TlsServer {
+    pub config: Arc<ServerConfig>,
+    /// The `tls-server-end-point` data; `None` when the certificate's
+    /// signature algorithm names no hash (RSA-PSS, EdDSA), and then
+    /// SCRAM-SHA-256-PLUS is not offered.
+    pub end_point: Option<Vec<u8>>,
+}
+
 /// The server's TLS configuration when `ssl = on` (`None` otherwise).
 /// Relative file names are under `dir`.
-pub fn load(dir: &Path, cfg: &Config) -> Result<Option<Arc<ServerConfig>>, TlsError> {
+pub fn load(dir: &Path, cfg: &Config) -> Result<Option<Arc<TlsServer>>, TlsError> {
     if !cfg.ssl {
         return Ok(None);
     }
@@ -63,9 +78,10 @@ pub fn load(dir: &Path, cfg: &Config) -> Result<Option<Arc<ServerConfig>>, TlsEr
     let certs = CertificateDer::pem_slice_iter(&read(&cert_path, &cert_name)?)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| pem_err("certificate", &cert_name, e))?;
-    if certs.is_empty() {
+    let Some(first) = certs.first() else {
         return Err(TlsError::NoCertificate(cert_name));
-    }
+    };
+    let end_point = end_point_hash(first);
     // Checked before reading, like PostgreSQL's check of its key file.
     let mode = std::fs::metadata(&key_path)
         .map_err(|source| TlsError::Read {
@@ -93,7 +109,110 @@ pub fn load(dir: &Path, cfg: &Config) -> Result<Option<Arc<ServerConfig>>, TlsEr
     .with_protocol_versions(versions)?
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
-    Ok(Some(Arc::new(config)))
+    Ok(Some(Arc::new(TlsServer {
+        config: Arc::new(config),
+        end_point,
+    })))
+}
+
+/// One DER element: its tag, contents and what follows it.
+fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 || rest.len() < n {
+            return None;
+        }
+        let len = rest[..n]
+            .iter()
+            .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+        (len, &rest[n..])
+    };
+    (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+}
+
+const SEQUENCE: u8 = 0x30;
+const OID: u8 = 0x06;
+
+/// The OID of a certificate's signatureAlgorithm (DER contents).
+/// `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm
+/// AlgorithmIdentifier, signatureValue }`.
+fn signature_algorithm(cert: &[u8]) -> Option<&[u8]> {
+    let (tag, body, _) = der_element(cert)?;
+    if tag != SEQUENCE {
+        return None;
+    }
+    let (_, _tbs, rest) = der_element(body)?;
+    let (tag, alg, _) = der_element(rest)?;
+    if tag != SEQUENCE {
+        return None;
+    }
+    let (tag, oid, _) = der_element(alg)?;
+    (tag == OID).then_some(oid)
+}
+
+/// Hash functions for `tls-server-end-point`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndPointHash {
+    Sha224,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+/// The hash RFC 5929 section 4.1 picks for a signature algorithm OID: the
+/// signature's own hash, with MD5 and SHA-1 replaced by SHA-256 (as
+/// PostgreSQL does with OpenSSL's table). `None` when the algorithm names
+/// no hash.
+fn end_point_hash_for(oid: &[u8]) -> Option<EndPointHash> {
+    // 1.2.840.113549.1.1.x: PKCS #1 RSA.
+    const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01];
+    // 1.2.840.10045.4.x: ECDSA.
+    const ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04];
+    // 2.16.840.1.101.3.4.3.x: DSA and ECDSA with SHA-2 / SHA-3 (NIST).
+    const NIST_SIG: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+    use EndPointHash::*;
+    if let Some(rest) = oid.strip_prefix(RSA) {
+        return match rest {
+            [4] | [5] | [11] => Some(Sha256), // md5, sha1, sha256 WithRSA
+            [12] => Some(Sha384),
+            [13] => Some(Sha512),
+            [14] => Some(Sha224),
+            _ => None, // RSA-PSS (10) carries its hash in parameters
+        };
+    }
+    if let Some(rest) = oid.strip_prefix(ECDSA) {
+        return match rest {
+            [1] => Some(Sha256), // ecdsa-with-SHA1
+            [3, 1] => Some(Sha224),
+            [3, 2] => Some(Sha256),
+            [3, 3] => Some(Sha384),
+            [3, 4] => Some(Sha512),
+            _ => None,
+        };
+    }
+    if let Some(rest) = oid.strip_prefix(NIST_SIG) {
+        return match rest {
+            [1] => Some(Sha224), // dsa-with-sha224
+            [2] => Some(Sha256), // dsa-with-sha256
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The `tls-server-end-point` channel binding data of a certificate.
+pub fn end_point_hash(cert: &[u8]) -> Option<Vec<u8>> {
+    let hash = end_point_hash_for(signature_algorithm(cert)?)?;
+    Some(match hash {
+        EndPointHash::Sha224 => Sha224::digest(cert).to_vec(),
+        EndPointHash::Sha256 => Sha256::digest(cert).to_vec(),
+        EndPointHash::Sha384 => Sha384::digest(cert).to_vec(),
+        EndPointHash::Sha512 => Sha512::digest(cert).to_vec(),
+    })
 }
 
 /// A client connection's byte stream.
@@ -254,5 +373,67 @@ mod tests {
         write_files(dir.path(), 0o600);
         std::fs::write(dir.path().join("server.crt"), cert).unwrap();
         assert!(matches!(load(dir.path(), &on()), Err(TlsError::Config(_))));
+    }
+
+    /// A self-signed certificate's DER for a key of `alg`.
+    fn cert_der(alg: &'static rcgen::SignatureAlgorithm) -> Vec<u8> {
+        let key = rcgen::KeyPair::generate_for(alg).unwrap();
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap()
+            .der()
+            .to_vec()
+    }
+
+    #[test]
+    fn end_point_hash_follows_the_signature_algorithm() {
+        let p256 = cert_der(&rcgen::PKCS_ECDSA_P256_SHA256);
+        assert_eq!(
+            end_point_hash(&p256).unwrap(),
+            Sha256::digest(&p256).to_vec()
+        );
+        let p384 = cert_der(&rcgen::PKCS_ECDSA_P384_SHA384);
+        assert_eq!(
+            end_point_hash(&p384).unwrap(),
+            Sha384::digest(&p384).to_vec()
+        );
+        let rsa = cert_der(&rcgen::PKCS_RSA_SHA256);
+        assert_eq!(end_point_hash(&rsa).unwrap(), Sha256::digest(&rsa).to_vec());
+        // EdDSA names no hash: no channel binding.
+        assert_eq!(end_point_hash(&cert_der(&rcgen::PKCS_ED25519)), None);
+        assert_eq!(end_point_hash(b"\x30\x03\x02\x01"), None);
+        assert_eq!(end_point_hash(b""), None);
+    }
+
+    #[test]
+    fn end_point_hash_table() {
+        use EndPointHash::*;
+        let rsa = |x: u8| [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, x];
+        // MD5 and SHA-1 are replaced by SHA-256 (RFC 5929 4.1).
+        assert_eq!(end_point_hash_for(&rsa(4)), Some(Sha256));
+        assert_eq!(end_point_hash_for(&rsa(5)), Some(Sha256));
+        assert_eq!(end_point_hash_for(&rsa(12)), Some(Sha384));
+        assert_eq!(end_point_hash_for(&rsa(13)), Some(Sha512));
+        assert_eq!(end_point_hash_for(&rsa(14)), Some(Sha224));
+        assert_eq!(end_point_hash_for(&rsa(10)), None); // RSA-PSS
+        let ecdsa_sha1 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01];
+        assert_eq!(end_point_hash_for(&ecdsa_sha1), Some(Sha256));
+        let ecdsa_sha512 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+        assert_eq!(end_point_hash_for(&ecdsa_sha512), Some(Sha512));
+        assert_eq!(end_point_hash_for(&[0x2b, 0x65, 0x70]), None); // Ed25519
+    }
+
+    #[test]
+    fn der_lengths() {
+        // Long-form length (0x81 0x80: 128 bytes).
+        let mut long = vec![0x04, 0x81, 0x80];
+        long.extend([7u8; 128]);
+        long.push(0xff);
+        let (tag, body, rest) = der_element(&long).unwrap();
+        assert_eq!((tag, body.len(), rest), (0x04, 128, &[0xff][..]));
+        // Truncated contents and a zero-length long form.
+        assert!(der_element(&[0x04, 0x05, 1, 2]).is_none());
+        assert!(der_element(&[0x04, 0x80]).is_none());
     }
 }

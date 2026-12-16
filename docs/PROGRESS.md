@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (36번 SSL/TLS 단위 2: access.conf ssl/nossl, pg_stat_ssl)
+마지막 갱신: 2026-12-17 (36번 SSL/TLS 단위 3: SCRAM-SHA-256-PLUS 채널 바인딩, DESIGN r36)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 1/4 (35번 COPY 완료, 36번 SSL/TLS 단위 2/3) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 2/4 (35번 COPY, 36번 SSL/TLS 완료) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -94,9 +94,10 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    단위 3(완료): 서버 파일 `COPY ... FROM|TO '/절대경로'`, superuser만(42501), 상대 경로 거절(42602), 없는 파일 58P01. 테스트 `copy_with_server_files_needs_a_superuser`.
    다음: 36번 SSL/TLS(rustls). COPY 처리량(COPY 대 INSERT, PG 대비)은 아직 안 쟀다.
 
-12. (진행 중, 2026-12-16) 36번 SSL/TLS. 설계는 docs/notes.md [SSL/TLS](추천대로 정함, DESIGN 반영 대기). 단위 순서: 1 클라이언트 포트 TLS, 2 access.conf의 ssl/nossl 조건과 tm_stat_activity의 TLS 버전·암호, 3 SCRAM-SHA-256-PLUS 채널 바인딩(DESIGN 결정 변경이라 확인 필요).
+12. (완료, 2026-12-17) 36번 SSL/TLS. 설계는 docs/notes.md [SSL/TLS](추천대로 정함, DESIGN 반영 대기). 단위 순서: 1 클라이언트 포트 TLS, 2 access.conf의 ssl/nossl 조건과 tm_stat_activity의 TLS 버전·암호, 3 SCRAM-SHA-256-PLUS 채널 바인딩(DESIGN 결정 변경이라 확인 필요).
    단위 1(완료, 8d3f725): rustls 0.23 + aws-lc-rs(ring은 0.23.48부터 deprecated: X25519MLKEM768 없음; aws-lc는 cmake 없이 glibc·musl 빌드 확인, 클린 빌드 약 1분 증가). 설정 `ssl`, `ssl_cert_file`, `ssl_key_file`(데이터 디렉터리 기준, 그룹·기타 권한 있으면 기동 거부), `ssl_min_protocol_version`(TLSv1.2 기본). 인증서·키 오류는 복구 전에 기동 실패. SSLRequest에 'S'와 핸드셰이크(`server::tls::Stream`), SSLRequest 뒤에 이미 받은 평문이 있으면 거절(CVE-2021-23214), TLS 안의 두 번째 SSLRequest는 프로토콜 오류, 종료 시 close_notify. 테스트: `server::tls::tests` 2개, `config::tests::ssl_settings`, tests/server.rs `tls_connections`(TLS 1.3·1.2, 평문 병행, 신뢰 안 하는 CA 실패, 평문 끼워 넣기 거절, 두 번째 SSLRequest), `tls_minimum_version`. 수동: OpenSSL 3.5 `s_client -starttls postgres`로 OpenSSL이 만든 RSA 인증서 검증 성공(TLS 1.3 AES-256-GCM, TLS 1.2 ECDHE-RSA-AES256-GCM), `-groups X25519MLKEM768`이면 양자 내성 하이브리드로 협상(RHEL DEFAULT 정책의 openssl은 secp384r1을 고름), 키 0644는 FATAL. ~/pg18의 psql은 OpenSSL 없이 빌드되어 libpq sslmode 확인은 못 함(PG를 --with-openssl로 다시 빌드해야 함).
    단위 2(완료): access.conf 넷째 열 `ssl`/`nossl`(PG hostssl/hostnossl, 맞지 않으면 다음 규칙), ssl = on이면 거절 메시지 끝에 `, SSL encryption`/`, no encryption`(PG와 같은 문구), ssl = off인데 ssl 규칙이 있으면 기동 시 WARNING(PG는 hba 적재 오류). 뷰 `pg_stat_ssl`(pid, ssl, version, cipher, bits; 세션마다 한 행, 평문은 ssl = f와 NULL). 암호 이름은 IANA(`TLS_AES_256_GCM_SHA384`, `TLS_ECDHE_..._WITH_...`): PG는 OpenSSL 이름(`ECDHE-RSA-AES256-GCM-SHA384`)이라 TLS 1.2에서 다름. 클라이언트 인증서 열(client_dn 등)은 없음. 테스트 `access::tests::connection_type`, tests/server.rs `tls_access_rules_and_pg_stat_ssl`, `tls_connections`에 TLS 1.2 행 확인.
+   단위 3(완료, 2026-12-17): SCRAM-SHA-256-PLUS와 tls-server-end-point 채널 바인딩(DESIGN r36, 사용자 지시로 추천대로 r33의 "-PLUS 없음"을 변경). TLS 연결이면 -PLUS를 먼저 알린다. 바인딩 데이터는 기동 시 인증서 DER을 서명 알고리즘의 해시로 계산(`server::tls::end_point_hash`, 작은 DER 파서로 signatureAlgorithm OID; MD5·SHA-1은 SHA-256). RSA-PSS·EdDSA 인증서는 -PLUS를 알리지 않음(PG는 알리고 교환 중 오류). gs2 플래그 규칙은 PG(-PLUS에 `n`/`y`는 malformed, 일반 메커니즘에 `p`는 malformed, -PLUS를 알린 연결의 `y`는 negotiation error, 다른 유형은 unsupported), 바인딩 불일치는 08P01 `SCRAM channel binding check failed`(mock 교환도 바인딩을 먼저 검사). 평문 연결에서 -PLUS 선택은 `client selected an invalid SASL authentication mechanism`. 테스트: `scram::tests::channel_binding`, `tls::tests` 3개(서명 알고리즘별 해시: rcgen P-256·P-384·RSA·Ed25519, OID 표, DER 길이), tests/server.rs `scram_channel_binding`(클라이언트가 받은 인증서로 계산; 테스트 CA는 rcgen 기본 P-384라 SHA-384임을 확인). libpq `channel_binding=require` 확인은 못 함(~/pg18이 OpenSSL 없이 빌드됨, openssl-devel 미설치).
    같은 날 `cargo test --lib`을 taskset 없이(4 vCPU) 돌렸을 때 `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future`가 2회 실패(attach.rs:451, reader heap 스캔 중 읽기 오류; 한 번은 단독 실행에서 24.6초 뒤). 메시지는 저장하지 못함(실수로 출력을 남기지 않음). 이후 단독 4 vCPU 1회, 2 vCPU 40회 모두 통과. TLS와 무관한 코드: 보류 목록에 추가.
    한계: 복제·witness 포트는 평문(HMAC 인증만), 인증서 재적재 없음(재시작 필요), 클라이언트 인증서 인증(clientcert, cert 방식) 없음, PG 17 direct TLS(sslnegotiation=direct) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡음: 평문 startup과 같은 한계).
 

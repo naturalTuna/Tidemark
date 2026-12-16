@@ -4,6 +4,8 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r36 (2026-12-17)
+  - [수정] [인증과 접속]: TLS 연결(36단계)에서 SCRAM-SHA-256-PLUS와 tls-server-end-point 채널 바인딩을 지원한다. r33의 "TLS가 없으므로 채널 바인딩(-PLUS)은 없다"를 대체. 해시를 정할 수 없는 인증서는 -PLUS를 알리지 않는다. (사용자 지시로 추천대로 변경)
 - r35 (2026-12-16)
   - [추가] [갱신 시 pruning과 HOT] (31단계): 새 버전이 들어가지 않는 페이지를 갱신 중에 prune(PRUNABLE 페이지 flag, line pointer 256개 상한), 인덱스 키가 안 바뀌고 같은 페이지에 들어가는 갱신의 heap-only 튜플, redirect line pointer, HOT 체인 위의 CREATE INDEX와 키 재검사, n_tup_hot_upd. PRUNE 레코드 형식 변경. PG와 비교. (구현 중 추천대로 정함, docs/notes.md에서 이동)
   - [추가] 대기 이벤트 누적 뷰 tm_wait_events (32단계, Oracle v$system_event 방식). [Vacuum]의 통계 항목 옆.
@@ -229,7 +231,11 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 실행 모델은 Volcano(iterator)로 시작.
 
 [인증과 접속] (r33, 25단계에서 r15의 trust + allowed_clients를 대체)
-- 클라이언트 인증은 SCRAM-SHA-256(RFC 5802/7677)만 지원한다. TLS가 없으므로 채널 바인딩(-PLUS)은 없다: gs2 플래그 `n`/`y`는 받고 `p`와 authzid는 거절한다. MD5와 평문 비밀번호 방식은 없다.
+- 클라이언트 인증은 SCRAM-SHA-256(RFC 5802/7677)만 지원한다. MD5와 평문 비밀번호 방식은 없다. authzid는 거절한다.
+- 채널 바인딩(r36, 36단계; r33의 "TLS가 없으므로 -PLUS 없음"을 대체): TLS 연결에서는 SCRAM-SHA-256-PLUS를 먼저, SCRAM-SHA-256을 다음으로 알린다 (PG와 같은 순서). 바인딩 유형은 tls-server-end-point(RFC 5929)만이다: 서버 인증서(체인의 첫 인증서) DER의 해시이고, 해시는 인증서 서명 알고리즘의 것(MD5·SHA-1이면 SHA-256)이다. 기동 시 한 번 계산한다.
+  gs2 플래그 규칙은 PG를 따른다: -PLUS를 고르면 `p=tls-server-end-point`여야 하고(다른 유형은 거절), 일반 메커니즘에 `p`는 거절, -PLUS를 알린 연결에서 `y`는 하향 공격으로 보고 거절한다. client-final의 `c=`는 gs2 헤더에 바인딩 데이터를 붙인 값과 비교한다.
+  서명 알고리즘에서 해시가 정해지지 않는 인증서(RSA-PSS, Ed25519 등)는 -PLUS를 알리지 않는다 (PG는 알린 뒤 교환 중에 오류). 평문 연결은 바뀌지 않는다(`n`/`y`).
+  근거: SCRAM만으로는 TLS를 가로채는 중간자(가짜 인증서를 받아 주는 클라이언트, sslmode=require)를 막지 못한다. 바인딩은 libpq channel_binding=require가 그런 서버를 거부하게 한다. tls-unique는 TLS 1.3에 없어 쓰지 않는다 (PG도 tls-server-end-point만).
   근거: SCRAM은 평문 연결에서도 비밀번호를 보내지 않고 서버 저장값(verifier)이 유출돼도 바로 로그인에 쓰이지 않는다. MD5는 PG에서도 폐지 예정이다.
   한계: SASLprep을 하지 않는다. libpq는 비밀번호를 SASLprep하므로 NFKC로 바뀌는 비ASCII 비밀번호는 맞지 않는다 (ASCII는 정확). 전송 내용은 암호화되지 않는다.
 - 저장 형식은 PG와 같은 `SCRAM-SHA-256$<iter>:<salt b64>$<StoredKey b64>:<ServerKey b64>`, 4096회, 16바이트 salt (PG 기본값). PG와 verifier를 그대로 옮길 수 있다. PASSWORD 문자열이 이미 verifier 형식이면 그대로 저장한다 (PG와 같음). 난수는 /dev/urandom.

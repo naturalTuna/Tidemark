@@ -807,7 +807,10 @@ fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
 }
 
 /// The TLS configuration of the client port (`None` with ssl = off).
-fn load_tls(dir: &Path, cfg: &Config) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+fn load_tls(
+    dir: &Path,
+    cfg: &Config,
+) -> Result<Option<Arc<tidemark::server::tls::TlsServer>>, String> {
     tidemark::server::tls::load(dir, cfg).map_err(|e| e.to_string())
 }
 

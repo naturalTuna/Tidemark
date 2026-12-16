@@ -56,7 +56,7 @@ pub struct Server {
     shared: Arc<Shared>,
     listeners: Vec<TcpListener>,
     /// TLS for clients that ask for it (`None`: SSLRequest gets 'N').
-    tls: Option<Arc<rustls::ServerConfig>>,
+    tls: Option<Arc<tls::TlsServer>>,
 }
 
 impl Server {
@@ -126,7 +126,7 @@ impl Server {
     }
 
     /// Accepts TLS with `tls` (from [`tls::load`]; `None`: plaintext only).
-    pub fn with_tls(mut self, tls: Option<Arc<rustls::ServerConfig>>) -> Self {
+    pub fn with_tls(mut self, tls: Option<Arc<tls::TlsServer>>) -> Self {
         self.tls = tls;
         self
     }

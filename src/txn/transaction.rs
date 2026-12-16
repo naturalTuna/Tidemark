@@ -1,5 +1,16 @@
 //! A transaction as seen by one session: identity, lazily assigned xid,
-//! snapshots per isolation level, command ids, and lock ownership.
+//! snapshots per isolation level, command ids, lock ownership, and
+//! savepoints.
+//!
+//! # Savepoints (DESIGN r37)
+//!
+//! There are no subtransaction xids. While a savepoint exists, the heap
+//! records every tuple version the transaction inserts or deletes
+//! ([`Transaction::record_undo`]); a savepoint is a position in that list.
+//! Rolling back to it hands the entries past it to the access layer, which
+//! undoes them in the heap (`access::undo`), and restores the in-memory
+//! state taken at the savepoint (relation files to drop, table counts).
+//! Locks taken since are kept until the transaction ends.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -10,6 +21,8 @@ use crate::interrupt::{Interrupt, Interrupted};
 use crate::lock::{LockError, LockManager, LockMode, LockTag, WaitPolicy};
 use crate::stats::{StatsCollector, XactCounts};
 use crate::storage::backend::RelFileId;
+use crate::storage::page::BlockNumber;
+use crate::storage::slotted::SlotId;
 
 /// Supported isolation levels (DESIGN: no SSI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +50,39 @@ pub enum TransactionError {
 
     #[error("transaction is already finished")]
     Finished,
+
+    #[error("savepoint \"{0}\" does not exist")]
+    NoSavepoint(String),
+}
+
+/// What a transaction did to one tuple version, to be undone by a
+/// rollback to a savepoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoKind {
+    /// It inserted the version (undo: the version never becomes visible).
+    Inserted,
+    /// It set the version's xmax, deleting or updating it (undo: clear it).
+    Deleted,
+}
+
+/// One tuple version changed while a savepoint existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndoEntry {
+    pub rel: RelFileId,
+    pub blk: BlockNumber,
+    pub slot: SlotId,
+    pub kind: UndoKind,
+}
+
+/// The state a rollback to a savepoint returns to.
+#[derive(Debug)]
+struct Savepoint {
+    name: String,
+    undo_len: usize,
+    drop_on_commit_len: usize,
+    drop_on_abort_len: usize,
+    counts: XactCounts,
+    catalog_marks: u64,
 }
 
 /// Result alias for this module.
@@ -70,6 +116,15 @@ pub struct Transaction {
     catalog_gen: Option<Arc<AtomicU64>>,
     /// Relation locks taken while recording (see [`Transaction::record_locks`]).
     lock_log: RefCell<Option<Vec<(RelFileId, LockMode)>>>,
+    /// Open savepoints, oldest first.
+    savepoints: Vec<Savepoint>,
+    /// Tuple versions changed since the oldest open savepoint.
+    undo: Vec<UndoEntry>,
+    /// Relation files created after a savepoint that was rolled back:
+    /// deleted whatever the outcome.
+    drop_always: Vec<RelFileId>,
+    /// How many times the catalogs were marked changed.
+    catalog_marks: u64,
 }
 
 impl Transaction {
@@ -98,6 +153,10 @@ impl Transaction {
             counts: XactCounts::new(),
             catalog_gen: None,
             lock_log: RefCell::new(None),
+            savepoints: Vec::new(),
+            undo: Vec::new(),
+            drop_always: Vec::new(),
+            catalog_marks: 0,
         }
     }
 
@@ -293,6 +352,7 @@ impl Transaction {
     /// locks go, so a session that waited on one of its locks never reads
     /// a cached definition from before it.
     pub fn mark_catalog_changed(&mut self, counter: &Arc<AtomicU64>) {
+        self.catalog_marks += 1;
         if self.catalog_gen.is_none() {
             self.catalog_gen = Some(counter.clone());
         }
@@ -301,6 +361,85 @@ impl Transaction {
     /// Whether this transaction has changed the system catalogs.
     pub fn changed_catalog(&self) -> bool {
         self.catalog_gen.is_some()
+    }
+
+    /// Notes a tuple version this transaction changed, if a savepoint may
+    /// need to undo it (called by the heap right after the change).
+    pub fn record_undo(&mut self, entry: UndoEntry) {
+        if !self.savepoints.is_empty() {
+            self.undo.push(entry);
+        }
+    }
+
+    /// Whether any savepoint is open.
+    pub fn has_savepoints(&self) -> bool {
+        !self.savepoints.is_empty()
+    }
+
+    /// Opens savepoint `name` (an existing one of that name is hidden
+    /// until this one is released).
+    pub fn savepoint(&mut self, name: &str) {
+        self.savepoints.push(Savepoint {
+            name: name.to_owned(),
+            undo_len: self.undo.len(),
+            drop_on_commit_len: self.drop_on_commit.len(),
+            drop_on_abort_len: self.drop_on_abort.len(),
+            counts: self.counts.clone(),
+            catalog_marks: self.catalog_marks,
+        });
+    }
+
+    /// Position of the newest savepoint named `name`.
+    fn find_savepoint(&self, name: &str) -> Result<usize> {
+        self.savepoints
+            .iter()
+            .rposition(|s| s.name == name)
+            .ok_or_else(|| TransactionError::NoSavepoint(name.to_owned()))
+    }
+
+    /// Releases the newest savepoint named `name` and every later one;
+    /// their changes become part of the enclosing savepoint (or of the
+    /// transaction).
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        let i = self.find_savepoint(name)?;
+        self.savepoints.truncate(i);
+        if self.savepoints.is_empty() {
+            self.undo.clear();
+        }
+        Ok(())
+    }
+
+    /// Rolls back to the newest savepoint named `name`, which stays open
+    /// (later ones are released). Returns the tuple versions to undo in
+    /// the heap, newest first; the caller must undo them all or abort the
+    /// transaction. Relation files created since are deleted when the
+    /// transaction ends, whatever its outcome; files dropped since are
+    /// kept; the changes since count as aborted in the table statistics;
+    /// a catalog change since advances the catalog generation at once, so
+    /// cached plans built on it are rebuilt.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<Vec<UndoEntry>> {
+        if self.finished {
+            return Err(TransactionError::Finished);
+        }
+        let i = self.find_savepoint(name)?;
+        self.savepoints.truncate(i + 1);
+        let sp = &self.savepoints[i];
+        let mut undone = self.undo.split_off(sp.undo_len);
+        undone.reverse();
+        self.drop_on_commit.truncate(sp.drop_on_commit_len);
+        self.drop_always
+            .extend(self.drop_on_abort.drain(sp.drop_on_abort_len..));
+        let since = subtract_counts(&self.counts, &sp.counts);
+        self.counts = sp.counts.clone();
+        if let Some(stats) = &self.stats {
+            stats.apply(&since, false);
+        }
+        if self.catalog_marks != sp.catalog_marks
+            && let Some(g) = &self.catalog_gen
+        {
+            g.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(undone)
     }
 
     pub fn commit(mut self) -> Result<()> {
@@ -316,12 +455,17 @@ impl Transaction {
             return Err(TransactionError::Finished);
         }
         self.finished = true;
+        let mut drop = if commit {
+            std::mem::take(&mut self.drop_on_commit)
+        } else {
+            std::mem::take(&mut self.drop_on_abort)
+        };
+        drop.append(&mut self.drop_always);
         let res = match self.xid {
-            Some(x) if commit => {
-                self.tm
-                    .commit_interruptible(x, &self.drop_on_commit, self.interrupt.as_ref())
-            }
-            Some(x) => self.tm.abort_dropping(x, &self.drop_on_abort),
+            Some(x) if commit => self
+                .tm
+                .commit_interruptible(x, &drop, self.interrupt.as_ref()),
+            Some(x) => self.tm.abort_dropping(x, &drop),
             None => Ok(()),
         };
         if let Some(stats) = &self.stats {
@@ -335,6 +479,24 @@ impl Transaction {
         self.tm.release_snapshot(self.id);
         Ok(res?)
     }
+}
+
+/// `now - then` per table (the changes made since `then` was copied).
+fn subtract_counts(now: &XactCounts, then: &XactCounts) -> XactCounts {
+    let mut out = XactCounts::new();
+    for (&oid, c) in now {
+        let t = then.get(&oid).copied().unwrap_or_default();
+        let d = crate::stats::RelCounts {
+            inserted: c.inserted.saturating_sub(t.inserted),
+            updated: c.updated.saturating_sub(t.updated),
+            hot_updated: c.hot_updated.saturating_sub(t.hot_updated),
+            deleted: c.deleted.saturating_sub(t.deleted),
+        };
+        if d != crate::stats::RelCounts::default() {
+            out.insert(oid, d);
+        }
+    }
+    out
 }
 
 impl Drop for Transaction {

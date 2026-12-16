@@ -704,7 +704,7 @@ impl Catalog {
         self.mark_changed(txn);
         let t = form_tuple(&desc_of(table)?, row, xid, txn.command_id())?;
         let heap = self.heap(table)?;
-        let tid = heap.insert(&t)?;
+        let tid = heap.insert_for(&t, txn)?;
         txn.count_insert(table.0);
         for (idx, tree) in &self.indexes {
             if idx.table != table {

@@ -89,7 +89,7 @@ impl<'a> Writer<'a> {
         check_row(&tw.table, &tw.rules, row)?;
         let xid = txn.write_xid()?;
         let t = form_tuple(&tw.table.desc(), row, xid, txn.command_id())?;
-        let tid = tw.heap.insert(&t)?;
+        let tid = tw.heap.insert_for(&t, txn)?;
         txn.count_insert(tw.table.oid);
         self.add_index_entries(txn, tw, row, tid)?;
         for fk in &tw.rules.fk_out {

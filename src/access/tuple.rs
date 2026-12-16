@@ -276,6 +276,30 @@ pub fn set_xmax(tuple: &mut [u8], xmax: Xid, cmax: CommandId) -> Result<()> {
     Ok(())
 }
 
+/// Makes an inserted version invisible for good (a rollback to a
+/// savepoint, DESIGN r37; PostgreSQL's heap_abort_speculative): xmin
+/// becomes invalid and is hinted aborted, so the version is dead to every
+/// snapshot, to vacuum and to unique checks, whatever its inserting
+/// transaction's outcome.
+pub fn kill_inserter(tuple: &mut [u8]) -> Result<()> {
+    check_header(tuple)?;
+    tuple[off::XMIN..off::XMIN + 8].copy_from_slice(&Xid::INVALID.0.to_le_bytes());
+    let mask = (u16_at(tuple, off::INFOMASK) & !infomask::XMIN_COMMITTED) | infomask::XMIN_INVALID;
+    tuple[off::INFOMASK..off::INFOMASK + 2].copy_from_slice(&mask.to_le_bytes());
+    Ok(())
+}
+
+/// Takes back a deletion or update of the version stored at `tid` (a
+/// rollback to a savepoint): no xmax, hinted invalid, not HOT-updated, ctid
+/// pointing at itself again.
+pub fn clear_deleter(tuple: &mut [u8], tid: Tid) -> Result<()> {
+    set_xmax(tuple, Xid::INVALID, CommandId(0))?;
+    set_ctid(tuple, tid)?;
+    let mask = (u16_at(tuple, off::INFOMASK) & !infomask::HOT_UPDATED) | infomask::XMAX_INVALID;
+    tuple[off::INFOMASK..off::INFOMASK + 2].copy_from_slice(&mask.to_le_bytes());
+    Ok(())
+}
+
 /// Sets or clears the bits of `flags` (not hint bits) in `infomask`.
 pub fn set_flags(tuple: &mut [u8], flags: u16, on: bool) -> Result<()> {
     check_header(tuple)?;

@@ -3,6 +3,7 @@
 pub mod btree;
 pub mod heap;
 pub mod tuple;
+pub mod undo;
 pub mod visibility;
 
 use crate::storage::page::{Lsn, page_lsn, set_page_lsn};

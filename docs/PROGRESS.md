@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-17 (36번 SSL/TLS: libpq channel_binding=require 실제 확인)
+마지막 갱신: 2026-12-17 (37번 savepoint 단위 1: txn·heap 보상 undo, DESIGN r37)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 2/4 (35번 COPY, 36번 SSL/TLS 완료) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 2/4 (35번 COPY, 36번 SSL/TLS 완료; 37번 savepoint 진행 중, 단위 1/3) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -100,6 +100,9 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    단위 3(완료, 2026-12-17): SCRAM-SHA-256-PLUS와 tls-server-end-point 채널 바인딩(DESIGN r36, 사용자 지시로 추천대로 r33의 "-PLUS 없음"을 변경). TLS 연결이면 -PLUS를 먼저 알린다. 바인딩 데이터는 기동 시 인증서 DER을 서명 알고리즘의 해시로 계산(`server::tls::end_point_hash`, 작은 DER 파서로 signatureAlgorithm OID; MD5·SHA-1은 SHA-256). RSA-PSS·EdDSA 인증서는 -PLUS를 알리지 않음(PG는 알리고 교환 중 오류). gs2 플래그 규칙은 PG(-PLUS에 `n`/`y`는 malformed, 일반 메커니즘에 `p`는 malformed, -PLUS를 알린 연결의 `y`는 negotiation error, 다른 유형은 unsupported), 바인딩 불일치는 08P01 `SCRAM channel binding check failed`(mock 교환도 바인딩을 먼저 검사). 평문 연결에서 -PLUS 선택은 `client selected an invalid SASL authentication mechanism`. 테스트: `scram::tests::channel_binding`, `tls::tests` 3개(서명 알고리즘별 해시: rcgen P-256·P-384·RSA·Ed25519, OID 표, DER 길이), tests/server.rs `scram_channel_binding`(클라이언트가 받은 인증서로 계산; 테스트 CA는 rcgen 기본 P-384라 SHA-384임을 확인). libpq 확인(2026-12-17, openssl-devel 설치 후 ~/pg18을 `--with-openssl`로 다시 빌드): psql 18.3의 `sslmode=verify-full channel_binding=require`가 RSA(SHA-256)·ECDSA P-384(SHA-384) 인증서에서 로그인, 틀린 비밀번호는 28P01, Ed25519·RSA-PSS 서명 인증서는 libpq가 "server did not offer an authentication method that supports channel binding"으로 거절하고 `prefer`는 일반 SCRAM으로 로그인, 평문 연결의 `require`는 libpq가 거절. 테스트 tests/psql.rs `psql_channel_binding`(ignored, TIDEMARK_PSQL). 발견한 한계: 키 자체가 RSA-PSS(PKCS#8 rsassaPss)면 rustls가 키를 읽지 못해 기동 실패(PG는 지원).
    같은 날 `cargo test --lib`을 taskset 없이(4 vCPU) 돌렸을 때 `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future`가 2회 실패(attach.rs:451, reader heap 스캔 중 읽기 오류; 한 번은 단독 실행에서 24.6초 뒤). 메시지는 저장하지 못함(실수로 출력을 남기지 않음). 이후 단독 4 vCPU 1회, 2 vCPU 40회 모두 통과. TLS와 무관한 코드: 보류 목록에 추가.
    한계: RSA-PSS 키 미지원(기동 실패), 복제·witness 포트는 평문(HMAC 인증만), 인증서 재적재 없음(재시작 필요), 클라이언트 인증서 인증(clientcert, cert 방식) 없음, PG 17 direct TLS(sslnegotiation=direct) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡음: 평문 startup과 같은 한계).
+
+13. (진행 중, 2026-12-17) 37번 SAVEPOINT / RELEASE / ROLLBACK TO. 설계는 DESIGN r37 [Savepoint](사용자 지시로 추천안 B: 하위 트랜잭션 xid 없이 보상 undo, r7의 "SAVEPOINT 범위 밖"을 변경). 단위 순서: 1 txn + heap, 2 sql/session(세 명령, FailedInBlock, 오류 코드, sqllogictest), 3 psql ON_ERROR_ROLLBACK·reader 재생 확인과 문서.
+   단위 1(완료): `txn::Transaction`에 savepoint 스택과 undo 목록(`UndoEntry { rel, blk, slot, kind: Inserted|Deleted }`, savepoint가 있을 때만 기록), `savepoint`/`release_savepoint`/`rollback_to_savepoint`(되돌린 범위의 relation 파일은 결과와 관계없이 삭제(`drop_always`), 되돌린 DROP은 유지, 통계는 abort처럼 반영, 카탈로그 변경이 있었으면 캐시 세대 증가), 오류 `NoSavepoint`. heap: `insert_for`(writer와 카탈로그 `insert_row_checked`가 사용), `update_mvcc`·`delete_mvcc`가 성공 시 기록, `HeapFile::undo`와 WAL `UNDO` 레코드(info 7, 페이지마다 (slot, kill|revive)), `tuple::kill_inserter`(xmin = INVALID + XMIN_INVALID)·`clear_deleter`(xmax 해제, ctid 자기 자신, HOT_UPDATED 해제). `access::undo::rollback_to_savepoint`가 페이지별로 묶어 적용. 되돌린 HOT 버전은 기존 prune 규칙(어느 체인도 닿지 않는 dead heap-only)으로 바로 회수된다. 테스트: heap mvcc 4개(삽입·비HOT·HOT 갱신·삭제 되돌리기와 prune·크래시 뒤 redo, 중첩·같은 이름·RELEASE, 되돌린 삽입의 unique 검사 무시와 진행 중 크래시, 통계·카탈로그 세대), recovery 1개(파일 삭제 목록).
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

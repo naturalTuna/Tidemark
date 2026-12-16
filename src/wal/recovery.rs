@@ -1273,6 +1273,45 @@ mod tests {
     }
 
     #[test]
+    fn savepoint_rollback_keeps_drops_and_removes_creations() {
+        const OTHER: RelFileId = RelFileId(16390);
+        let mem = fresh();
+        let e = start(&mem, 16);
+        let locks = Arc::new(crate::lock::LockManager::new());
+        e.create_relation(HEAP).unwrap();
+        // DROP after a savepoint that is rolled back: kept on commit.
+        let mut t = txn(&e, &locks);
+        t.write_xid().unwrap();
+        t.savepoint("a");
+        t.drop_on_commit(HEAP);
+        assert!(t.rollback_to_savepoint("a").unwrap().is_empty());
+        t.commit().unwrap();
+        assert!(exists(&mem, HEAP), "DROP rolled back to the savepoint");
+        // CREATE after a savepoint that is rolled back: removed even on
+        // commit; a CREATE before it survives.
+        let mut t = txn(&e, &locks);
+        t.write_xid().unwrap();
+        e.create_relation(OTHER).unwrap();
+        t.drop_on_abort(OTHER);
+        t.savepoint("a");
+        e.create_relation(IDX).unwrap();
+        t.drop_on_abort(IDX);
+        t.rollback_to_savepoint("a").unwrap();
+        t.commit().unwrap();
+        assert!(!exists(&mem, IDX), "CREATE rolled back to the savepoint");
+        assert!(exists(&mem, OTHER));
+        // ... and on abort.
+        let mut t = txn(&e, &locks);
+        t.write_xid().unwrap();
+        t.savepoint("a");
+        e.create_relation(IDX).unwrap();
+        t.drop_on_abort(IDX);
+        t.rollback_to_savepoint("a").unwrap();
+        t.abort().unwrap();
+        assert!(!exists(&mem, IDX));
+    }
+
+    #[test]
     fn replay_of_a_later_dropped_relation() {
         let mem = fresh();
         {

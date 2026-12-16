@@ -42,7 +42,7 @@ use crate::storage::page::{self, BlockNumber, PageKind, is_new_page, page_flags}
 use crate::storage::slotted::{SlotId, SlottedPage};
 use crate::txn::{
     CommandId, Isolation, Snapshot, Transaction, TransactionError, TransactionManager, TxnError,
-    Xid, XidStatus,
+    UndoEntry, UndoKind, Xid, XidStatus,
 };
 use crate::wal::log_and_stamp;
 use crate::wal::record::{BlockRef, Record, RmgrId};
@@ -85,7 +85,17 @@ pub mod info {
     /// A HOT update: the layout of `UPDATE_SAME`; the new version is a
     /// heap-only tuple and the old one is marked HOT-updated.
     pub const HOT_UPDATE: u8 = 6;
+    /// A rollback to a savepoint (DESIGN r37). Block 0: `(slot u16, action
+    /// u8) ...`, action [`super::UNDO_KILL`] or [`super::UNDO_REVIVE`].
+    pub const UNDO: u8 = 7;
 }
+
+/// UNDO action: the transaction inserted the version; it never becomes
+/// visible ([`tuple::kill_inserter`]).
+pub const UNDO_KILL: u8 = 0;
+/// UNDO action: the transaction deleted or updated the version; that is
+/// taken back ([`tuple::clear_deleter`]).
+pub const UNDO_REVIVE: u8 = 1;
 
 /// Errors from heap operations.
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +218,47 @@ impl HeapFile {
         Ok(p.tid)
     }
 
+    /// [`HeapFile::insert`] of a tuple formed with `txn`'s xid and command
+    /// id, noted for a rollback to a savepoint.
+    pub fn insert_for(&self, tuple: &[u8], txn: &mut Transaction) -> Result<Tid> {
+        let tid = self.insert(tuple)?;
+        txn.record_undo(self.undo_entry(tid, UndoKind::Inserted));
+        Ok(tid)
+    }
+
+    fn undo_entry(&self, tid: Tid, kind: UndoKind) -> UndoEntry {
+        UndoEntry {
+            rel: self.rel,
+            blk: tid.blk,
+            slot: tid.slot,
+            kind,
+        }
+    }
+
+    /// Undoes this transaction's changes to versions on page `blk` for a
+    /// rollback to a savepoint: each slot's action is [`UNDO_KILL`] or
+    /// [`UNDO_REVIVE`]. Logged as one UNDO record of `xid`.
+    pub fn undo(&self, blk: BlockNumber, xid: Xid, actions: &[(SlotId, u8)]) -> Result<()> {
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let mut data = Vec::with_capacity(actions.len() * 3);
+        for &(slot, action) in actions {
+            data.extend_from_slice(&slot.0.to_le_bytes());
+            data.push(action);
+        }
+        let pin = self.pool.fetch(self.tag(blk))?;
+        let mut page = pin.write();
+        apply_undo(&mut page, blk, &data)?;
+        page.mark_dirty();
+        let mut b = BlockRef::new(self.rel, blk);
+        b.data = data;
+        let mut rec = Record::new(RmgrId::Heap, info::UNDO);
+        rec.xid = xid;
+        self.log1(rec, b, &mut page);
+        Ok(())
+    }
+
     /// Copies the tuple at `tid`, or `None` if the slot holds no tuple.
     pub fn fetch(&self, tid: Tid) -> Result<Option<Vec<u8>>> {
         let pin = self.pool.fetch(self.tag(tid.blk))?;
@@ -237,9 +288,13 @@ impl HeapFile {
         let xid = txn.write_xid()?;
         let cid = txn.command_id();
         let tm = txn.tm();
-        self.delete_checked(tid, xid, cid, &|page| {
+        let r = self.delete_checked(tid, xid, cid, &|page| {
             satisfies_update(page, tid, xid, cid, tm)
-        })
+        })?;
+        if let TmResult::Ok(_) = r {
+            txn.record_undo(self.undo_entry(tid, UndoKind::Deleted));
+        }
+        Ok(r)
     }
 
     fn delete_checked(
@@ -293,9 +348,14 @@ impl HeapFile {
         let xid = txn.write_xid()?;
         let cid = txn.command_id();
         let tm = txn.tm();
-        self.update_checked(tid, new_tuple, xid, cid, Some(tm), hot, &|page| {
+        let r = self.update_checked(tid, new_tuple, xid, cid, Some(tm), hot, &|page| {
             satisfies_update(page, tid, xid, cid, tm)
-        })
+        })?;
+        if let TmResult::Ok(new) = r {
+            txn.record_undo(self.undo_entry(tid, UndoKind::Deleted));
+            txn.record_undo(self.undo_entry(new, UndoKind::Inserted));
+        }
+        Ok(r)
     }
 
     /// The new version goes on the same page when it fits, if need be
@@ -1330,6 +1390,7 @@ pub fn redo(info: u8, idx: usize, block: &BlockRef, page: &mut [u8]) -> Result<(
             Ok(())
         }
         (info::PRUNE, 0) => PrunePlan::decode(d)?.apply(page),
+        (info::UNDO, 0) => apply_undo(page, block.blk, d),
         (info::UPDATE, 0) => {
             let new = Tid {
                 blk: BlockNumber(u32_at(d, 14)?),
@@ -1595,6 +1656,38 @@ fn set_deleter(
     tuple::set_xmax(item, xmax, cmax)?;
     tuple::set_ctid(item, new.unwrap_or(tid))?;
     tuple::set_flags(item, infomask::HOT_UPDATED, hot)?;
+    Ok(())
+}
+
+/// Applies the actions of an UNDO record to page `blk` (also in redo). A
+/// killed version can be pruned at once.
+fn apply_undo(page: &mut [u8], blk: BlockNumber, data: &[u8]) -> Result<()> {
+    let (chunks, rest) = data.as_chunks::<3>();
+    if !rest.is_empty() {
+        return Err(HeapError::Redo("short undo data"));
+    }
+    let mut killed = false;
+    {
+        let mut p = SlottedPage::open(&mut *page)?;
+        for c in chunks {
+            let slot = SlotId(u16::from_le_bytes([c[0], c[1]]));
+            let tid = Tid { blk, slot };
+            let item = p
+                .get_item_mut(slot)
+                .ok_or(HeapError::TupleNotFound { tid })?;
+            match c[2] {
+                UNDO_KILL => {
+                    tuple::kill_inserter(item)?;
+                    killed = true;
+                }
+                UNDO_REVIVE => tuple::clear_deleter(item, tid)?,
+                _ => return Err(HeapError::Redo("unknown undo action")),
+            }
+        }
+    }
+    if killed {
+        mark_prunable(page);
+    }
     Ok(())
 }
 
@@ -2144,7 +2237,26 @@ mod tests {
 
             fn insert(&self, txn: &mut Transaction, id: i64) -> Tid {
                 let xid = txn.write_xid().unwrap();
-                self.heap.insert(&row(id, xid, txn.command_id())).unwrap()
+                self.heap
+                    .insert_for(&row(id, xid, txn.command_id()), txn)
+                    .unwrap()
+            }
+
+            fn update(&self, txn: &mut Transaction, tid: Tid, id: i64, hot: bool) -> Tid {
+                let xid = txn.write_xid().unwrap();
+                match self
+                    .heap
+                    .update_mvcc(tid, &row(id, xid, txn.command_id()), txn, hot)
+                    .unwrap()
+                {
+                    TmResult::Ok(n) => n,
+                    other => panic!("not updated: {other:?}"),
+                }
+            }
+
+            fn rollback_to(&self, txn: &mut Transaction, name: &str) {
+                crate::access::undo::rollback_to_savepoint(self.engine.pool(), txn, name).unwrap();
+                txn.next_command();
             }
 
             /// Ids visible to `txn`'s current statement snapshot.
@@ -2862,6 +2974,161 @@ mod tests {
             let e = start(&mem);
             let mut r = e.begin(Isolation::ReadCommitted);
             assert_eq!(visible(&e, &mut r, root), Some((tid, 4 * fit as i64)));
+        }
+
+        #[test]
+        fn rollback_to_savepoint_undoes_inserts_updates_and_deletes() {
+            use crate::storage::slotted::ItemState;
+            let e = env();
+            let r1 = committed_row(&e, 1);
+            let r2 = committed_row(&e, 2);
+            let r3 = committed_row(&e, 3);
+            let mut t = e.begin(Isolation::ReadCommitted);
+            e.insert(&mut t, 10);
+            t.savepoint("a");
+            let killed = e.insert(&mut t, 11);
+            let moved = e.update(&mut t, r1, 101, false);
+            let hot = e.update(&mut t, r2, 102, true);
+            assert_eq!(e.heap.delete_mvcc(r3, &mut t).unwrap(), TmResult::Ok(r3));
+            t.next_command();
+            assert_eq!(e.ids(&mut t), set(&[10, 11, 101, 102]));
+            e.rollback_to(&mut t, "a");
+            assert_eq!(e.ids(&mut t), set(&[1, 2, 3, 10]));
+            assert_eq!(visible(&e, &mut t, r2), Some((r2, 2)), "HOT chain cut");
+            for tid in [r1, r2, r3] {
+                let h = TupleHeader::decode(&e.heap.fetch(tid).unwrap().unwrap()).unwrap();
+                assert_eq!((h.xmax, h.ctid), (Xid::INVALID, tid));
+                assert_eq!(h.infomask & infomask::HOT_UPDATED, 0);
+            }
+            for tid in [killed, moved, hot] {
+                let h = TupleHeader::decode(&e.heap.fetch(tid).unwrap().unwrap()).unwrap();
+                assert_eq!(h.xmin, Xid::INVALID);
+                assert_ne!(h.infomask & infomask::XMIN_INVALID, 0);
+            }
+            // The savepoint stays: the rows can change again and be rolled
+            // back again.
+            let again = e.update(&mut t, r1, 201, true);
+            t.next_command();
+            assert_eq!(e.ids(&mut t), set(&[2, 3, 10, 201]));
+            e.rollback_to(&mut t, "a");
+            assert_eq!(e.ids(&mut t), set(&[1, 2, 3, 10]));
+            let kept = e.update(&mut t, r3, 303, true);
+            t.commit().unwrap();
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[1, 2, 10, 303]));
+            assert_eq!(visible(&e, &mut r, r3), Some((kept, 303)));
+            drop(r);
+            // Killed versions are dead to pruning at once: the heap-only
+            // ones no chain reaches become unused, the others DEAD.
+            let dead = prune(&e, r1.blk);
+            for tid in [hot, again] {
+                assert_eq!(lp_state(&e, tid), Some(ItemState::Unused), "{tid:?}");
+            }
+            for tid in [killed, moved] {
+                if tid.blk == r1.blk {
+                    assert!(dead.contains(&tid), "{tid:?}");
+                }
+            }
+            // The undo is redone after a crash.
+            e.engine.wal().flush_all();
+            let mem = e.mem.clone();
+            drop(e);
+            let e = start(&mem);
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[1, 2, 10, 303]));
+        }
+
+        #[test]
+        fn nested_savepoints_release_and_rollback() {
+            let e = env();
+            let mut t = e.begin(Isolation::ReadCommitted);
+            assert!(!t.has_savepoints());
+            e.insert(&mut t, 1); // no savepoint: nothing recorded
+            t.savepoint("a");
+            e.insert(&mut t, 2);
+            t.savepoint("b");
+            e.insert(&mut t, 3);
+            t.release_savepoint("b").unwrap(); // 3 now belongs to "a"
+            assert!(matches!(
+                crate::access::undo::rollback_to_savepoint(e.engine.pool(), &mut t, "b"),
+                Err(HeapError::Transaction(TransactionError::NoSavepoint(n))) if n == "b"
+            ));
+            t.savepoint("c");
+            e.insert(&mut t, 4);
+            e.rollback_to(&mut t, "c");
+            assert_eq!(e.ids(&mut t), set(&[1, 2, 3]));
+            e.rollback_to(&mut t, "a");
+            assert_eq!(e.ids(&mut t), set(&[1]));
+            // A name used twice: the newer one hides the older.
+            t.savepoint("x");
+            e.insert(&mut t, 5);
+            t.savepoint("x");
+            e.insert(&mut t, 6);
+            e.rollback_to(&mut t, "x");
+            assert_eq!(e.ids(&mut t), set(&[1, 5]));
+            t.release_savepoint("x").unwrap();
+            e.rollback_to(&mut t, "x");
+            assert_eq!(e.ids(&mut t), set(&[1]));
+            // Releasing the outermost savepoint stops recording.
+            t.release_savepoint("a").unwrap();
+            assert!(!t.has_savepoints());
+            e.insert(&mut t, 7);
+            t.commit().unwrap();
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[1, 7]));
+        }
+
+        #[test]
+        fn a_rolled_back_insert_never_becomes_visible_or_blocks_others() {
+            let e = env();
+            let mut t = e.begin(Isolation::ReadCommitted);
+            let x = t.write_xid().unwrap();
+            t.savepoint("a");
+            let tid = e.insert(&mut t, 1);
+            e.rollback_to(&mut t, "a");
+            // A unique check ignores it, though its transaction runs on.
+            let tm = e.engine.txn().clone();
+            assert!(matches!(
+                e.heap
+                    .unique_check(tid, None, tm.as_ref(), &|_| true)
+                    .unwrap(),
+                crate::access::btree::UniqueCheck::Ignore
+            ));
+            assert!(tm.is_running(x));
+            // A crash after the rollback, before the end: still invisible.
+            committed_row(&e, 2); // flushes WAL past the undo
+            let mem = e.mem.clone();
+            std::mem::forget(t);
+            drop(e);
+            let e = start(&mem);
+            let mut r = e.begin(Isolation::ReadCommitted);
+            assert_eq!(e.ids(&mut r), set(&[2]));
+        }
+
+        #[test]
+        fn rollback_to_savepoint_counts_and_catalog_generation() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            let e = env();
+            let stats = Arc::new(crate::stats::StatsCollector::new());
+            let generation = Arc::new(AtomicU64::new(0));
+            let mut t = e.begin(Isolation::ReadCommitted).with_stats(stats.clone());
+            e.insert(&mut t, 1);
+            t.count_insert(REL.0);
+            t.mark_catalog_changed(&generation);
+            t.savepoint("a");
+            e.rollback_to(&mut t, "a");
+            assert_eq!(generation.load(Ordering::Acquire), 0, "no change since");
+            e.insert(&mut t, 2);
+            t.count_insert(REL.0);
+            t.mark_catalog_changed(&generation);
+            e.rollback_to(&mut t, "a");
+            assert_eq!(generation.load(Ordering::Acquire), 1, "plans rebuilt");
+            let s = stats.get(REL.0);
+            assert_eq!((s.n_tup_ins, s.n_dead_tup), (1, 1), "counted as aborted");
+            t.commit().unwrap();
+            let s = stats.get(REL.0);
+            assert_eq!((s.n_tup_ins, s.n_live_tup, s.n_dead_tup), (2, 1, 1));
+            assert_eq!(generation.load(Ordering::Acquire), 2);
         }
 
         #[test]

@@ -6,6 +6,10 @@ decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 �
 ## 변경 이력
 - r36 (2026-12-17)
   - [수정] [인증과 접속]: TLS 연결(36단계)에서 SCRAM-SHA-256-PLUS와 tls-server-end-point 채널 바인딩을 지원한다. r33의 "TLS가 없으므로 채널 바인딩(-PLUS)은 없다"를 대체. 해시를 정할 수 없는 인증서는 -PLUS를 알리지 않는다. (사용자 지시로 추천대로 변경)
+  - [추가] [TLS] (36단계): rustls + aws-lc-rs, 클라이언트 포트만, ssl 설정 네 가지와 키 파일 권한 검사, SSLRequest 협상과 버퍼 끼워 넣기 거절, access.conf 넷째 열 ssl/nossl, pg_stat_ssl. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [수정] [프로토콜]의 "SSLRequest에 'N'"(r15)을 ssl = on일 때 'S'와 핸드셰이크로 대체. [인증과 접속]의 access.conf 형식에 넷째 열.
+  - [추가] [COPY] (35단계): FROM STDIN(text, CSV)과 TO STDOUT, 서버 파일(superuser), PG copyfromparse.c를 따른 해석, INSERT 경로와 문장 단위 롤백, 프로토콜 처리와 오류 context. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [추가] tasks에 35·36번.
 - r35 (2026-12-16)
   - [추가] [갱신 시 pruning과 HOT] (31단계): 새 버전이 들어가지 않는 페이지를 갱신 중에 prune(PRUNABLE 페이지 flag, line pointer 256개 상한), 인덱스 키가 안 바뀌고 같은 페이지에 들어가는 갱신의 heap-only 튜플, redirect line pointer, HOT 체인 위의 CREATE INDEX와 키 재검사, n_tup_hot_upd. PRUNE 레코드 형식 변경. PG와 비교. (구현 중 추천대로 정함, docs/notes.md에서 이동)
   - [추가] 대기 이벤트 누적 뷰 tm_wait_events (32단계, Oracle v$system_event 방식). [Vacuum]의 통계 항목 옆.
@@ -232,19 +236,19 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 
 [인증과 접속] (r33, 25단계에서 r15의 trust + allowed_clients를 대체)
 - 클라이언트 인증은 SCRAM-SHA-256(RFC 5802/7677)만 지원한다. MD5와 평문 비밀번호 방식은 없다. authzid는 거절한다.
+  근거: SCRAM은 평문 연결에서도 비밀번호를 보내지 않고 서버 저장값(verifier)이 유출돼도 바로 로그인에 쓰이지 않는다. MD5는 PG에서도 폐지 예정이다.
+  한계: SASLprep을 하지 않는다. libpq는 비밀번호를 SASLprep하므로 NFKC로 바뀌는 비ASCII 비밀번호는 맞지 않는다 (ASCII는 정확). 전송 내용은 TLS(r36, [TLS])가 아니면 암호화되지 않는다.
 - 채널 바인딩(r36, 36단계; r33의 "TLS가 없으므로 -PLUS 없음"을 대체): TLS 연결에서는 SCRAM-SHA-256-PLUS를 먼저, SCRAM-SHA-256을 다음으로 알린다 (PG와 같은 순서). 바인딩 유형은 tls-server-end-point(RFC 5929)만이다: 서버 인증서(체인의 첫 인증서) DER의 해시이고, 해시는 인증서 서명 알고리즘의 것(MD5·SHA-1이면 SHA-256)이다. 기동 시 한 번 계산한다.
   gs2 플래그 규칙은 PG를 따른다: -PLUS를 고르면 `p=tls-server-end-point`여야 하고(다른 유형은 거절), 일반 메커니즘에 `p`는 거절, -PLUS를 알린 연결에서 `y`는 하향 공격으로 보고 거절한다. client-final의 `c=`는 gs2 헤더에 바인딩 데이터를 붙인 값과 비교한다.
   서명 알고리즘에서 해시가 정해지지 않는 인증서(RSA-PSS, Ed25519 등)는 -PLUS를 알리지 않는다 (PG는 알린 뒤 교환 중에 오류). 평문 연결은 바뀌지 않는다(`n`/`y`).
   근거: SCRAM만으로는 TLS를 가로채는 중간자(가짜 인증서를 받아 주는 클라이언트, sslmode=require)를 막지 못한다. 바인딩은 libpq channel_binding=require가 그런 서버를 거부하게 한다. tls-unique는 TLS 1.3에 없어 쓰지 않는다 (PG도 tls-server-end-point만).
-  근거: SCRAM은 평문 연결에서도 비밀번호를 보내지 않고 서버 저장값(verifier)이 유출돼도 바로 로그인에 쓰이지 않는다. MD5는 PG에서도 폐지 예정이다.
-  한계: SASLprep을 하지 않는다. libpq는 비밀번호를 SASLprep하므로 NFKC로 바뀌는 비ASCII 비밀번호는 맞지 않는다 (ASCII는 정확). 전송 내용은 암호화되지 않는다.
 - 저장 형식은 PG와 같은 `SCRAM-SHA-256$<iter>:<salt b64>$<StoredKey b64>:<ServerKey b64>`, 4096회, 16바이트 salt (PG 기본값). PG와 verifier를 그대로 옮길 수 있다. PASSWORD 문자열이 이미 verifier 형식이면 그대로 저장한다 (PG와 같음). 난수는 /dev/urandom.
 - 모듈 `auth`(최상위, sql과 server가 함께 씀): base64, PBKDF2-HMAC-SHA256, verifier, 서버 쪽 교환.
 - 사용자 카탈로그 `sys_user`(rel 1260, PG pg_authid의 OID): oid, usename, usesuper, usecanlogin, passwd(NULL = 비밀번호 없음), usename unique 인덱스(2676). initdb가 부트스트랩 superuser(oid 10, PG와 같음)를 `--username`(기본 $USER, 없으면 `tidemark`)으로 만들고 비밀번호는 `--pwfile`의 첫 줄. 부트스트랩 사용자는 삭제할 수 없다.
   기존 데이터 디렉터리에는 sys_user가 없다: initdb를 다시 한다 (카탈로그 업그레이드 경로 없음).
 - SQL: CREATE ROLE/USER(USER는 LOGIN 포함), ALTER ROLE/USER(PASSWORD, SUPERUSER, LOGIN), DROP ROLE/USER [IF EXISTS]. 역할 관리는 superuser만(42501), 일반 사용자는 자기 비밀번호만 바꿀 수 있다. 현재 사용자 DROP은 거절(PG 문구). tidemark_base_backup()과 pg_switch_wal()은 superuser만.
   GRANT/객체 권한은 없다: 로그인한 역할은 모든 DML/DDL을 할 수 있다 (비교점: PG는 객체별 ACL). superuser 여부는 캐시 없이 문장의 트랜잭션에서 조회한다.
-- 접속 규칙 파일 `<dir>/access.conf`: 한 줄에 `<user|all> <address|all|loopback> <trust|scram-sha-256|reject>`, 위에서부터 첫 일치, 일치 없음은 FATAL 28000. mtime이 바뀌면 다음 접속 때 다시 읽는다 (reload 신호 없음); 틀린 새 버전은 로그를 남기고 이전 규칙을 유지한다. 기동 시 파일이 없거나 틀리면 기동 오류.
+- 접속 규칙 파일 `<dir>/access.conf`: 한 줄에 `<user|all> <address|all|loopback> <trust|scram-sha-256|reject> [ssl|nossl]`(넷째 열은 r36, [TLS]), 위에서부터 첫 일치, 일치 없음은 FATAL 28000. mtime이 바뀌면 다음 접속 때 다시 읽는다 (reload 신호 없음); 틀린 새 버전은 로그를 남기고 이전 규칙을 유지한다. 기동 시 파일이 없거나 틀리면 기동 오류.
   initdb는 `all loopback trust`, `all all scram-sha-256`을 쓰고, `initdb --auth scram-sha-256`(--pwfile 필요)이면 loopback도 scram이다. 베이스 백업은 access.conf도 복사한다. reader는 writer와 같은 디렉터리의 규칙을 쓴다.
 - 접속 처리: trust에서는 사용자가 있고 LOGIN이어야 한다 (28000 `role "x" does not exist` / `role "x" is not permitted to log in`). scram에서 없는 사용자나 비밀번호 없는 사용자는 mock 교환(프로세스별 비밀에서 만든 salt)을 거쳐 틀린 비밀번호와 같은 28P01 `password authentication failed for user "x"`로 끝난다 (사용자 이름이 드러나지 않음). 이유는 서버 로그에만 남긴다. is_superuser와 session_authorization은 실제 역할을 보고한다.
 - 기본 수신 주소는 localhost.
@@ -253,6 +257,17 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 복제·witness 채널의 인증(r16): 노드 간 연결(WAL 스트림, 승격 명령, witness 통신)은 공유 비밀 기반 HMAC-SHA256 챌린지-응답 + IP 목록으로 인증한다. 클라이언트 접속 인증(SCRAM, r33)과는 별개다.
   근거: 승격 명령이 위조되면 split-brain으로 이어지므로 IP 목록만으로는 부족하다. mTLS는 TLS 의존성과 인증서 관리가 학습 범위에 비해 무겁다. 인증 단계를 연결 수립 직후의 독립된 단계로 두어 이후 TLS를 얹을 수 있게 한다.
   한계: 전송 내용은 암호화되지 않는다 (신뢰할 수 있는 네트워크 전제). 비밀값 배포·교체는 운영자가 한다. 구현은 첫 노드 간 채널이 생기는 15단계.
+
+[TLS] (r36, 36단계; r15의 "SSLRequest에 'N'"을 ssl = on일 때 대체. PG의 OpenSSL 연동과 비교)
+- 라이브러리: rustls 0.23 + aws-lc-rs provider. OpenSSL을 링크하지 않는다. TLS 1.2와 1.3, rustls 기본 암호군(AEAD만, CBC·RSA 키 교환 없음). PEM은 rustls-pki-types로 읽는다.
+  근거: rustls의 기본 provider이고 cmake 없이 호스트 gcc로 glibc·musl 모두 빌드된다. ring은 0.23.48부터 deprecated(양자 내성 하이브리드 X25519MLKEM768 없음), aws-lc-rs는 이를 먼저 제안한다. 클린 빌드가 약 1분 늘어난다. PG는 OpenSSL에 ssl_ciphers가 허용하는 것을 쓴다.
+- 범위: 클라이언트 포트만. 복제·witness 포트는 평문에 HMAC 챌린지(r16)를 유지한다 (한계).
+- 설정(기동 시 읽음, 재적재 없음): `ssl = off|on`(기본 off), `ssl_cert_file`(기본 `server.crt`), `ssl_key_file`(기본 `server.key`), 데이터 디렉터리 기준 상대 경로, `ssl_min_protocol_version = TLSv1.2|TLSv1.3`(기본 TLSv1.2, PG와 같음). 키 파일에 그룹·기타 권한이 있으면 기동 거부(PG는 root 소유 0640도 허용). ssl = on에서 인증서·키가 없거나 틀리면 기동 실패. 인증서 파일의 체인은 그대로 보낸다.
+- 협상: ssl = on이면 SSLRequest에 'S'와 핸드셰이크, off면 'N'. SSLRequest 뒤에 이미 받은 바이트가 있으면 연결을 거절한다(평문이 TLS로 온 것처럼 읽히는 것을 막음, PG의 CVE-2021-23214 검사). TLS 안의 두 번째 SSLRequest는 프로토콜 오류. GSSENCRequest는 'N'. PG 17의 direct TLS(sslnegotiation=direct, ALPN `postgresql`)는 없다. 종료 시 close_notify.
+- 접속 규칙: access.conf의 넷째 열 `ssl`/`nossl`은 그 연결 종류에만 적용되고 맞지 않으면 다음 규칙으로 간다 (PG hostssl/hostnossl). ssl = on이면 거절 메시지 끝에 `, SSL encryption`/`, no encryption`(PG 문구). ssl = off인데 ssl 규칙이 있으면 기동 시 WARNING만 (PG는 hba 적재 오류).
+- 뷰 `pg_stat_ssl`(pid, ssl, version, cipher, bits; 세션마다 한 행, 평문은 ssl = f와 NULL). 암호 이름은 IANA 이름이다 (PG는 OpenSSL 이름이라 TLS 1.2에서 다름). 클라이언트 인증서 열은 없다.
+- 연결은 `Stream`(평문 TcpStream 또는 rustls StreamOwned)으로 읽고 쓴다. 서버 종료는 그 아래 소켓의 읽기 쪽을 닫아 깨운다(r15와 같음).
+- 한계: 인증서 재적재 없음(재시작), 클라이언트 인증서 인증(clientcert, cert 방식) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡는 것은 평문 startup과 같음).
 
 [서버 실행] (r15)
 - 바이너리 `tidemark`: `tidemark initdb -D <dir> [-U 사용자] [--pwfile 파일] [--auth trust|scram-sha-256]`(클러스터 생성 + 부트스트랩 superuser + 기본 tidemark.conf와 access.conf, r33), `tidemark server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
@@ -263,7 +278,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 기동 시 shared_buffers ≥ max_connections × 16 + 64 페이지를 검사한다 (세션당 동시 pin 상한 추정 16). 근거: clock-sweep의 give-up 규칙은 pool이 동시 pin 수보다 충분히 커야 한다 (docs/notes.md).
 - 종료: SIGINT/SIGTERM을 받으면 새 접속을 받지 않고, 각 세션에 FATAL 57P01을 보내고 소켓을 닫는다 (실행 중인 문장은 끝까지 실행된다). 최대 5초 기다린 뒤 체크포인트를 하고 프로세스를 끝낸다. 끝나지 않은 트랜잭션은 다음 기동 시 복구로 abort된다.
   근거: 세션 스레드는 동기 read에 묶여 있어 소켓을 닫는 것이 유일한 깨우기 방법이다. 커밋은 동기라 체크포인트 없이 끝나도 정합성은 같고, 체크포인트는 다음 기동의 redo를 줄인다.
-- statement_timeout(기본 0 = 없음, r34)도 tidemark.conf로 설정한다.
+- statement_timeout(기본 0 = 없음, r34)도 tidemark.conf로 설정한다. TLS 설정(ssl, ssl_cert_file, ssl_key_file, ssl_min_protocol_version)은 r36 [TLS].
 - 로그(r15): stderr에 `시각 수준 [pid] 메시지` 한 줄씩 (접속·종료·FATAL·기동·종료 단계·autovacuum 오류). 자체 구현, 의존성 없음.
 
 [패키징] (r34, 28단계; 29단계에서 기본 변경)
@@ -274,7 +289,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 비교: PG는 배포판 패키지(postgresql-N-server, pg_ctl, 버전별 unit), Oracle은 설치기(OUI)와 dbca, MySQL은 tarball과 배포판 패키지. Tidemark는 CockroachDB·etcd처럼 파일 하나.
 
 [프로토콜] (r15)
-- 프로토콜 3.0. 클라이언트가 3.x(x>0)를 요청하면 NegotiateProtocolVersion으로 3.0을 알린다. SSLRequest와 GSSENCRequest에는 'N'.
+- 프로토콜 3.0. 클라이언트가 3.x(x>0)를 요청하면 NegotiateProtocolVersion으로 3.0을 알린다. SSLRequest에는 ssl = off이면 'N', on이면 'S'와 TLS 핸드셰이크(r36, [TLS]). GSSENCRequest에는 'N'.
 - startup 후 AuthenticationOk, ParameterStatus(server_version=18.0, server_encoding/client_encoding=UTF8, DateStyle=ISO, MDY, IntervalStyle=postgres, TimeZone=UTC, integer_datetimes=on, standard_conforming_strings=on, is_superuser=on, application_name, session_authorization), BackendKeyData(pid = 세션 번호, 비밀 키), ReadyForQuery.
   client_encoding이 UTF8(대소문자·하이픈 무시) 이외면 FATAL 22023.
 - CancelRequest는 BackendKeyData의 비밀 키(세션마다 /dev/urandom 4바이트, 상수 시간 비교)로 그 세션의 실행 중 문장을 취소하고 연결을 닫는다 (r34, [문장 취소와 statement_timeout]).
@@ -484,6 +499,17 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - `= ANY`/`ALL`, 행 값 `(a, b) IN (...)`, CHECK·DEFAULT·LIMIT 안의 서브쿼리는 0A000.
 - UNION [ALL]: 가지마다 공통 타입으로 맞추고(타입 없는 리터럴 `NULL`, `'x'`는 다른 쪽 타입을 따름) 컬럼 이름은 왼쪽 것. `Append`, UNION은 그 위 Distinct. 결과의 ORDER BY는 결과 컬럼 이름이나 위치만(그 밖은 0A000, PG와 같음). INTERSECT/EXCEPT는 0A000.
 - WITH RECURSIVE: 자기를 참조하는 CTE는 `기본 항 UNION [ALL] 재귀 항`이어야 하고 재귀 항에서 한 번만, 식 안의 서브쿼리 밖에서 참조한다(그 밖은 42P19). 결과 타입은 기본 항의 것이다(재귀 항이 넓히면 42804, PG와 같음). 실행(`RecursiveUnion`): 기본 항의 행을 내고, 직전 회차가 낸 행을 work table로 재귀 항을 다시 돌리기를 새 행이 없을 때까지 한다. 행을 요청받는 만큼만 만들어 위의 LIMIT이 끝없는 재귀를 멈춘다(PG와 같음). UNION은 이미 낸 행을 버려 순환을 멈춘다. 재귀 CTE 안의 WITH·ORDER BY·LIMIT은 0A000. PG가 거부하는 외부 조인의 nullable 쪽·집계 안의 재귀 참조는 검사하지 않는다(회차마다 계산된다).
+
+[COPY] (r36, 35단계; PG copyfromparse.c·copyto.c와 비교)
+- 범위: `COPY t [(cols)] FROM STDIN`(text, CSV), `COPY t [(cols)] | (질의) TO STDOUT`, 서버 파일 `FROM|TO '/절대/경로'`(superuser만). binary 형식, PROGRAM, FORCE_QUOTE/FORCE_NULL/FORCE_NOT_NULL, HEADER MATCH, ON_ERROR, WHERE는 0A000. FREEZE는 받고 효과 없음, ENCODING은 UTF8만.
+- 옵션 검사는 PG ProcessCopyOptions와 같다(기본값: text는 탭과 `\N`, CSV는 쉼표·빈 NULL·`"` quote와 escape). 9.0 이전 문법(`CSV HEADER`, `DELIMITER`, `NULL`)도 읽는다.
+- 입력 해석(`sql::copy::Reader`)은 copyfromparse.c를 따른다: text 이스케이프 `\b \f \n \r \t \v`, 8진, `\xHH`, 그 밖의 바이트는 자기 자신(이스케이프된 구분자·줄바꿈 포함). NULL은 이스케이프 해제 전의 원래 필드로 판정. CSV quote와 escape(기본은 quote 두 번), NULL은 quote 없는 필드만. `\.` 한 줄이 데이터 끝.
+  PG와 다른 점: 줄바꿈 앞의 CR은 항상 버린다(PG는 첫 줄로 줄바꿈 방식을 정하고 섞이면 거절). 레코드 단위로 세므로 CSV의 줄 번호는 레코드 번호다.
+- 행은 INSERT 경로(`Writer::insert`: NOT NULL, CHECK, unique 인덱스, FK)로 넣고, 빠진 컬럼의 DEFAULT는 행마다 계산한다. 한 문장, 한 command id: 오류는 COPY 전체를 롤백한다(PG 17의 ON_ERROR 이전과 같음). 행 단위이고 PG의 1000행 multi-insert 버퍼링(WAL 레코드·인덱스 삽입 묶음)은 없다.
+- 프로토콜: 문장을 CopyInResponse 전에 바인딩한다(테이블, 컬럼, RowExclusive lock) — 바인딩 오류는 일반 오류로 온다. 연결은 세션에 `CopySource`를 넘긴다(문장의 트랜잭션 처리를 그대로 씀). CopyFail은 57014 `COPY from stdin failed: ...`. COPY 중 Flush·Sync는 무시하고, 실패한 COPY 뒤 남은 CopyData/CopyDone/CopyFail은 버린다(PG와 같음). 데이터가 질의 문자열 안에서 문장 뒤에 이어 올 수도 있다(sqlparser가 payload로 둔다). 따라서 `COPY ... FROM STDIN;` 다음 줄에 다른 문장을 한 Query 메시지로 보내면 그 문장은 데이터로 읽힌다.
+- TO STDOUT: 테이블은 `SELECT cols FROM t`로 읽는다(PG가 거부하는 뷰도 됨). 출력은 질의 결과처럼 전부 만든 뒤 보낸다(스트리밍 없음), 줄마다 CopyData 하나. text 이스케이프는 CopyAttributeOutText와 같고, CSV는 구분자·quote·CR/LF를 담거나 NULL 문자열과 같거나 `\.`로 시작하는 필드를 quote한다. HEADER는 컬럼 이름. extended 프로토콜의 max_rows는 무시(PG와 같음).
+- 서버 파일: superuser만(PG는 pg_read/write_server_files 역할; 42501 `permission denied to COPY from a file`). 상대 경로는 양쪽 다 42602(PG는 FROM의 상대 경로를 데이터 디렉터리 기준으로 읽음). TO는 0644로 만들거나 비우고 fsync하지 않는다(PG와 같음). 오류 문구는 PG와 같다(`could not open file "x" for reading: <이유>`, 없는 파일 58P01, 그 밖 58030).
+- 오류에 context(ErrorResponse의 W 필드, `SqlError::context`): 입력 오류는 `COPY t, line n, column c: "text"`, 그 밖은 `COPY t, line n` (PG 문구).
 
 [제약조건]
 - NOT NULL, CHECK, PRIMARY KEY, UNIQUE, FOREIGN KEY.
@@ -934,6 +960,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 32. 대기 이벤트 누적 뷰 tm_wait_events (r35)
 33. EXPLAIN / EXPLAIN ANALYZE (r35)
 34. 서브쿼리(FROM, 비상관·상관), CTE(WITH, WITH RECURSIVE), UNION [ALL] (r35)
+35. COPY FROM STDIN / TO STDOUT (text, CSV), 서버 파일 COPY (r36)
+36. 클라이언트 포트 TLS(rustls), access.conf ssl/nossl, pg_stat_ssl, SCRAM-SHA-256-PLUS (r36)
 </tasks>
 
 <rust_guidelines>

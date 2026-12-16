@@ -183,6 +183,31 @@ pub struct Config {
     /// failover (ha mode, DESIGN r25). The channel's secret is read from
     /// replication_secret_file.
     pub witness_address: Option<String>,
+    /// Accept TLS on the client port (step 36).
+    pub ssl: bool,
+    /// Certificate chain (PEM), relative paths under the data directory.
+    pub ssl_cert_file: String,
+    /// Private key (PEM); no group or other access.
+    pub ssl_key_file: String,
+    /// Oldest TLS version offered.
+    pub ssl_min_protocol_version: TlsVersion,
+}
+
+/// A TLS protocol version (ssl_min_protocol_version).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TlsVersion {
+    Tls12,
+    Tls13,
+}
+
+impl TlsVersion {
+    fn parse(v: &str) -> Option<Self> {
+        match v.to_ascii_lowercase().as_str() {
+            "tlsv1.2" => Some(Self::Tls12),
+            "tlsv1.3" => Some(Self::Tls13),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Config {
@@ -217,6 +242,10 @@ impl Default for Config {
             wal_retrieve_retry_interval: Duration::from_secs(5),
             cluster_name: None,
             witness_address: None,
+            ssl: false,
+            ssl_cert_file: "server.crt".to_owned(),
+            ssl_key_file: "server.key".to_owned(),
+            ssl_min_protocol_version: TlsVersion::Tls12,
         }
     }
 }
@@ -265,6 +294,12 @@ pub const DEFAULT_FILE: &str = "\
 # writes only under the writer lease it grants. Needs cluster_name (unique
 # in the cluster) and replication_secret_file (the witness's secret).
 #witness_address = ''                 # host:port of tidemark witness
+# TLS on the client port (paths relative to the data directory; the key
+# file must not be readable by group or others).
+#ssl = off
+#ssl_cert_file = 'server.crt'
+#ssl_key_file = 'server.key'
+#ssl_min_protocol_version = 'TLSv1.2'  # TLSv1.2 or TLSv1.3
 ";
 
 impl Config {
@@ -417,6 +452,13 @@ impl Config {
                     .ok_or_else(bad)?;
             }
             "cluster_name" => self.cluster_name = (!v.is_empty()).then(|| v.to_owned()),
+            "ssl" => self.ssl = boolean(v).ok_or_else(bad)?,
+            "ssl_cert_file" if !v.is_empty() => self.ssl_cert_file = v.to_owned(),
+            "ssl_key_file" if !v.is_empty() => self.ssl_key_file = v.to_owned(),
+            "ssl_cert_file" | "ssl_key_file" => return Err(bad()),
+            "ssl_min_protocol_version" => {
+                self.ssl_min_protocol_version = TlsVersion::parse(v).ok_or_else(bad)?;
+            }
             _ => return Err(ConfigError::UnknownParameter(name.to_owned())),
         }
         Ok(())
@@ -671,6 +713,25 @@ mod tests {
             c.validate(),
             Err(ConfigError::TooFewBuffers { needed: 32064, .. })
         ));
+    }
+
+    #[test]
+    fn ssl_settings() {
+        let mut c = Config::default();
+        assert!(!c.ssl);
+        assert_eq!(c.ssl_cert_file, "server.crt");
+        assert_eq!(c.ssl_key_file, "server.key");
+        assert_eq!(c.ssl_min_protocol_version, TlsVersion::Tls12);
+        c.apply_file(
+            "ssl = on\nssl_cert_file = 'tls/a.pem'\nssl_min_protocol_version = 'TLSv1.3'\n",
+        )
+        .unwrap();
+        assert!(c.ssl);
+        assert_eq!(c.ssl_cert_file, "tls/a.pem");
+        assert_eq!(c.ssl_min_protocol_version, TlsVersion::Tls13);
+        assert!(c.apply_option("ssl_key_file=''").is_err());
+        assert!(c.apply_option("ssl_min_protocol_version=TLSv1.1").is_err());
+        c.validate().unwrap();
     }
 
     #[test]

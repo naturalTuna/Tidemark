@@ -78,6 +78,47 @@ rN once reviewed.
   `COPY t, line n, column c: "text"` for input errors, `COPY t, line n`
   otherwise, as PostgreSQL words it.
 
+### SSL/TLS (step 36, not yet in DESIGN.md)
+
+Chosen by recommendation (2026-12-16); to move into DESIGN.md as the next
+rN once reviewed. Changes DESIGN r15 "SSLRequest gets 'N'" when `ssl = on`.
+
+- Library: rustls 0.23 with the aws-lc-rs provider (no OpenSSL link;
+  rustls' default provider, builds with the host gcc for glibc and musl
+  without cmake; ring is deprecated in rustls 0.23.48 for lacking the
+  post-quantum X25519MLKEM768 key exchange, which aws-lc-rs offers first).
+  Costs about a minute of clean build time. PEM files are read with
+  rustls-pki-types. TLS 1.2 and 1.3, rustls' default cipher suites (AEAD
+  only, no CBC, no RSA key exchange); PG with OpenSSL allows whatever its
+  ssl_ciphers lets through.
+- Scope: the client port only. The replication and witness ports keep
+  their HMAC challenge (DESIGN r19) and stay plaintext: a limit to record.
+- Settings (read at startup, no reload like the rest of tidemark.conf):
+  `ssl = off|on` (default off), `ssl_cert_file` (default `server.crt`),
+  `ssl_key_file` (default `server.key`), relative to the data directory,
+  `ssl_min_protocol_version = TLSv1.2|TLSv1.3` (default TLSv1.2, as PG).
+  The key file must have no group/other access (as the replication secret
+  and PG's key check, except PG also allows 0640 owned by root). A missing
+  or bad certificate or key with ssl = on refuses to start. A certificate
+  chain in the cert file is sent whole.
+- Negotiation: SSLRequest gets 'S' and the handshake follows, with `ssl =
+  off` 'N' as before. Bytes already buffered after the SSLRequest refuse
+  the connection (PG's check against buffer stuffing, CVE-2021-23214):
+  they would be plaintext read as if they came through TLS. A second
+  SSLRequest inside TLS is a protocol error. GSSENCRequest still gets
+  'N'. PG 17's direct TLS (`sslnegotiation=direct`, ALPN `postgresql`) is
+  left out for now.
+- The connection reads and writes through `Stream` (plain `TcpStream` or
+  `rustls::StreamOwned`); shutdown still wakes it by shutting down the
+  read side of the socket underneath.
+- Planned units: 1 TLS on the client port (settings, handshake, tests with
+  a rustls client and with psql sslmode=require/verify-full); 2 access
+  rules by connection type (an optional `ssl`/`nossl` column, PG's
+  hostssl/hostnossl) and the TLS version and cipher per session in
+  tm_stat_activity (PG: pg_stat_ssl); 3 SCRAM-SHA-256-PLUS with
+  tls-server-end-point channel binding, which changes the DESIGN decision
+  "no -PLUS without TLS": needs an explicit go-ahead.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

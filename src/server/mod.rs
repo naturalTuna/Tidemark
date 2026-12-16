@@ -10,6 +10,7 @@ pub mod access;
 pub mod config;
 pub mod conn;
 pub mod log;
+pub mod tls;
 
 use std::collections::HashMap;
 use std::io;
@@ -54,6 +55,8 @@ pub struct Server {
     db: Option<Arc<Database>>,
     shared: Arc<Shared>,
     listeners: Vec<TcpListener>,
+    /// TLS for clients that ask for it (`None`: SSLRequest gets 'N').
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl Server {
@@ -118,7 +121,14 @@ impl Server {
                 next_id: AtomicU64::new(1),
             }),
             listeners,
+            tls: None,
         })
+    }
+
+    /// Accepts TLS with `tls` (from [`tls::load`]; `None`: plaintext only).
+    pub fn with_tls(mut self, tls: Option<Arc<rustls::ServerConfig>>) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// The bound addresses.
@@ -162,11 +172,11 @@ impl Server {
         stream.set_nodelay(true)?;
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         self.shared.conns.lock().insert(id, stream.try_clone()?);
-        let (db, shared) = (self.db.clone(), self.shared.clone());
+        let (db, shared, tls) = (self.db.clone(), self.shared.clone(), self.tls.clone());
         let r = std::thread::Builder::new()
             .name(format!("conn-{id}"))
             .spawn(move || {
-                conn::serve(db.as_ref(), &shared, stream, peer);
+                conn::serve(db.as_ref(), &shared, tls.as_ref(), stream, peer);
                 shared.conns.lock().remove(&id);
             });
         if r.is_err() {

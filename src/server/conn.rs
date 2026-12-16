@@ -32,11 +32,13 @@ use pgwire::messages::{
     DecodeContext, PgWireBackendMessage as B, PgWireFrontendMessage as F, ProtocolVersion,
     SslNegotiationMetaMessage,
 };
+use rustls::ServerConfig;
 use sqlparser::ast;
 
 use super::Shared;
 use super::access::Method;
 use super::log::log;
+use super::tls::Stream;
 use crate::auth::scram::{ScramError, ServerExchange, Verifier};
 use crate::catalog::UserInfo;
 use crate::sql::binder::{CopySource, Kind, classify};
@@ -111,9 +113,16 @@ enum PortalStmt {
 
 /// Serves one client until it disconnects.
 /// Without a database (a standby) every client is refused after startup.
-pub fn serve(db: Option<&Arc<Database>>, shared: &Shared, stream: TcpStream, peer: SocketAddr) {
+pub fn serve(
+    db: Option<&Arc<Database>>,
+    shared: &Shared,
+    tls: Option<&Arc<ServerConfig>>,
+    stream: TcpStream,
+    peer: SocketAddr,
+) {
     let mut c = Conn {
-        stream,
+        stream: Stream::Plain(stream),
+        tls: tls.cloned(),
         input: BytesMut::with_capacity(8192),
         out: BytesMut::with_capacity(8192),
         ctx: DecodeContext::default(),
@@ -132,10 +141,13 @@ pub fn serve(db: Option<&Arc<Database>>, shared: &Shared, stream: TcpStream, pee
         Ok(None) => {}
         Err(e) => log("LOG", None, &format!("connection from {peer} failed: {e}")),
     }
+    c.stream.close();
 }
 
 struct Conn {
-    stream: TcpStream,
+    stream: Stream,
+    /// The TLS configuration when ssl = on.
+    tls: Option<Arc<ServerConfig>>,
     input: BytesMut,
     out: BytesMut,
     ctx: DecodeContext,
@@ -241,6 +253,33 @@ impl Conn {
         }
     }
 
+    /// Answers an SSLRequest: 'S' and the TLS handshake with ssl = on,
+    /// 'N' otherwise (one byte, not a framed message).
+    fn ssl_request(&mut self) -> Result<()> {
+        let (Some(config), Stream::Plain(sock)) = (&self.tls, &self.stream) else {
+            if matches!(self.stream, Stream::Tls(_)) {
+                return Err(ConnError::Protocol(
+                    "an SSL request inside an SSL connection".into(),
+                ));
+            }
+            self.send(B::SslResponse(SslResponse::Refuse))?;
+            return self.flush();
+        };
+        if !self.input.is_empty() {
+            // Bytes sent before the handshake would pass as if they had
+            // come through TLS (PostgreSQL refuses them too:
+            // CVE-2021-23214).
+            return Err(ConnError::Protocol(
+                "received unencrypted data after SSL request".into(),
+            ));
+        }
+        let (config, sock) = (config.clone(), sock.try_clone()?);
+        self.out.put_u8(b'S');
+        self.flush()?;
+        self.stream = Stream::accept_tls(sock, config)?;
+        Ok(())
+    }
+
     /// The startup handshake; `None` if the connection ends during it.
     fn startup(
         &mut self,
@@ -254,9 +293,7 @@ impl Conn {
             };
             match m {
                 F::SslNegotiation(SslNegotiationMetaMessage::PostgresSsl(_)) => {
-                    // A one-byte answer, not a framed message.
-                    self.send(B::SslResponse(SslResponse::Refuse))?;
-                    self.flush()?;
+                    self.ssl_request()?;
                 }
                 F::SslNegotiation(SslNegotiationMetaMessage::PostgresGss(_)) => {
                     self.out.put_u8(b'N');

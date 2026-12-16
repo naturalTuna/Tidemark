@@ -42,6 +42,8 @@ const FENCE: FenceToken = FenceToken::new(1);
 struct TestServer {
     dir: tempfile::TempDir,
     addr: SocketAddr,
+    /// The test CA's certificate (PEM) when ssl = on.
+    ca: Option<String>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -118,7 +120,9 @@ fn start_with(tweak: impl FnOnce(&mut Config), rules: Option<&str>) -> TestServe
             Access::load(&path).unwrap()
         }
     };
-    let server = Server::bind(db, cfg, access).unwrap();
+    let ca = cfg.ssl.then(|| common::write_tls_files(dir.path()));
+    let tls = tidemark::server::tls::load(dir.path(), &cfg).unwrap();
+    let server = Server::bind(db, cfg, access).unwrap().with_tls(tls);
     let addr = server.local_addrs()[0];
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
@@ -126,6 +130,7 @@ fn start_with(tweak: impl FnOnce(&mut Config), rules: Option<&str>) -> TestServe
     TestServer {
         dir,
         addr,
+        ca,
         stop,
         thread: Some(thread),
     }
@@ -139,16 +144,28 @@ fn startup(minor: u16, params: BTreeMap<String, String>) -> Startup {
     s
 }
 
+/// A client's byte stream: plaintext or TLS.
+trait Io: Read + Write + Send {}
+impl<T: Read + Write + Send> Io for T {}
+
 struct Client {
-    s: TcpStream,
+    s: Box<dyn Io>,
     buf: BytesMut,
     ctx: DecodeContext,
 }
 
 impl Client {
     fn raw(addr: SocketAddr) -> Self {
+        Self::over(Box::new(Self::socket(addr)))
+    }
+
+    fn socket(addr: SocketAddr) -> TcpStream {
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(common::DEADLINE)).unwrap();
+        s
+    }
+
+    fn over(s: Box<dyn Io>) -> Self {
         let mut ctx = DecodeContext::default();
         ctx.protocol_version = ProtocolVersion::PROTOCOL3_0;
         Client {
@@ -156,6 +173,28 @@ impl Client {
             buf: BytesMut::new(),
             ctx,
         }
+    }
+
+    /// Asks for TLS with an SSLRequest and does the handshake for server
+    /// name `localhost`; the handshake's error if it fails.
+    fn tls(addr: SocketAddr, config: Arc<rustls::ClientConfig>) -> std::io::Result<Self> {
+        let mut sock = Self::socket(addr);
+        let mut b = BytesMut::new();
+        F::SslNegotiation(pgwire::messages::SslNegotiationMetaMessage::PostgresSsl(
+            SslRequest::new(),
+        ))
+        .encode(&mut b)
+        .unwrap();
+        sock.write_all(&b).unwrap();
+        let mut answer = [0u8; 1];
+        sock.read_exact(&mut answer)?;
+        assert_eq!(&answer, b"S");
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut conn = rustls::ClientConnection::new(config, name).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock)?;
+        }
+        Ok(Self::over(Box::new(rustls::StreamOwned::new(conn, sock))))
     }
 
     /// Connects as `user` with extra startup parameters; returns the
@@ -869,4 +908,82 @@ fn access_rules() {
     std::fs::write(&path, "all loopback trust\n").unwrap();
     let (_, m) = Client::connect_with(srv.addr, &[("user", "alice")], 0);
     assert_eq!(show(&m).last().unwrap(), "Z I");
+}
+
+/// Startup as `tester` over `c`; the messages up to ReadyForQuery.
+fn tester_startup(c: &mut Client) -> Vec<String> {
+    c.send(F::Startup(startup(
+        0,
+        BTreeMap::from([
+            ("user".into(), "tester".into()),
+            ("database".into(), "db1".into()),
+        ]),
+    )));
+    show(&c.until_ready())
+}
+
+#[test]
+fn tls_connections() {
+    let srv = start(|c| c.ssl = true);
+    let ca = srv.ca.clone().unwrap();
+
+    // An SSLRequest gets 'S' and a handshake; the session runs over TLS.
+    let mut c = Client::tls(srv.addr, common::tls_client_config(&ca, &[])).unwrap();
+    assert_eq!(tester_startup(&mut c).last().unwrap(), "Z I");
+    assert_eq!(show(&c.query("SELECT 1 + 1"))[1], "D 2");
+    c.send(F::Terminate(Terminate::new()));
+    assert!(c.recv().is_none());
+
+    // TLS 1.2 is accepted by default (ssl_min_protocol_version).
+    let tls12 = common::tls_client_config(&ca, &[&rustls::version::TLS12]);
+    let mut c = Client::tls(srv.addr, tls12).unwrap();
+    assert_eq!(tester_startup(&mut c).last().unwrap(), "Z I");
+
+    // Plaintext clients are still served.
+    let mut c = Client::connect(srv.addr);
+    assert_eq!(show(&c.query("SELECT 1"))[1], "D 1");
+
+    // A client that does not trust the server's CA fails the handshake.
+    let other = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let other_ca = common::write_tls_files(other.path());
+    assert!(Client::tls(srv.addr, common::tls_client_config(&other_ca, &[])).is_err());
+
+    // Plaintext sent right behind the SSLRequest is refused before the
+    // answer (it would pass as if it had come through TLS).
+    let mut sock = Client::socket(srv.addr);
+    let mut b = BytesMut::new();
+    F::SslNegotiation(pgwire::messages::SslNegotiationMetaMessage::PostgresSsl(
+        SslRequest::new(),
+    ))
+    .encode(&mut b)
+    .unwrap();
+    F::Startup(startup(
+        0,
+        BTreeMap::from([("user".into(), "tester".into())]),
+    ))
+    .encode(&mut b)
+    .unwrap();
+    sock.write_all(&b).unwrap();
+    let mut answer = [0u8; 1];
+    assert_eq!(sock.read(&mut answer).unwrap_or(0), 0);
+
+    // A second SSLRequest inside TLS ends the connection.
+    let mut c = Client::tls(srv.addr, common::tls_client_config(&ca, &[])).unwrap();
+    c.send(F::SslNegotiation(
+        pgwire::messages::SslNegotiationMetaMessage::PostgresSsl(SslRequest::new()),
+    ));
+    assert!(c.recv().is_none());
+}
+
+#[test]
+fn tls_minimum_version() {
+    let srv = start(|c| {
+        c.ssl = true;
+        c.ssl_min_protocol_version = tidemark::server::config::TlsVersion::Tls13;
+    });
+    let ca = srv.ca.clone().unwrap();
+    let tls12 = common::tls_client_config(&ca, &[&rustls::version::TLS12]);
+    assert!(Client::tls(srv.addr, tls12).is_err());
+    let mut c = Client::tls(srv.addr, common::tls_client_config(&ca, &[])).unwrap();
+    assert_eq!(tester_startup(&mut c).last().unwrap(), "Z I");
 }

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (서브쿼리/CTE 단위 3·4: 상관 서브쿼리, UNION과 WITH RECURSIVE; DESIGN r35 반영)
+마지막 갱신: 2026-12-16 (36번 SSL/TLS 단위 1: 클라이언트 포트 TLS)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 1/4 (35번 COPY 완료, 다음 36번 SSL/TLS) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 1/4 (35번 COPY 완료, 36번 SSL/TLS 단위 1/3) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -93,6 +93,10 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    단위 2(완료): `COPY t [(cols)] | (질의) TO STDOUT`, text/CSV, HEADER. 결과를 다 만든 뒤 보냄(`QueryResult::copy_out`, 줄마다 CopyData), 확장 프로토콜은 max_rows 무시(PG와 같음). 테스트 `copy_to_stdout_from_tables_and_queries`(COPY TO 출력을 COPY FROM으로 되읽는 왕복 포함), psql 스크립트에 COPY (SELECT ...) TO STDOUT CSV HEADER. psql `\copy` 파일 양방향과 `COPY ... \bind \g`는 수동 확인.
    단위 3(완료): 서버 파일 `COPY ... FROM|TO '/절대경로'`, superuser만(42501), 상대 경로 거절(42602), 없는 파일 58P01. 테스트 `copy_with_server_files_needs_a_superuser`.
    다음: 36번 SSL/TLS(rustls). COPY 처리량(COPY 대 INSERT, PG 대비)은 아직 안 쟀다.
+
+12. (진행 중, 2026-12-16) 36번 SSL/TLS. 설계는 docs/notes.md [SSL/TLS](추천대로 정함, DESIGN 반영 대기). 단위 순서: 1 클라이언트 포트 TLS, 2 access.conf의 ssl/nossl 조건과 tm_stat_activity의 TLS 버전·암호, 3 SCRAM-SHA-256-PLUS 채널 바인딩(DESIGN 결정 변경이라 확인 필요).
+   단위 1(완료): rustls 0.23 + aws-lc-rs(ring은 0.23.48부터 deprecated: X25519MLKEM768 없음; aws-lc는 cmake 없이 glibc·musl 빌드 확인, 클린 빌드 약 1분 증가). 설정 `ssl`, `ssl_cert_file`, `ssl_key_file`(데이터 디렉터리 기준, 그룹·기타 권한 있으면 기동 거부), `ssl_min_protocol_version`(TLSv1.2 기본). 인증서·키 오류는 복구 전에 기동 실패. SSLRequest에 'S'와 핸드셰이크(`server::tls::Stream`), SSLRequest 뒤에 이미 받은 평문이 있으면 거절(CVE-2021-23214), TLS 안의 두 번째 SSLRequest는 프로토콜 오류, 종료 시 close_notify. 테스트: `server::tls::tests` 2개, `config::tests::ssl_settings`, tests/server.rs `tls_connections`(TLS 1.3·1.2, 평문 병행, 신뢰 안 하는 CA 실패, 평문 끼워 넣기 거절, 두 번째 SSLRequest), `tls_minimum_version`. 수동: OpenSSL 3.5 `s_client -starttls postgres`로 OpenSSL이 만든 RSA 인증서 검증 성공(TLS 1.3 AES-256-GCM, TLS 1.2 ECDHE-RSA-AES256-GCM), `-groups X25519MLKEM768`이면 양자 내성 하이브리드로 협상(RHEL DEFAULT 정책의 openssl은 secp384r1을 고름), 키 0644는 FATAL. ~/pg18의 psql은 OpenSSL 없이 빌드되어 libpq sslmode 확인은 못 함(PG를 --with-openssl로 다시 빌드해야 함).
+   한계: 복제·witness 포트는 평문(HMAC 인증만), 인증서 재적재 없음(재시작 필요), 클라이언트 인증서 인증(clientcert, cert 방식) 없음, PG 17 direct TLS(sslnegotiation=direct) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡음: 평문 startup과 같은 한계).
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -457,7 +461,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - (20번에서 해소) ha 모드에서 모든 victim의 flush가 보류될 때의 동작.
 - 관측성: 자체 stderr 로그(r15). tracing 도입 여부는 open_questions에 남아 있다.
 - 복제(r19~r21): async만 (sync는 17단계). 전송은 암호화하지 않는다. 슬롯 없음: 끊긴 대기 사본의 세그먼트는 보존하지 않고, 실행 중인 대기 사본은 아카이브로 출처를 바꾸지 않는다(재시작 필요). 대기 사본은 읽기 질의를 받지 않는다(hot standby는 3단계). 대기 사본 쪽 아카이브·연쇄 복제 없음. restartpoint 동안 재생이 멈춘다. pg_stat_replication의 LSN은 text이고 sender는 pg_stat_activity에 없다.
-- 서버(r15, r33, r34): SSL 없음(거절), 프로토콜 3.0만. 인증은 trust/SCRAM(25번). 문장 취소·statement_timeout은 27번에서 해소. COPY 없음. pg_catalog·information_schema 없음(tm_* 뷰와 SHOW TABLES/DESCRIBE만, psql `\d`와 JDBC 메타데이터 조회 불가). prepared 문장은 바인딩 결과를 재사용(30번). 파라미터 타입은 추론하지 않음(ParameterDescription은 지정 없으면 text). 완료된 포털 재실행은 EmptyQueryResponse. 남은 행이 정확히 max_rows면 PG와 달리 바로 CommandComplete.
+- 서버(r15, r33, r34): TLS는 36번 단위 1부터(ssl = on일 때만, 클라이언트 포트만), 프로토콜 3.0만. 인증은 trust/SCRAM(25번). 문장 취소·statement_timeout은 27번에서 해소. COPY 없음. pg_catalog·information_schema 없음(tm_* 뷰와 SHOW TABLES/DESCRIBE만, psql `\d`와 JDBC 메타데이터 조회 불가). prepared 문장은 바인딩 결과를 재사용(30번). 파라미터 타입은 추론하지 않음(ParameterDescription은 지정 없으면 text). 완료된 포털 재실행은 EmptyQueryResponse. 남은 행이 정확히 max_rows면 PG와 달리 바로 CommandComplete.
 - `listen_addresses='*'`는 0.0.0.0만 받는다 (IPV6_V6ONLY를 설정할 수 없어 [::] bind가 실패, 로그만 남김). startup의 알 수 없는 파라미터는 FATAL 42704. database/user 이름은 검사하지 않음.
 - SET은 롤백되지 않음, SET LOCAL과 SHOW ALL 없음. pg_locks의 FK 키 잠금은 locktype 'key'(PG에 없음). pg_stat_activity에 backend_type 등 없음. 내장 세션(db.session())도 목록에 보인다.
 - 종료 시 실행 중인 문장은 끝날 때까지 최대 5초 기다리고, 그 뒤에는 남겨 둔 채 체크포인트 후 종료 (미완료 트랜잭션은 다음 기동 시 복구가 abort).

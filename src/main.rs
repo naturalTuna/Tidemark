@@ -578,6 +578,7 @@ fn make_standby(args: &[String]) -> Result<(), String> {
 fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(config, opts)?;
     let access = load_access(dir)?;
+    load_tls(dir, &cfg)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
     let is_standby = Standby::requested(backend.clone(), Arc::new(FixedFence(FENCE)))
         .map_err(|e| e.to_string())?;
@@ -657,7 +658,10 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         },
     )
     .map_err(|e| format!("reader: {e}"))?;
-    let server = Server::bind(db.clone(), cfg, access).map_err(|e| e.to_string())?;
+    let tls = load_tls(dir, &cfg)?;
+    let server = Server::bind(db.clone(), cfg, access)
+        .map_err(|e| e.to_string())?
+        .with_tls(tls);
     let halt = AtomicBool::new(false);
     let end = std::thread::scope(|s| {
         let watcher = s.spawn(|| {
@@ -773,6 +777,9 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
 fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(config, opts)?;
     let access = load_access(dir)?;
+    // A bad certificate or key stops the start before recovery; each
+    // listener loads them again when it binds.
+    load_tls(dir, &cfg)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
     // A promote file from before this start is stale (PostgreSQL removes
     // its promote signal file at startup as well).
@@ -797,6 +804,11 @@ fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         return primary(dir, backend, cfg, access, held);
     }
     primary(dir, backend, cfg, access, None)
+}
+
+/// The TLS configuration of the client port (`None` with ssl = off).
+fn load_tls(dir: &Path, cfg: &Config) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    tidemark::server::tls::load(dir, cfg).map_err(|e| e.to_string())
 }
 
 /// The client access rules of the cluster in `dir`.
@@ -1077,7 +1089,10 @@ fn primary(
         // ones the witness promotes on its own (DESIGN r25).
         k.report_sync(Box::new(engine.wal().clone()));
     }
-    let server = Server::bind(db, cfg, access).map_err(|e| e.to_string())?;
+    let tls = load_tls(dir, &cfg)?;
+    let server = Server::bind(db, cfg, access)
+        .map_err(|e| e.to_string())?
+        .with_tls(tls);
     log("LOG", None, "ready to accept connections");
     server.run(&STOP).map_err(|e| e.to_string())?;
     log("LOG", None, "shutting down");
@@ -1196,7 +1211,9 @@ fn standby(
     )
     .map_err(|e| format!("WAL receiver: {e}"))?;
     install_signal_handlers();
-    let server = Server::bind_standby(cfg.clone()).map_err(|e| e.to_string())?;
+    let server = Server::bind_standby(cfg.clone())
+        .map_err(|e| e.to_string())?
+        .with_tls(load_tls(dir, cfg)?);
     // In ha mode the witness decides promotions: the standby tells it
     // that it is alive and how much WAL it has (DESIGN r25).
     let mut witness = witness_client(dir, cfg)?;

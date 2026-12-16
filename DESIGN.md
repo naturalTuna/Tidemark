@@ -4,6 +4,10 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r37 (2026-12-17)
+  - [수정] [트랜잭션과 동시성 제어]의 "SAVEPOINT와 하위 트랜잭션은 지원하지 않는다"(r7)를 [Savepoint](37단계)로 대체: 하위 트랜잭션 xid 없이 savepoint 이후 변경 튜플 목록을 보상 undo로 되돌린다 (사용자 지시로 추천안 B, PG subxid 방식 대신).
+  - [추가] [Savepoint] (37단계): undo 목록과 savepoint 스택, heap kill/revive와 UNDO WAL 레코드, 세션의 FailedInBlock 상태와 오류 코드, lock 유지, PG·Oracle·InnoDB와 비교.
+  - [추가] tasks에 37번.
 - r36 (2026-12-17)
   - [수정] [인증과 접속]: TLS 연결(36단계)에서 SCRAM-SHA-256-PLUS와 tls-server-end-point 채널 바인딩을 지원한다. r33의 "TLS가 없으므로 채널 바인딩(-PLUS)은 없다"를 대체. 해시를 정할 수 없는 인증서는 -PLUS를 알리지 않는다. (사용자 지시로 추천대로 변경)
   - [추가] [TLS] (36단계): rustls + aws-lc-rs, 클라이언트 포트만, ssl 설정 네 가지와 키 파일 권한 검사, SSLRequest 협상과 버퍼 끼워 넣기 거절, access.conf 넷째 열 ssl/nossl, pg_stat_ssl. (구현 중 추천대로 정함, docs/notes.md에서 이동)
@@ -425,8 +429,25 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 체크섬, FPW, WAL-before-data, 체크포인트를 그대로 재사용한다 (PG의 SLRU 별도 캐시 대신).
 - 테이블 lock 모드는 PG의 8가지(AccessShare ~ AccessExclusive)와 같은 충돌표를 쓴다.
 - 행 갱신 충돌 시 xmax 트랜잭션의 종료를 lock manager로 기다린 뒤 재시도한다 (PG의 튜플 lock 단계는 두지 않는다). 대기 순서의 공정성은 보장하지 않는다.
-- SAVEPOINT와 하위 트랜잭션은 지원하지 않는다 (필요해지면 open_questions로).
+- SAVEPOINT는 하위 트랜잭션 xid 없이 보상 undo로 구현한다 (r37, 아래 [Savepoint]).
 - now(), transaction_timestamp(), CURRENT_TIMESTAMP, LOCALTIMESTAMP(r34, 29단계)는 모두 트랜잭션 시작 시각이고 타입은 timestamp다 (timestamptz 없음, TimeZone은 UTC). statement_timestamp()/clock_timestamp()는 없다.
+
+[Savepoint] (r37, 37단계; PG의 subtransaction(subxid + pg_subtrans), Oracle·InnoDB의 undo 기반 savepoint와 비교)
+- 하위 트랜잭션 xid를 두지 않는다. 트랜잭션은 xid 하나이고, savepoint는 "undo 목록의 위치"다 (Oracle·InnoDB 방식). 스냅샷, CLOG, 커밋 레코드, reader의 KnownXids, 가시성 규칙은 바뀌지 않는다.
+  근거: PG 방식은 txn·procarray·CLOG·커밋 레코드·복구·reader·lock manager·가시성을 모두 바꿔야 하고, subxid가 64개를 넘으면 스냅샷 overflow로 성능이 급락하는 문제를 함께 가져온다. 대가는 ROLLBACK TO 비용이 되돌릴 변경 수에 비례하는 것(PG는 O(1))이다.
+- 트랜잭션이 savepoint 스택과 undo 목록을 가진다. undo 항목은 (relation, TID, 종류): Inserted(내가 넣은 버전), Deleted(내가 xmax를 넣은 버전). UPDATE는 Deleted(옛 버전) + Inserted(새 버전). savepoint는 이름, undo 목록 길이, drop_on_abort·drop_on_commit 목록 길이, 통계 카운트 사본, 카탈로그 변경 여부를 기록한다.
+- 기록은 savepoint 스택이 비어 있지 않을 때만 한다 (savepoint를 쓰지 않으면 비용 없음). heap 변경 호출이 TID를 돌려준 직후에 기록해 빠지는 변경이 없게 한다. 상한은 없다 (항목당 약 24바이트).
+- ROLLBACK TO는 목록을 savepoint 위치까지 거꾸로 되돌린다:
+  - Inserted: xmin = INVALID, XMIN_INVALID (PG heap_abort_speculative와 같은 방식). 어떤 스냅샷에도 보이지 않고 vacuum·prune에는 즉시 dead.
+  - Deleted: xmax = INVALID, cmax = 0, XMAX_INVALID, HOT_UPDATED 해제, ctid = 자기 자신.
+  - 되돌림은 heap rmgr의 UNDO 레코드(페이지마다 slot과 동작 목록)로 WAL에 남기고 redo는 같은 함수를 쓴다. 되돌리는 시점에 트랜잭션은 진행 중이므로 reader·대기 사본의 스냅샷과 충돌하지 않는다. 도중 크래시는 트랜잭션 전체 abort로 끝난다.
+  - 인덱스 엔트리는 지우지 않는다 (죽은 튜플을 가리키는 엔트리는 vacuum이 지움). HOT 갱신을 되돌리면 새 heap-only 버전은 체인에서 떨어진 dead 튜플이 되고 prune이 회수한다.
+- RELEASE는 그 savepoint와 이후 savepoint를 스택에서 뺀다. 스택이 비면 undo 목록도 비운다.
+- 메모리 상태: ROLLBACK TO 이후에 만든 relation 파일은 트랜잭션 종료 시 결과와 관계없이 지운다. 되돌린 DROP은 drop_on_commit에서 뺀다. 되돌린 범위에 카탈로그 변경이 있으면 카탈로그 캐시 세대를 올린다. 되돌린 삽입은 통계에서 abort된 트랜잭션처럼 센다. cid는 되감지 않는다. SI 스냅샷은 유지한다 (PG와 같음).
+- lock: savepoint 이후에 얻은 테이블·키 lock도 최상위 트랜잭션 종료까지 유지한다 (InnoDB와 같음, PG·Oracle은 해제). 되돌린 행을 기다리던 다른 트랜잭션은 최상위 트랜잭션 종료 때 깨어난다 (PG는 subxact abort 때).
+- 세션: 블록 안 오류 시 savepoint가 있으면 트랜잭션을 들고 FailedInBlock 상태가 되어 ROLLBACK TO, ROLLBACK, COMMIT(= ROLLBACK)만 받는다 (그 밖은 25P02). savepoint가 없으면 지금처럼 즉시 abort한다.
+  - SAVEPOINT x: 명시적 블록 밖(묵시적 트랜잭션 포함)이면 25P01 "SAVEPOINT can only be used in transaction blocks". 같은 이름은 새 것이 가린다.
+  - RELEASE [SAVEPOINT] x, ROLLBACK TO [SAVEPOINT] x: 블록 밖이면 25P01 ("RELEASE SAVEPOINT can only be used in transaction blocks", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"), 없는 이름은 3B001 savepoint "x" does not exist. ROLLBACK TO는 savepoint를 남기고 실패 상태를 해제한다. FailedInBlock에서 RELEASE는 25P02.
 
 [카탈로그 조회 뷰] (r34, 26단계)
 - 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password).
@@ -962,6 +983,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 34. 서브쿼리(FROM, 비상관·상관), CTE(WITH, WITH RECURSIVE), UNION [ALL] (r35)
 35. COPY FROM STDIN / TO STDOUT (text, CSV), 서버 파일 COPY (r36)
 36. 클라이언트 포트 TLS(rustls), access.conf ssl/nossl, pg_stat_ssl, SCRAM-SHA-256-PLUS (r36)
+37. SAVEPOINT / RELEASE / ROLLBACK TO (보상 undo, r37)
 </tasks>
 
 <rust_guidelines>

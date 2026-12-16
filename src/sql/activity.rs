@@ -56,6 +56,19 @@ pub struct BackendInfo {
     pub query: String,
     /// The session's most recent transaction.
     pub txn: Option<TxnId>,
+    /// The TLS session (`None` for plaintext; pg_stat_ssl).
+    pub ssl: Option<SslInfo>,
+}
+
+/// What a session's TLS connection negotiated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SslInfo {
+    /// `TLSv1.2` or `TLSv1.3`.
+    pub version: String,
+    /// The cipher suite's IANA name.
+    pub cipher: String,
+    /// The symmetric cipher's key length in bits.
+    pub bits: i32,
 }
 
 /// All sessions.
@@ -94,6 +107,7 @@ impl Activity {
                 state: BackendState::Idle,
                 query: String::new(),
                 txn: None,
+                ssl: None,
             },
         );
         pid

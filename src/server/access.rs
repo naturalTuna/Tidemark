@@ -1,6 +1,7 @@
 //! Client access rules (step 25): `<data dir>/access.conf`, one rule per
-//! line, `<user|all> <address|all|loopback> <trust|scram-sha-256|reject>`.
-//! The first rule matching the user and the client address decides; no
+//! line, `<user|all> <address|all|loopback> <trust|scram-sha-256|reject>
+//! [ssl|nossl]`. The first rule matching the user, the client address and
+//! the connection type (TLS or not, when the rule names one) decides; no
 //! match refuses the connection.
 //!
 //! The file is re-read when its modification time or size changes, so an
@@ -66,11 +67,31 @@ impl AddrMatch {
     }
 }
 
+/// Which connections a rule applies to (PostgreSQL's host, hostssl and
+/// hostnossl).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnMatch {
+    Any,
+    Ssl,
+    NoSsl,
+}
+
+impl ConnMatch {
+    fn matches(self, tls: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ssl => tls,
+            Self::NoSsl => !tls,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
     user: UserMatch,
     addr: AddrMatch,
     method: Method,
+    conn: ConnMatch,
 }
 
 /// Errors in the rules file.
@@ -108,8 +129,12 @@ impl Rules {
                 reason,
             };
             let fields: Vec<&str> = line.split_whitespace().collect();
-            let [user, addr, method] = fields[..] else {
-                return Err(bad("expected: user address method"));
+            let (user, addr, method, conn) = match fields[..] {
+                [u, a, m] => (u, a, m, ConnMatch::Any),
+                [u, a, m, "ssl"] => (u, a, m, ConnMatch::Ssl),
+                [u, a, m, "nossl"] => (u, a, m, ConnMatch::NoSsl),
+                [_, _, _, _] => return Err(bad("the fourth field must be ssl or nossl")),
+                _ => return Err(bad("expected: user address method [ssl|nossl]")),
             };
             let user = match user {
                 "all" => UserMatch::All,
@@ -121,14 +146,19 @@ impl Rules {
                 a => AddrMatch::Range(Cidr::parse(a).ok_or_else(|| bad("bad address"))?),
             };
             let method = Method::parse(method).ok_or_else(|| bad("unknown method"))?;
-            rules.push(Rule { user, addr, method });
+            rules.push(Rule {
+                user,
+                addr,
+                method,
+                conn,
+            });
         }
         Ok(Self { rules })
     }
 
-    /// The method of the first rule matching `user` at `ip`; `None` if no
-    /// rule matches.
-    pub fn method(&self, user: &str, ip: IpAddr) -> Option<Method> {
+    /// The method of the first rule matching `user` at `ip` over a TLS
+    /// (`tls`) or plaintext connection; `None` if no rule matches.
+    pub fn method(&self, user: &str, ip: IpAddr, tls: bool) -> Option<Method> {
         self.rules
             .iter()
             .find(|r| {
@@ -136,8 +166,15 @@ impl Rules {
                     UserMatch::All => true,
                     UserMatch::Name(n) => n == user,
                 }) && r.addr.matches(ip)
+                    && r.conn.matches(tls)
             })
             .map(|r| r.method)
+    }
+
+    /// Whether some rule applies to TLS connections only (it never
+    /// matches while ssl is off).
+    pub fn has_ssl_only(&self) -> bool {
+        self.rules.iter().any(|r| r.conn == ConnMatch::Ssl)
     }
 
     /// Whether some rule can let a non-loopback client in.
@@ -158,11 +195,14 @@ pub fn default_file(local_method: Method) -> String {
     };
     format!(
         "\
-# tidemark client access rules: <user|all> <address|all|loopback> <method>
-# The first rule that matches the user and the client address decides;
-# a connection no rule matches is refused. Methods: trust (no password),
-# scram-sha-256 (password), reject. Addresses: an IP, a CIDR range
-# (10.0.0.0/8), loopback, or all. Edits apply to new connections.
+# tidemark client access rules:
+#   <user|all> <address|all|loopback> <method> [ssl|nossl]
+# The first rule that matches the user, the client address and the
+# connection decides; a connection no rule matches is refused. Methods:
+# trust (no password), scram-sha-256 (password), reject. Addresses: an
+# IP, a CIDR range (10.0.0.0/8), loopback, or all. A rule ending in ssl
+# applies to TLS connections only (ssl = on), nossl to plaintext ones.
+# Edits apply to new connections.
 
 all  loopback  {local}
 all  all       scram-sha-256
@@ -279,22 +319,47 @@ mod tests {
              all    10.0.0.0/8  scram-sha-256\n",
         )
         .unwrap();
-        assert_eq!(r.method("admin", ip("10.1.2.3")), Some(Method::Reject));
-        assert_eq!(r.method("bob", ip("10.1.2.3")), Some(Method::Scram));
-        assert_eq!(r.method("admin", ip("127.0.0.1")), Some(Method::Trust));
-        assert_eq!(r.method("bob", ip("::1")), Some(Method::Trust));
-        assert_eq!(r.method("bob", ip("::ffff:127.0.0.1")), Some(Method::Trust));
-        assert_eq!(r.method("bob", ip("192.168.0.1")), None);
+        assert_eq!(
+            r.method("admin", ip("10.1.2.3"), false),
+            Some(Method::Reject)
+        );
+        assert_eq!(r.method("bob", ip("10.1.2.3"), false), Some(Method::Scram));
+        assert_eq!(
+            r.method("admin", ip("127.0.0.1"), false),
+            Some(Method::Trust)
+        );
+        assert_eq!(r.method("bob", ip("::1"), false), Some(Method::Trust));
+        assert_eq!(
+            r.method("bob", ip("::ffff:127.0.0.1"), false),
+            Some(Method::Trust)
+        );
+        assert_eq!(r.method("bob", ip("192.168.0.1"), false), None);
         assert!(r.admits_remote());
     }
 
     #[test]
     fn default_file_parses() {
         let r = Rules::parse(&default_file(Method::Trust)).unwrap();
-        assert_eq!(r.method("x", ip("127.0.0.1")), Some(Method::Trust));
-        assert_eq!(r.method("x", ip("10.0.0.1")), Some(Method::Scram));
+        assert_eq!(r.method("x", ip("127.0.0.1"), false), Some(Method::Trust));
+        assert_eq!(r.method("x", ip("10.0.0.1"), false), Some(Method::Scram));
         let r = Rules::parse(&default_file(Method::Scram)).unwrap();
-        assert_eq!(r.method("x", ip("127.0.0.1")), Some(Method::Scram));
+        assert_eq!(r.method("x", ip("127.0.0.1"), false), Some(Method::Scram));
+    }
+
+    #[test]
+    fn connection_type() {
+        let r = Rules::parse(
+            "all  all  scram-sha-256  ssl\n\
+             bob  loopback  trust  nossl\n\
+             all  all  reject\n",
+        )
+        .unwrap();
+        assert_eq!(r.method("x", ip("10.0.0.1"), true), Some(Method::Scram));
+        assert_eq!(r.method("x", ip("10.0.0.1"), false), Some(Method::Reject));
+        assert_eq!(r.method("bob", ip("127.0.0.1"), false), Some(Method::Trust));
+        assert_eq!(r.method("bob", ip("127.0.0.1"), true), Some(Method::Scram));
+        assert!(r.has_ssl_only());
+        assert!(!Rules::parse("all all trust nossl").unwrap().has_ssl_only());
     }
 
     #[test]
@@ -302,6 +367,7 @@ mod tests {
         for text in [
             "all loopback",
             "all loopback trust extra",
+            "all loopback trust ssl extra",
             "all 10.0.0.0/33 trust",
             "all host.example trust",
             "all all md5",
@@ -322,15 +388,30 @@ mod tests {
         assert!(matches!(Access::load(&path), Err(AccessError::Read { .. })));
         std::fs::write(&path, "all all trust\n").unwrap();
         let a = Access::load(&path).unwrap();
-        assert_eq!(a.rules().method("u", ip("10.0.0.1")), Some(Method::Trust));
+        assert_eq!(
+            a.rules().method("u", ip("10.0.0.1"), false),
+            Some(Method::Trust)
+        );
         // A different size is a change even within the mtime granularity.
         std::fs::write(&path, "all all reject   \n").unwrap();
-        assert_eq!(a.rules().method("u", ip("10.0.0.1")), Some(Method::Reject));
+        assert_eq!(
+            a.rules().method("u", ip("10.0.0.1"), false),
+            Some(Method::Reject)
+        );
         std::fs::write(&path, "all all nonsense\n").unwrap();
-        assert_eq!(a.rules().method("u", ip("10.0.0.1")), Some(Method::Reject));
+        assert_eq!(
+            a.rules().method("u", ip("10.0.0.1"), false),
+            Some(Method::Reject)
+        );
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(a.rules().method("u", ip("10.0.0.1")), Some(Method::Reject));
+        assert_eq!(
+            a.rules().method("u", ip("10.0.0.1"), false),
+            Some(Method::Reject)
+        );
         std::fs::write(&path, "all all scram-sha-256\n").unwrap();
-        assert_eq!(a.rules().method("u", ip("10.0.0.1")), Some(Method::Scram));
+        assert_eq!(
+            a.rules().method("u", ip("10.0.0.1"), false),
+            Some(Method::Scram)
+        );
     }
 }

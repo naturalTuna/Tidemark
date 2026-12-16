@@ -1,6 +1,7 @@
 //! System views computed when queried (no stored rows), with a subset of
 //! the columns of PostgreSQL's: pg_stat_user_tables (DESIGN r14),
-//! pg_stat_activity and pg_locks (r15), pg_stat_replication (r21); and
+//! pg_stat_activity and pg_locks (r15), pg_stat_replication (r21),
+//! pg_stat_ssl (step 36); and
 //! the catalog views under Tidemark's own names (step 26): tm_tables,
 //! tm_columns, tm_indexes, tm_constraints, tm_users. The sys_* tables are
 //! the storage layout; the tm_* views are what users and tools read.
@@ -37,6 +38,7 @@ pub fn view(
         "pg_stat_activity" => stat_activity(env),
         "pg_locks" => locks(env),
         "pg_stat_replication" => stat_replication(env),
+        "pg_stat_ssl" => stat_ssl(env),
         "tm_wait_events" => tm_wait_events(env),
         "tm_tables" => tm_tables(cat, txn)?,
         "tm_columns" => tm_columns(cat, txn)?,
@@ -52,9 +54,10 @@ pub fn view(
 }
 
 /// Names of the system views, which no table or index may take.
-pub const VIEW_NAMES: [&str; 10] = [
+pub const VIEW_NAMES: [&str; 11] = [
     "pg_stat_user_tables",
     "pg_stat_activity",
+    "pg_stat_ssl",
     "pg_locks",
     "pg_stat_replication",
     "tm_tables",
@@ -103,6 +106,44 @@ fn stat_activity(env: Option<Env<'_>>) -> ViewRows {
                 text(b.state.name()),
                 text(&b.query),
             ]
+        })
+        .collect();
+    ViewRows { columns, rows }
+}
+
+/// Each session's TLS connection (PostgreSQL's pg_stat_ssl without the
+/// client certificate columns: no client certificates are asked for).
+fn stat_ssl(env: Option<Env<'_>>) -> ViewRows {
+    use DataType::{Bool, Int4, Text};
+    let columns = vec![
+        ("pid", Int4),
+        ("ssl", Bool),
+        ("version", Text),
+        ("cipher", Text),
+        ("bits", Int4),
+    ];
+    let rows = env
+        .map(|e| e.activity.snapshot())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| {
+            let pid = Value::Int4(i32::try_from(b.pid).unwrap_or(i32::MAX));
+            match b.ssl {
+                Some(s) => vec![
+                    pid,
+                    Value::Bool(true),
+                    text(&s.version),
+                    text(&s.cipher),
+                    Value::Int4(s.bits),
+                ],
+                None => vec![
+                    pid,
+                    Value::Bool(false),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+            }
         })
         .collect();
     ViewRows { columns, rows }

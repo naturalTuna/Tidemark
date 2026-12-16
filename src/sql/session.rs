@@ -624,6 +624,11 @@ impl Session {
             .update(self.pid, |b| b.client_addr = Some(addr.to_owned()));
     }
 
+    /// Records the session's TLS parameters (pg_stat_ssl).
+    pub fn set_ssl(&self, ssl: crate::sql::activity::SslInfo) {
+        self.db.activity.update(self.pid, |b| b.ssl = Some(ssl));
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }

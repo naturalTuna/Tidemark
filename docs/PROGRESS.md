@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-16 (36번 SSL/TLS 단위 1: 클라이언트 포트 TLS)
+마지막 갱신: 2026-12-16 (36번 SSL/TLS 단위 2: access.conf ssl/nossl, pg_stat_ssl)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 1/4 (35번 COPY 완료, 36번 SSL/TLS 단위 1/3) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 1/4 (35번 COPY 완료, 36번 SSL/TLS 단위 2/3) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -95,7 +95,9 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    다음: 36번 SSL/TLS(rustls). COPY 처리량(COPY 대 INSERT, PG 대비)은 아직 안 쟀다.
 
 12. (진행 중, 2026-12-16) 36번 SSL/TLS. 설계는 docs/notes.md [SSL/TLS](추천대로 정함, DESIGN 반영 대기). 단위 순서: 1 클라이언트 포트 TLS, 2 access.conf의 ssl/nossl 조건과 tm_stat_activity의 TLS 버전·암호, 3 SCRAM-SHA-256-PLUS 채널 바인딩(DESIGN 결정 변경이라 확인 필요).
-   단위 1(완료): rustls 0.23 + aws-lc-rs(ring은 0.23.48부터 deprecated: X25519MLKEM768 없음; aws-lc는 cmake 없이 glibc·musl 빌드 확인, 클린 빌드 약 1분 증가). 설정 `ssl`, `ssl_cert_file`, `ssl_key_file`(데이터 디렉터리 기준, 그룹·기타 권한 있으면 기동 거부), `ssl_min_protocol_version`(TLSv1.2 기본). 인증서·키 오류는 복구 전에 기동 실패. SSLRequest에 'S'와 핸드셰이크(`server::tls::Stream`), SSLRequest 뒤에 이미 받은 평문이 있으면 거절(CVE-2021-23214), TLS 안의 두 번째 SSLRequest는 프로토콜 오류, 종료 시 close_notify. 테스트: `server::tls::tests` 2개, `config::tests::ssl_settings`, tests/server.rs `tls_connections`(TLS 1.3·1.2, 평문 병행, 신뢰 안 하는 CA 실패, 평문 끼워 넣기 거절, 두 번째 SSLRequest), `tls_minimum_version`. 수동: OpenSSL 3.5 `s_client -starttls postgres`로 OpenSSL이 만든 RSA 인증서 검증 성공(TLS 1.3 AES-256-GCM, TLS 1.2 ECDHE-RSA-AES256-GCM), `-groups X25519MLKEM768`이면 양자 내성 하이브리드로 협상(RHEL DEFAULT 정책의 openssl은 secp384r1을 고름), 키 0644는 FATAL. ~/pg18의 psql은 OpenSSL 없이 빌드되어 libpq sslmode 확인은 못 함(PG를 --with-openssl로 다시 빌드해야 함).
+   단위 1(완료, 8d3f725): rustls 0.23 + aws-lc-rs(ring은 0.23.48부터 deprecated: X25519MLKEM768 없음; aws-lc는 cmake 없이 glibc·musl 빌드 확인, 클린 빌드 약 1분 증가). 설정 `ssl`, `ssl_cert_file`, `ssl_key_file`(데이터 디렉터리 기준, 그룹·기타 권한 있으면 기동 거부), `ssl_min_protocol_version`(TLSv1.2 기본). 인증서·키 오류는 복구 전에 기동 실패. SSLRequest에 'S'와 핸드셰이크(`server::tls::Stream`), SSLRequest 뒤에 이미 받은 평문이 있으면 거절(CVE-2021-23214), TLS 안의 두 번째 SSLRequest는 프로토콜 오류, 종료 시 close_notify. 테스트: `server::tls::tests` 2개, `config::tests::ssl_settings`, tests/server.rs `tls_connections`(TLS 1.3·1.2, 평문 병행, 신뢰 안 하는 CA 실패, 평문 끼워 넣기 거절, 두 번째 SSLRequest), `tls_minimum_version`. 수동: OpenSSL 3.5 `s_client -starttls postgres`로 OpenSSL이 만든 RSA 인증서 검증 성공(TLS 1.3 AES-256-GCM, TLS 1.2 ECDHE-RSA-AES256-GCM), `-groups X25519MLKEM768`이면 양자 내성 하이브리드로 협상(RHEL DEFAULT 정책의 openssl은 secp384r1을 고름), 키 0644는 FATAL. ~/pg18의 psql은 OpenSSL 없이 빌드되어 libpq sslmode 확인은 못 함(PG를 --with-openssl로 다시 빌드해야 함).
+   단위 2(완료): access.conf 넷째 열 `ssl`/`nossl`(PG hostssl/hostnossl, 맞지 않으면 다음 규칙), ssl = on이면 거절 메시지 끝에 `, SSL encryption`/`, no encryption`(PG와 같은 문구), ssl = off인데 ssl 규칙이 있으면 기동 시 WARNING(PG는 hba 적재 오류). 뷰 `pg_stat_ssl`(pid, ssl, version, cipher, bits; 세션마다 한 행, 평문은 ssl = f와 NULL). 암호 이름은 IANA(`TLS_AES_256_GCM_SHA384`, `TLS_ECDHE_..._WITH_...`): PG는 OpenSSL 이름(`ECDHE-RSA-AES256-GCM-SHA384`)이라 TLS 1.2에서 다름. 클라이언트 인증서 열(client_dn 등)은 없음. 테스트 `access::tests::connection_type`, tests/server.rs `tls_access_rules_and_pg_stat_ssl`, `tls_connections`에 TLS 1.2 행 확인.
+   같은 날 `cargo test --lib`을 taskset 없이(4 vCPU) 돌렸을 때 `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future`가 2회 실패(attach.rs:451, reader heap 스캔 중 읽기 오류; 한 번은 단독 실행에서 24.6초 뒤). 메시지는 저장하지 못함(실수로 출력을 남기지 않음). 이후 단독 4 vCPU 1회, 2 vCPU 40회 모두 통과. TLS와 무관한 코드: 보류 목록에 추가.
    한계: 복제·witness 포트는 평문(HMAC 인증만), 인증서 재적재 없음(재시작 필요), 클라이언트 인증서 인증(clientcert, cert 방식) 없음, PG 17 direct TLS(sslnegotiation=direct) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡음: 평문 startup과 같은 한계).
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
@@ -107,6 +109,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림(1회 측정, 재측정부터).
 - 4~8 클라이언트 점 조회가 PG의 57~84%.
 - fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
+- `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장; 2 vCPU 40회 통과). 정합성 의심: 다시 보이면 전체 출력 저장.
 - 수동 승격 약 1초(PG 0.15초), 단계별 시간 미측정.
 - WAL 양이 PG보다 13~40% 많음(HOT 뒤 재측정 안 함).
 - 정합성 의심 미확인: reader의 CREATE INDEX가 죽은 버전을 빠뜨릴 가능성(indcheckxmin 없음), 종료 체크포인트 뒤 running-xacts 기록.

@@ -360,7 +360,8 @@ impl Conn {
             return Ok(None);
         }
         let host = crate::server::config::canonical(peer.ip());
-        let scram = match shared.access.rules().method(&user, peer.ip()) {
+        let tls = self.stream.is_tls();
+        let scram = match shared.access.rules().method(&user, peer.ip(), tls) {
             Some(Method::Trust) => false,
             Some(Method::Scram) => true,
             found => {
@@ -369,9 +370,18 @@ impl Conn {
                 } else {
                     "access.conf rejects connection for"
                 };
+                // With ssl = on, which kind of connection was refused
+                // (rules may name one; PostgreSQL words it the same).
+                let enc = match (&self.tls, tls) {
+                    (None, _) => "",
+                    (Some(_), true) => ", SSL encryption",
+                    (Some(_), false) => ", no encryption",
+                };
                 self.fatal(
                     code::INVALID_AUTHORIZATION,
-                    &format!("{what} host \"{host}\", user \"{user}\", database \"{database}\""),
+                    &format!(
+                        "{what} host \"{host}\", user \"{user}\", database \"{database}\"{enc}"
+                    ),
                 )?;
                 log("LOG", None, &format!("rejected connection from {peer}"));
                 return Ok(None);
@@ -547,6 +557,9 @@ impl Conn {
         let mut session = db.session();
         session.set_identity(user, database);
         session.set_client_addr(&crate::server::config::canonical(peer.ip()).to_string());
+        if let Some(ssl) = self.stream.ssl_info() {
+            session.set_ssl(ssl);
+        }
         for (k, v) in &startup.parameters {
             match k.as_str() {
                 "user" | "database" => {}

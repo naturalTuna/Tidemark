@@ -108,6 +108,14 @@ rN once reviewed. Changes DESIGN r15 "SSLRequest gets 'N'" when `ssl = on`.
   SSLRequest inside TLS is a protocol error. GSSENCRequest still gets
   'N'. PG 17's direct TLS (`sslnegotiation=direct`, ALPN `postgresql`) is
   left out for now.
+- Access rules (unit 2): an optional fourth field `ssl` or `nossl`; a rule
+  whose connection type does not match is skipped (PG's hostssl and
+  hostnossl lines). With ssl = on the refusal ends `, SSL encryption` or
+  `, no encryption` as PG words it. ssl rules with ssl = off only log a
+  WARNING at startup (PG refuses to load such a pg_hba.conf line).
+- `pg_stat_ssl` (unit 2): pid, ssl, version, cipher, bits, one row per
+  session; no client certificate columns. Cipher names are IANA's (PG
+  shows OpenSSL's names, which differ for TLS 1.2 suites).
 - The connection reads and writes through `Stream` (plain `TcpStream` or
   `rustls::StreamOwned`); shutdown still wakes it by shutting down the
   read side of the socket underneath.

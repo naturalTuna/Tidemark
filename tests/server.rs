@@ -938,6 +938,10 @@ fn tls_connections() {
     let tls12 = common::tls_client_config(&ca, &[&rustls::version::TLS12]);
     let mut c = Client::tls(srv.addr, tls12).unwrap();
     assert_eq!(tester_startup(&mut c).last().unwrap(), "Z I");
+    let r = show(&c.query(
+        "SELECT version, cipher LIKE 'TLS_ECDHE_%' FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+    ));
+    assert_eq!(r[1], "D TLSv1.2|t", "{r:?}");
 
     // Plaintext clients are still served.
     let mut c = Client::connect(srv.addr);
@@ -986,4 +990,56 @@ fn tls_minimum_version() {
     assert!(Client::tls(srv.addr, tls12).is_err());
     let mut c = Client::tls(srv.addr, common::tls_client_config(&ca, &[])).unwrap();
     assert_eq!(tester_startup(&mut c).last().unwrap(), "Z I");
+}
+
+/// Startup as `user` over `c`; the messages up to ReadyForQuery or FATAL.
+fn user_startup(c: &mut Client, user: &str) -> Vec<String> {
+    c.send(F::Startup(startup(
+        0,
+        BTreeMap::from([("user".into(), user.into())]),
+    )));
+    show(&c.until_ready())
+}
+
+#[test]
+fn tls_access_rules_and_pg_stat_ssl() {
+    let srv = start_with(
+        |c| c.ssl = true,
+        Some("alice all trust ssl\nu all trust nossl\ntester all trust\n"),
+    );
+    let tls = common::tls_client_config(&srv.ca.clone().unwrap(), &[]);
+
+    // An ssl rule admits TLS connections only, a nossl rule plaintext
+    // ones; the refusal says which kind was refused.
+    let mut a = Client::tls(srv.addr, tls.clone()).unwrap();
+    assert_eq!(user_startup(&mut a, "alice").last().unwrap(), "Z I");
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "alice")], 0);
+    assert_eq!(
+        show(&m),
+        [
+            "E 28000 no access.conf entry for host \"127.0.0.1\", user \"alice\", database \"alice\", no encryption"
+        ]
+    );
+    let mut c = Client::tls(srv.addr, tls.clone()).unwrap();
+    assert_eq!(
+        user_startup(&mut c, "u"),
+        [
+            "E 28000 no access.conf entry for host \"127.0.0.1\", user \"u\", database \"u\", SSL encryption"
+        ]
+    );
+    let (_u, m) = Client::connect_with(srv.addr, &[("user", "u")], 0);
+    assert_eq!(show(&m).last().unwrap(), "Z I");
+
+    // pg_stat_ssl shows every session; TLS ones with their parameters.
+    let r = show(
+        &a.query("SELECT ssl, version, cipher, bits FROM pg_stat_ssl WHERE pid = pg_backend_pid()"),
+    );
+    assert_eq!(r[1], "D t|TLSv1.3|TLS_AES_256_GCM_SHA384|256", "{r:?}");
+    let mut p = Client::connect(srv.addr);
+    let r = show(&p.query(
+        "SELECT ssl, version IS NULL, bits IS NULL FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+    ));
+    assert_eq!(r[1], "D f|t|t", "{r:?}");
+    let r = show(&p.query("SELECT count(*), count(cipher) FROM pg_stat_ssl"));
+    assert_eq!(r[1], "D 3|1", "{r:?}");
 }

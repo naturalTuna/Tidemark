@@ -145,6 +145,13 @@ impl Server {
         for a in self.local_addrs() {
             log("LOG", None, &format!("listening on {a}"));
         }
+        if self.tls.is_none() && self.db.is_some() && self.shared.access.rules().has_ssl_only() {
+            log(
+                "WARNING",
+                None,
+                "access rules for ssl connections never match while ssl is off",
+            );
+        }
         while !stop.load(Ordering::SeqCst) {
             let mut accepted = false;
             for l in &self.listeners {

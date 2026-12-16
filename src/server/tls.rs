@@ -17,6 +17,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use super::config::{Config, TlsVersion};
+use crate::sql::activity::SslInfo;
 
 /// Errors loading the certificate or key.
 #[derive(Debug, thiserror::Error)]
@@ -102,15 +103,6 @@ pub enum Stream {
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
 }
 
-/// What a TLS session negotiated.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TlsInfo {
-    /// `TLSv1.2` or `TLSv1.3`.
-    pub version: String,
-    /// The cipher suite's IANA name.
-    pub cipher: String,
-}
-
 impl Stream {
     /// A TLS stream over `sock` after the server side of the handshake.
     pub fn accept_tls(mut sock: TcpStream, config: Arc<ServerConfig>) -> io::Result<Self> {
@@ -124,8 +116,13 @@ impl Stream {
         Ok(Self::Tls(Box::new(StreamOwned::new(conn, sock))))
     }
 
+    /// Whether the stream is TLS.
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+
     /// The TLS session's parameters (`None` for plaintext).
-    pub fn tls_info(&self) -> Option<TlsInfo> {
+    pub fn ssl_info(&self) -> Option<SslInfo> {
         let Self::Tls(s) = self else {
             return None;
         };
@@ -135,8 +132,19 @@ impl Stream {
             v => format!("{v:?}"),
         };
         let cipher = s.conn.negotiated_cipher_suite()?.suite();
-        let cipher = cipher.as_str().unwrap_or("unknown").to_owned();
-        Some(TlsInfo { version, cipher })
+        // rustls names the TLS 1.3 suites TLS13_*; IANA (and
+        // PostgreSQL with OpenSSL) TLS_*.
+        let name = cipher.as_str().unwrap_or("unknown");
+        let cipher = match name.strip_prefix("TLS13_") {
+            Some(rest) => format!("TLS_{rest}"),
+            None => name.to_owned(),
+        };
+        let bits = if cipher.contains("AES_128") { 128 } else { 256 };
+        Some(SslInfo {
+            version,
+            cipher,
+            bits,
+        })
     }
 
     /// Ends a TLS session with close_notify (nothing for plaintext).

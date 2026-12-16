@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-17 (37번 savepoint 단위 1: txn·heap 보상 undo, DESIGN r37)
+마지막 갱신: 2026-12-17 (37번 savepoint 단위 2: SQL 명령과 세션의 실패 블록 유지, DESIGN r37)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 2/4 (35번 COPY, 36번 SSL/TLS 완료; 37번 savepoint 진행 중, 단위 1/3) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 2/4 (35번 COPY, 36번 SSL/TLS 완료; 37번 savepoint 진행 중, 단위 2/3) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -103,6 +103,8 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 
 13. (진행 중, 2026-12-17) 37번 SAVEPOINT / RELEASE / ROLLBACK TO. 설계는 DESIGN r37 [Savepoint](사용자 지시로 추천안 B: 하위 트랜잭션 xid 없이 보상 undo, r7의 "SAVEPOINT 범위 밖"을 변경). 단위 순서: 1 txn + heap, 2 sql/session(세 명령, FailedInBlock, 오류 코드, sqllogictest), 3 psql ON_ERROR_ROLLBACK·reader 재생 확인과 문서.
    단위 1(완료): `txn::Transaction`에 savepoint 스택과 undo 목록(`UndoEntry { rel, blk, slot, kind: Inserted|Deleted }`, savepoint가 있을 때만 기록), `savepoint`/`release_savepoint`/`rollback_to_savepoint`(되돌린 범위의 relation 파일은 결과와 관계없이 삭제(`drop_always`), 되돌린 DROP은 유지, 통계는 abort처럼 반영, 카탈로그 변경이 있었으면 캐시 세대 증가), 오류 `NoSavepoint`. heap: `insert_for`(writer와 카탈로그 `insert_row_checked`가 사용), `update_mvcc`·`delete_mvcc`가 성공 시 기록, `HeapFile::undo`와 WAL `UNDO` 레코드(info 7, 페이지마다 (slot, kill|revive)), `tuple::kill_inserter`(xmin = INVALID + XMIN_INVALID)·`clear_deleter`(xmax 해제, ctid 자기 자신, HOT_UPDATED 해제). `access::undo::rollback_to_savepoint`가 페이지별로 묶어 적용. 되돌린 HOT 버전은 기존 prune 규칙(어느 체인도 닿지 않는 dead heap-only)으로 바로 회수된다. 테스트: heap mvcc 4개(삽입·비HOT·HOT 갱신·삭제 되돌리기와 prune·크래시 뒤 redo, 중첩·같은 이름·RELEASE, 되돌린 삽입의 unique 검사 무시와 진행 중 크래시, 통계·카탈로그 세대), recovery 1개(파일 삭제 목록).
+   단위 2(완료): sql/session. `Utility::Savepoint/Release/RollbackTo`(이름은 식별자처럼 접힘), 태그 SAVEPOINT·RELEASE·ROLLBACK. 세션 상태 `Failed(Option<Box<Transaction>>)`: 블록 안 오류 때 savepoint가 있으면 트랜잭션을 들고 실패 상태가 된다(reader의 복구 충돌이면 savepoint가 있어도 abort: 스냅샷 충돌은 ROLLBACK TO로 풀리지 않음). 실패 상태에서 ROLLBACK TO는 되돌리고 블록을 되살린다, 없는 이름은 3B001(실패 유지), 그 밖은 25P02. 블록 밖·묵시적 트랜잭션은 25P01(묵시적 트랜잭션은 롤백). 정상 블록에서 없는 이름은 3B001로 블록 실패. 되돌리기 실패는 트랜잭션 abort. 테스트 `sql::savepoint_tests` 6개, `tests/slt/savepoint.slt`(PG 18로 결과 확인). 확인한 동작 차이: 되돌린 행 버전은 xmax가 지워져 새로 오는 갱신이 바로 진행된다(PG의 subxact abort와 같은 결과, InnoDB와 다름); 되돌린 DROP의 AccessExclusive 같은 테이블 lock은 트랜잭션 끝까지 유지(PG는 해제).
+   남은 단위: 3 psql ON_ERROR_ROLLBACK·reader 재생 확인과 문서(DESIGN r7 [트랜잭션] 줄과 PROGRESS 한계 "savepoint 없음" 정리).
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -146,7 +148,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 | 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | (2026-12-16 재개 지점 8번) 그룹 커밋 약함 가설은 기각: 2 vCPU 고정에서 fsync당 커밋이 PG와 같고 TPS 차이 5~25%(측정 변동 수준). 남은 가설: vCPU가 늘 때의 확장성(lock manager 등 전역 mutex). 3~4 vCPU 측정 필요 |
 | 2 | scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 모름. 측정 1회라 다시 재서 확인부터 |
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
-| 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회, 미확인) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
+| 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회; 2026-12-17 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`에서 다시 보였고 로그로 원인 확인: 승격한 reader의 replication listener가 "could not bind 127.0.0.1:42215: Address already in use". 테스트의 `free_port()`(bind :0 후 닫기)가 ephemeral 범위(32768~60999)의 포트를 몇 초 먼저 고르고, 그 사이 outbound 연결이 같은 포트를 source port로 가져갈 수 있다. 수정 예정: 테스트 포트를 ephemeral 범위 밖에서 프로세스별로 할당) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
 | 5 | 측정 중 VM이 3시간 멈춤 | 30번 재측정 중. 4번 실패가 그 직후 | 모름 (VM/호스트 쪽일 수 있음) |
 | 6 | 수동 승격 약 1초 (PG 0.15초) | 후보: promote 파일 100ms 폴링, restartpoint, timeline 생성 | 단계별 시간 미측정 |
 | 7 | 같은 작업의 WAL이 PG보다 13~40% 많음 | HOT 추가(2026-12-16) 전 측정 | 64비트 xid 헤더, HOT 없어 갱신마다 인덱스 레코드(HOT로 줄었을 것, 다시 재지 않음) |

@@ -1,0 +1,153 @@
+statement ok
+CREATE TABLE sp (k INT PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO sp VALUES (1, 'one'), (2, 'two')
+
+statement error SAVEPOINT can only be used in transaction blocks
+SAVEPOINT a
+
+statement error RELEASE SAVEPOINT can only be used in transaction blocks
+RELEASE SAVEPOINT a
+
+statement error ROLLBACK TO SAVEPOINT can only be used in transaction blocks
+ROLLBACK TO SAVEPOINT a
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO sp VALUES (3, 'three')
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO sp VALUES (4, 'four')
+
+statement ok
+UPDATE sp SET v = upper(v) WHERE k <= 3
+
+statement ok
+DELETE FROM sp WHERE k = 2
+
+query IT
+SELECT k, v FROM sp ORDER BY k
+----
+1 ONE
+3 THREE
+4 four
+
+statement ok
+ROLLBACK TO SAVEPOINT a
+
+query IT
+SELECT k, v FROM sp ORDER BY k
+----
+1 one
+2 two
+3 three
+
+statement ok
+INSERT INTO sp VALUES (4, 'four')
+
+statement error duplicate key value violates unique constraint
+INSERT INTO sp VALUES (5, 'five'), (1, 'again')
+
+statement error current transaction is aborted
+SELECT 1
+
+statement error current transaction is aborted
+RELEASE a
+
+statement error savepoint "nope" does not exist
+ROLLBACK TO nope
+
+statement ok
+ROLLBACK TO a
+
+query IT
+SELECT k, v FROM sp WHERE k = 4 OR k = 5
+----
+
+statement ok
+SAVEPOINT b
+
+statement ok
+INSERT INTO sp VALUES (5, 'five')
+
+statement ok
+RELEASE SAVEPOINT b
+
+statement error savepoint "b" does not exist
+ROLLBACK TO b
+
+statement error current transaction is aborted
+SELECT 1
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+INSERT INTO sp VALUES (6, 'six')
+
+statement ok
+COMMIT
+
+query IT
+SELECT k, v FROM sp ORDER BY k
+----
+1 one
+2 two
+3 three
+6 six
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM sp
+
+statement error division by zero
+SELECT 1 / 0
+
+statement error savepoint "a" does not exist
+ROLLBACK TO a
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM sp
+----
+4
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT d
+
+statement ok
+CREATE TABLE sp2 (x INT)
+
+statement ok
+DROP TABLE sp
+
+statement ok
+ROLLBACK TO d
+
+statement error relation "sp2" does not exist
+SELECT * FROM sp2
+
+statement ok
+ROLLBACK TO d
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM sp
+----
+4
+

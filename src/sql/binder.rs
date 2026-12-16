@@ -67,6 +67,11 @@ pub enum Utility {
     Begin(Option<Isolation>),
     Commit,
     Rollback,
+    /// SAVEPOINT, RELEASE [SAVEPOINT], ROLLBACK TO [SAVEPOINT] (DESIGN
+    /// r37), with the folded savepoint name.
+    Savepoint(String),
+    Release(String),
+    RollbackTo(String),
     SetTransaction(Isolation),
     /// Columns carry NOT NULL and DEFAULT (as SQL text); constraint names
     /// are chosen and CHECK/DEFAULT expressions validated when executed.
@@ -661,6 +666,12 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             chain: false,
             savepoint: None,
         } => Utility::Rollback,
+        S::Rollback {
+            chain: false,
+            savepoint: Some(name),
+        } => Utility::RollbackTo(ident(name)),
+        S::Savepoint { name } => Utility::Savepoint(ident(name)),
+        S::ReleaseSavepoint { name } => Utility::Release(ident(name)),
         S::Set(ast::Set::SetTransaction {
             modes,
             snapshot: None,

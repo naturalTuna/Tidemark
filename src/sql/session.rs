@@ -5,7 +5,8 @@
 //! implicit transaction, committed when the group ends and rolled back by
 //! any error in it (DESIGN r32). After BEGIN, statements share one
 //! transaction until COMMIT/ROLLBACK; an error puts the block in the failed
-//! state where everything but COMMIT/ROLLBACK is refused (25P02).
+//! state where everything but COMMIT/ROLLBACK (and, with a savepoint open,
+//! ROLLBACK TO) is refused (25P02).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -36,7 +37,7 @@ use super::settings::{self, Settings};
 use super::sysviews;
 use super::writer::Writer;
 use crate::access::btree::BTree;
-use crate::access::heap::{HeapFile, TmResult};
+use crate::access::heap::{HeapError, HeapFile, TmResult};
 use crate::access::tuple::deform_tuple;
 use crate::access::visibility::Me;
 use crate::auth::scram::Verifier;
@@ -53,7 +54,7 @@ use crate::reader::{NotServing, Reader};
 use crate::replication::sender::SenderStatusSource;
 use crate::stats::now_micros;
 use crate::stats::{StatsCollector, VacuumReport};
-use crate::txn::{Isolation, Transaction, TransactionManager};
+use crate::txn::{Isolation, Transaction, TransactionError, TransactionManager};
 use crate::types::Value;
 use crate::vacuum::{self, VacuumStats};
 use crate::wal::Engine;
@@ -109,6 +110,9 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::Begin(_)
             | Utility::Commit
             | Utility::Rollback
+            | Utility::Savepoint(_)
+            | Utility::Release(_)
+            | Utility::RollbackTo(_)
             | Utility::SetTransaction(_)
             | Utility::Set { .. }
             | Utility::Show(_)
@@ -448,10 +452,16 @@ enum State {
     /// group (commit) or at the first error (rollback, back to `Idle`).
     Implicit(Box<Transaction>),
     Block(Box<Transaction>),
-    /// A block whose transaction failed (and was already aborted, which
-    /// released its locks); waits for COMMIT or ROLLBACK.
-    Failed,
+    /// A block whose transaction failed; waits for COMMIT or ROLLBACK, or
+    /// ROLLBACK TO. With a savepoint open the transaction is kept, with
+    /// its locks and changes, for ROLLBACK TO to undo the changes since a
+    /// savepoint (DESIGN r37); otherwise it was already aborted, which
+    /// released its locks.
+    Failed(Option<Box<Transaction>>),
 }
+
+const FAILED_BLOCK: &str =
+    "current transaction is aborted, commands ignored until end of transaction block";
 
 /// One client's session.
 #[derive(Debug)]
@@ -557,7 +567,7 @@ impl Session {
         match self.state {
             State::Idle => 'I',
             State::Implicit(_) | State::Block(_) => 'T',
-            State::Failed => 'E',
+            State::Failed(_) => 'E',
         }
     }
 
@@ -843,11 +853,8 @@ impl Session {
                 return Err(e);
             }
         };
-        if matches!(self.state, State::Failed) {
-            return Err(SqlError::new(
-                code::IN_FAILED_SQL_TRANSACTION,
-                "current transaction is aborted, commands ignored until end of transaction block",
-            ));
+        if matches!(self.state, State::Failed(_)) {
+            return Err(SqlError::new(code::IN_FAILED_SQL_TRANSACTION, FAILED_BLOCK));
         }
         let stmt = match kind {
             Kind::Utility(Utility::Show(name)) => {
@@ -1012,7 +1019,7 @@ impl Session {
     ) -> Result<Option<Vec<OutCol>>> {
         let own_ddl = match &self.state {
             State::Block(t) | State::Implicit(t) => t.changed_catalog(),
-            State::Failed => true,
+            State::Failed(_) => true,
             State::Idle => false,
         };
         if !own_ddl
@@ -1046,7 +1053,7 @@ impl Session {
         let Some(reader) = self.db.reader.clone() else {
             return self.run_kind(kind);
         };
-        if matches!(self.state, State::Failed) {
+        if matches!(self.state, State::Failed(_)) {
             return self.run_kind(kind);
         }
         if let Some(what) = write_command(&kind) {
@@ -1144,12 +1151,18 @@ impl Session {
                 t.abort()?;
                 Err(cannot_run_in_block(kind))
             }
+            Kind::Utility(
+                u @ (Utility::Savepoint(_) | Utility::Release(_) | Utility::RollbackTo(_)),
+            ) => {
+                t.abort()?;
+                Err(savepoint_outside_block(&u))
+            }
             kind => {
                 // Otherwise as in a block, except that a failure ends it.
                 let r = self.run_explicit(State::Block(t), kind);
                 self.state = match std::mem::replace(&mut self.state, State::Idle) {
                     State::Block(t) => State::Implicit(t),
-                    State::Failed | State::Idle => State::Idle,
+                    State::Failed(_) | State::Idle => State::Idle,
                     State::Implicit(t) => State::Implicit(t),
                 };
                 r
@@ -1160,16 +1173,49 @@ impl Session {
     fn run_explicit(&mut self, state: State, kind: Kind<'_>) -> Result<QueryResult> {
         match (state, kind) {
             (State::Implicit(t), kind) => self.run_implicit(t, kind),
-            (State::Failed, Kind::Utility(Utility::Commit | Utility::Rollback)) => {
+            (State::Failed(t), Kind::Utility(Utility::Commit | Utility::Rollback)) => {
+                if let Some(t) = t {
+                    t.abort()?;
+                }
                 Ok(QueryResult::tag("ROLLBACK"))
             }
-            (State::Failed, _) => {
-                self.state = State::Failed;
-                Err(SqlError::new(
-                    code::IN_FAILED_SQL_TRANSACTION,
-                    "current transaction is aborted, commands ignored until end of transaction block",
-                ))
+            (State::Failed(Some(t)), Kind::Utility(Utility::RollbackTo(name))) => {
+                self.rollback_to(t, &name)
             }
+            (State::Failed(None), Kind::Utility(Utility::RollbackTo(name))) => {
+                // The transaction is gone, and its savepoints with it.
+                self.state = State::Failed(None);
+                Err(crate::txn::TransactionError::NoSavepoint(name).into())
+            }
+            (State::Failed(t), _) => {
+                self.state = State::Failed(t);
+                Err(SqlError::new(code::IN_FAILED_SQL_TRANSACTION, FAILED_BLOCK))
+            }
+            (State::Block(mut t), Kind::Utility(Utility::Savepoint(name))) => {
+                t.savepoint(&name);
+                self.state = State::Block(t);
+                Ok(QueryResult::tag("SAVEPOINT"))
+            }
+            (State::Block(mut t), Kind::Utility(Utility::Release(name))) => {
+                let r = t.release_savepoint(&name);
+                self.state = State::Block(t);
+                match r {
+                    Ok(()) => Ok(QueryResult::tag("RELEASE")),
+                    Err(e) => {
+                        self.fail()?;
+                        Err(e.into())
+                    }
+                }
+            }
+            (State::Block(t), Kind::Utility(Utility::RollbackTo(name))) => {
+                self.rollback_to(t, &name)
+            }
+            (
+                State::Idle,
+                Kind::Utility(
+                    u @ (Utility::Savepoint(_) | Utility::Release(_) | Utility::RollbackTo(_)),
+                ),
+            ) => Err(savepoint_outside_block(&u)),
             (State::Idle, Kind::Utility(Utility::Begin(iso))) => {
                 let t = self.begin(iso);
                 self.state = State::Block(Box::new(t));
@@ -1277,12 +1323,9 @@ impl Session {
                 let r = self.run_in(&mut t, &kind);
                 let r = self.checked_for_conflict(&t, r);
                 t.next_command();
-                match &r {
-                    Ok(_) => self.state = State::Block(t),
-                    Err(_) => {
-                        t.abort()?;
-                        self.state = State::Failed;
-                    }
+                self.state = State::Block(t);
+                if r.is_err() {
+                    self.fail()?;
                 }
                 r
             }
@@ -1482,18 +1525,55 @@ impl Session {
         }
     }
 
-    /// Aborts an open block's transaction, leaving the block failed, or
-    /// rolls back the group's implicit transaction (back to idle).
+    /// Fails an open block, or rolls back the group's implicit
+    /// transaction (back to idle). A failed block keeps its transaction
+    /// for ROLLBACK TO while a savepoint is open (DESIGN r37), unless a
+    /// reader node's replay conflicts with its snapshot, which a rollback
+    /// to a savepoint would not cure; otherwise the transaction is
+    /// aborted, releasing its locks.
     fn fail(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Block(t) => {
-                self.state = State::Failed;
-                t.abort()?;
+                let conflict = self
+                    .db
+                    .reader
+                    .as_ref()
+                    .is_some_and(|r| r.txn().known().has_conflict(t.id()));
+                if t.has_savepoints() && !conflict {
+                    self.state = State::Failed(Some(t));
+                } else {
+                    self.state = State::Failed(None);
+                    t.abort()?;
+                }
             }
             State::Implicit(t) => t.abort()?,
             other => self.state = other,
         }
         Ok(())
+    }
+
+    /// ROLLBACK TO `name` in the block (failed or not) of `t`: undoes its
+    /// changes since the savepoint, which stays open, and leaves the block
+    /// usable. An unknown name fails the block; a failure to undo aborts
+    /// the transaction.
+    fn rollback_to(&mut self, mut t: Box<Transaction>, name: &str) -> Result<QueryResult> {
+        match crate::access::undo::rollback_to_savepoint(self.db.catalog.pool(), &mut t, name) {
+            Ok(()) => {
+                self.state = State::Block(t);
+                Ok(QueryResult::tag("ROLLBACK"))
+            }
+            Err(e @ HeapError::Transaction(TransactionError::NoSavepoint(_))) => {
+                // Nothing was undone: a block that failed before stays so.
+                self.state = State::Block(t);
+                self.fail()?;
+                Err(e.into())
+            }
+            Err(e) => {
+                self.state = State::Failed(None);
+                t.abort()?;
+                Err(e.into())
+            }
+        }
     }
 
     fn run_in(&self, txn: &mut Transaction, kind: &Kind<'_>) -> Result<QueryResult> {
@@ -1789,6 +1869,9 @@ impl Session {
             Utility::Begin(_)
             | Utility::Commit
             | Utility::Rollback
+            | Utility::Savepoint(_)
+            | Utility::Release(_)
+            | Utility::RollbackTo(_)
             | Utility::SetTransaction(_)
             | Utility::Vacuum { .. }
             | Utility::SwitchWal { .. }
@@ -2520,6 +2603,20 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
                 | Utility::DropRole { .. }
         ),
     }
+}
+
+/// 25P01 for a savepoint command outside an explicit block (PostgreSQL's
+/// RequireTransactionBlock: an implicit transaction does not count).
+fn savepoint_outside_block(u: &Utility) -> SqlError {
+    let what = match u {
+        Utility::Release(_) => "RELEASE SAVEPOINT",
+        Utility::RollbackTo(_) => "ROLLBACK TO SAVEPOINT",
+        _ => "SAVEPOINT",
+    };
+    SqlError::new(
+        code::NO_ACTIVE_SQL_TRANSACTION,
+        format!("{what} can only be used in transaction blocks"),
+    )
 }
 
 /// 25001 for a command that cannot run in a transaction block, implicit

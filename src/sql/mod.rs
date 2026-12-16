@@ -30,6 +30,8 @@ mod hot_tests;
 #[cfg(test)]
 mod prepared_tests;
 #[cfg(test)]
+mod savepoint_tests;
+#[cfg(test)]
 mod subquery_tests;
 #[cfg(test)]
 mod tests;

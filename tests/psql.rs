@@ -123,12 +123,7 @@ fn initdb(data: &Path) {
 /// Starts the server on a free loopback port with the extra `-c`
 /// settings and waits until it accepts connections.
 fn start_server(data: &Path, settings: &[&str]) -> (Child, String) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-        .to_string();
+    let port = common::free_port().to_string();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tidemark"));
     cmd.args(["server", "-D"]).arg(data).args([
         "-c",

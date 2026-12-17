@@ -41,11 +41,7 @@ struct Server {
 
 impl Server {
     fn start(data: &Path, arch: &Path, bk: &Path) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = common::free_port();
         let log = data.with_extension("log");
         let child = Command::new(BIN)
             .args(["server", "-D", p(data)])

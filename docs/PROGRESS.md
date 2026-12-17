@@ -108,6 +108,9 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    한계(DESIGN r37): ROLLBACK TO 비용이 되돌릴 변경 수에 비례(PG는 O(1)), savepoint 이후 얻은 lock은 최상위 트랜잭션 끝까지 유지(PG·Oracle은 해제, 되돌린 행을 기다리던 세션도 그때 깨어남), undo 목록 상한 없음(항목당 약 24바이트), 되돌린 버전의 인덱스 항목은 vacuum까지 남음.
    다음 추천: 테스트 `free_port()`의 ephemeral 포트 경쟁 수정(원인 미확인 표 4번, 작고 완료 조건의 신뢰가 걸림), 이어서 마지막 후보 pg_rewind.
 
+14. (완료, 2026-12-17) 테스트 포트 할당. 원인 미확인 표 4번의 "Address already in use": `free_port()`(bind :0 후 닫기)가 ephemeral 범위의 포트를 골라, 서버가 bind하기 전에 다른 outbound 연결이 source port로 가져갈 수 있었다. `tests/common/port.rs`의 `free_port()`가 ephemeral 범위 아래(20000부터 `/proc/sys/net/ipv4/ip_local_port_range` 하한 전까지)에서 프로세스마다 pid 해시로 시작점을 정하고 원자 카운터로 같은 포트를 두 번 주지 않으며, 이미 누가 listen 중인 포트는 건너뛴다. 통합 테스트 4곳의 복사본과 bind :0 인라인 6곳(server, psql, pitr, wal::standby, cluster::node, replication::attach)을 바꿨고, 단위 테스트는 `test_util`이 같은 파일을 `#[path]`로 포함한다. WAL sender처럼 listener를 열어 둔 채 쓰는 `127.0.0.1:0`은 경쟁이 없어 그대로 둔다. 확인: 전체 `cargo test`(vCPU 0,1, -j 2) 1회 통과. 한계: 동시에 도는 다른 프로세스와는 bind 확인과 시작점 분산으로만 피한다(그 사이 경쟁은 남음).
+   다음 추천: 마지막 후보 pg_rewind.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -150,7 +153,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 | 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | (2026-12-16 재개 지점 8번) 그룹 커밋 약함 가설은 기각: 2 vCPU 고정에서 fsync당 커밋이 PG와 같고 TPS 차이 5~25%(측정 변동 수준). 남은 가설: vCPU가 늘 때의 확장성(lock manager 등 전역 mutex). 3~4 vCPU 측정 필요 |
 | 2 | scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 모름. 측정 1회라 다시 재서 확인부터 |
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
-| 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회; 2026-12-17 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`에서 다시 보였고 로그로 원인 확인: 승격한 reader의 replication listener가 "could not bind 127.0.0.1:42215: Address already in use". 테스트의 `free_port()`(bind :0 후 닫기)가 ephemeral 범위(32768~60999)의 포트를 몇 초 먼저 고르고, 그 사이 outbound 연결이 같은 포트를 source port로 가져갈 수 있다. 수정 예정: 테스트 포트를 ephemeral 범위 밖에서 프로세스별로 할당) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
+| 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회; 2026-12-17 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`에서 다시 보였고 로그로 원인 확인: 승격한 reader의 replication listener가 "could not bind 127.0.0.1:42215: Address already in use". 테스트의 `free_port()`(bind :0 후 닫기)가 ephemeral 범위(32768~60999)의 포트를 몇 초 먼저 고르고, 그 사이 outbound 연결이 같은 포트를 source port로 가져갈 수 있다. 2026-12-17 수정: 테스트 포트를 ephemeral 범위 아래(20000~ip_local_port_range 하한)에서 프로세스별 시작점과 카운터로 할당, `tests/common/port.rs`를 단위 테스트도 `test_util`에서 같이 씀) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
 | 5 | 측정 중 VM이 3시간 멈춤 | 30번 재측정 중. 4번 실패가 그 직후 | 모름 (VM/호스트 쪽일 수 있음) |
 | 6 | 수동 승격 약 1초 (PG 0.15초) | 후보: promote 파일 100ms 폴링, restartpoint, timeline 생성 | 단계별 시간 미측정 |
 | 7 | 같은 작업의 WAL이 PG보다 13~40% 많음 | HOT 추가(2026-12-16) 전 측정 | 64비트 xid 헤더, HOT 없어 갱신마다 인덱스 레코드(HOT로 줄었을 것, 다시 재지 않음) |

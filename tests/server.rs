@@ -736,11 +736,7 @@ fn binary_initdb_server_and_sigterm() {
         .unwrap();
     assert!(!again.status.success());
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = common::free_port();
     let run = |sql: &[&str]| -> Vec<Vec<String>> {
         let child = Command::new(bin)
             .args(["server", "-D"])

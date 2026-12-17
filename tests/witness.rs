@@ -6,6 +6,7 @@
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
 mod common;
+use common::free_port;
 
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -24,14 +25,6 @@ fn fresh_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 struct Proc {

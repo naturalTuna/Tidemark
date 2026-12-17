@@ -1012,10 +1012,7 @@ mod tests {
         insert(&e, 20);
         drop(e);
         // An address nobody listens on comes first in the list.
-        let nobody = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        let nobody = format!("127.0.0.1:{}", crate::test_util::free_port());
         let (old, old_lease) = writer_at(&mem, 1);
         let ws_old = senders(&old);
         // The node that takes over later listens already, like a reader

@@ -8,6 +8,7 @@
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
 mod common;
+use common::free_port;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -37,14 +38,6 @@ fn tidemark(args: &[&str]) -> Output {
 
 fn p(path: &Path) -> &str {
     path.to_str().unwrap()
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn control(data: &Path) -> (ControlFile, ControlData) {

@@ -98,3 +98,10 @@ pub fn tls_client_config(
             .with_no_client_auth(),
     )
 }
+
+mod port;
+
+/// A loopback port for a test server (see `port`).
+pub fn free_port() -> u16 {
+    port::free_port()
+}

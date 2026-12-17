@@ -822,11 +822,7 @@ mod tests {
         insert(&n, 550, 100);
         n.wal().switch_segment().unwrap();
         insert(&n, 650, 50);
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = crate::test_util::free_port();
         let _senders = WalSenders::start(
             &n,
             SenderConfig {

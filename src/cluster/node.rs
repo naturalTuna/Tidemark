@@ -581,11 +581,7 @@ mod tests {
     #[test]
     fn waiting_for_an_absent_witness_ends_with_the_stop_flag() {
         // Nothing listens on this port any more.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = crate::test_util::free_port();
         let stop = Arc::new(AtomicBool::new(false));
         let waiter = {
             let stop = stop.clone();

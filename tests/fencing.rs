@@ -14,6 +14,7 @@
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
 mod common;
+use common::free_port;
 
 /// The witness's lease time and margin in these tests (scaled).
 const LEASE: Duration = Duration::from_secs(2);
@@ -51,14 +52,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_tidemark");
 
 fn p(path: &Path) -> &str {
     path.to_str().unwrap()
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The epoch recorded in the control file of `data`.

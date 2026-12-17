@@ -8,6 +8,7 @@
 //! /tmp, which may be tmpfs.
 
 mod common;
+use common::free_port;
 
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -26,14 +27,6 @@ const SECRET: &str = "a-shared-secret-of-some-length";
 
 fn p(path: &Path) -> &str {
     path.to_str().unwrap()
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn initdb(data: &Path) {

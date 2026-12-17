@@ -7,3 +7,7 @@ use std::time::Duration;
 /// should make a test slow, not fail it. A passing test never waits this
 /// long; only a broken one does.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(120);
+
+#[path = "../tests/common/port.rs"]
+mod port;
+pub(crate) use port::free_port;

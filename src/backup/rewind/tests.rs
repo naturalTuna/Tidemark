@@ -83,6 +83,16 @@ fn ids(e: &Engine, rel: RelFileId) -> Vec<i64> {
 /// storage (shut down unless `crash`), the new primary's (shut down) and
 /// the fork point.
 fn diverged(crash: bool, cfg: WalConfig) -> (Arc<MemBackend>, Arc<MemBackend>, Lsn) {
+    diverged_archived(crash, cfg, None)
+}
+
+/// [`diverged`], with the old primary's WAL segments copied into
+/// `archive` before it stops.
+fn diverged_archived(
+    crash: bool,
+    cfg: WalConfig,
+    archive: Option<&ArchiveDir>,
+) -> (Arc<MemBackend>, Arc<MemBackend>, Lsn) {
     let old = Arc::new(MemBackend::default());
     initdb(old.clone(), Arc::new(FixedFence(FENCE)), cfg).unwrap();
     let e = start_cfg(&old, 16, cfg);
@@ -106,6 +116,15 @@ fn diverged(crash: bool, cfg: WalConfig) -> (Arc<MemBackend>, Arc<MemBackend>, L
     insert(&e, OLD_ONLY, 0..10);
     e.create_relation(BOTH).unwrap();
     insert(&e, BOTH, 5000..5100);
+    if let Some(a) = archive {
+        e.wal().flush_all();
+        for key in old.list().unwrap() {
+            if let FileKey::Wal { timeline, segno } = key {
+                a.put(timeline, segno, &old.raw(key, 0, cfg.segment_size as usize))
+                    .unwrap();
+            }
+        }
+    }
     if crash {
         // Pages written before the crash, ahead of the new primary's.
         e.wal().flush_all();
@@ -139,9 +158,10 @@ fn finish(mem: &Arc<MemBackend>, cfg: WalConfig) -> Engine {
         data.recovery.as_ref().map(|r| r.target),
         Some(RecoveryTarget::Standby)
     );
+    let archive = data.recovery.take().and_then(|r| r.archive);
     data.recovery = Some(RecoveryRequest {
         target: RecoveryTarget::End,
-        archive: None,
+        archive,
         timeline: None,
     });
     cf.write(&data);
@@ -217,6 +237,35 @@ fn removed_target_wal_is_refused() {
         Err(RewindError::TargetWalMissing(_))
     ));
     assert_eq!(ControlFile::read(old.as_ref()).unwrap(), control);
+}
+
+/// The same removed WAL read from the archive the old primary wrote: the
+/// rewind goes ahead, and the standby restores the segments it lacks from
+/// that archive.
+#[test]
+fn removed_target_wal_is_read_from_the_archive() {
+    let t = tempfile::tempdir().unwrap();
+    let archive = ArchiveDir::open(t.path()).unwrap();
+    let (old, new, fork) = diverged_archived(false, cfg(), Some(&archive));
+    let mut src = LocalSource::open(new.clone(), cfg()).unwrap();
+    let opts = Options {
+        dry_run: false,
+        archive: Some(t.path().to_string_lossy().into_owned()),
+    };
+    let r = rewind(old.clone(), &mut src, cfg(), &opts).unwrap();
+    assert!(r.rewound && r.checkpoint < fork && fork < r.target_end);
+    // The common checkpoint's segment is not in the data directory.
+    let segno = r.redo.0 / SEG;
+    assert!(old.file_len(FileKey::Wal { timeline: 1, segno }).is_err());
+
+    let n = start(&new, 16);
+    let o = finish(&old, cfg());
+    for rel in [HEAP, BOTH, NEW_ONLY] {
+        assert_eq!(ids(&o, rel), ids(&n, rel), "relation {}", rel.0);
+    }
+    assert!(!ids(&o, HEAP).contains(&1000));
+    o.shutdown().unwrap();
+    n.shutdown().unwrap();
 }
 
 /// A dry run reports the same plan and writes nothing.

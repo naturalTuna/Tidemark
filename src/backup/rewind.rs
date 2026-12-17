@@ -14,7 +14,9 @@
 //!    in the flushed WAL, so a crashed target needs no recovery first).
 //!    Starting at the redo point rather than at the checkpoint record also
 //!    covers a page changed before F whose later hint-bit change logged no
-//!    image.
+//!    image. Segments a checkpoint removed are read from the archive
+//!    (`Options::archive`), without copying them into the data directory:
+//!    the standby restores them from the same archive.
 //! 4. Those pages, relation files the target lacks or created in that WAL,
 //!    and the source's tails are copied from the source; files the source
 //!    lacks are removed, longer files truncated.
@@ -43,7 +45,8 @@ use crate::wal::control::{DbState, RecoveryRequest, RecoveryTarget};
 use crate::wal::record::RmgrId;
 use crate::wal::recovery::{checkpoint_redo, is_checkpoint, rel_from_main};
 use crate::wal::{
-    ControlData, ControlFile, RecordFetcher, TimelineHistory, WalConfig, WalError, WalReader,
+    ArchiveDir, ControlData, ControlFile, RecordFetcher, TimelineHistory, WalConfig, WalError,
+    WalReader,
 };
 
 /// Fencing token of the target's writes: the target is offline.
@@ -81,10 +84,16 @@ pub enum RewindError {
     SourceBehind { target_end: Lsn, source_end: Lsn },
 
     #[error(
-        "the target's WAL is missing from {0} on (removed by a checkpoint?): \
-         make the standby from a new base backup"
+        "the target's WAL is missing from {0} on (removed by a checkpoint?): give the \
+         archive that has it with --archive, or make the standby from a new base backup"
     )]
     TargetWalMissing(Lsn),
+
+    #[error("WAL archive {path}: {source}")]
+    Archive {
+        path: String,
+        source: std::io::Error,
+    },
 
     #[error("no checkpoint in the target's WAL before the fork point {0}")]
     NoCommonCheckpoint(Lsn),
@@ -244,7 +253,8 @@ pub struct Options {
     /// Only work out what would be copied.
     pub dry_run: bool,
     /// The WAL archive the standby restores segments from (absolute);
-    /// `None` keeps the target's, if it was a standby.
+    /// `None` keeps the target's, if it was a standby. The rewind also
+    /// reads the target's WAL segments a checkpoint removed from it.
     pub archive: Option<String>,
 }
 
@@ -317,9 +327,23 @@ pub fn rewind(
         timeline: tdata.timeline,
         ..cfg
     };
-    let fetcher = RecordFetcher::new(target.clone(), tcfg, thist.clone())?;
-    let (checkpoint, redo) = common_checkpoint(&fetcher, tdata.checkpoint, fork)?;
-    let scan = scan_target(target.clone(), tcfg, &thist, checkpoint, redo)?;
+    // Segments a checkpoint removed are read from the archive (r38).
+    let wal = TargetWal {
+        backend: target.clone(),
+        cfg: tcfg,
+        history: thist,
+        archive: match &archive {
+            Some(path) => Some(
+                ArchiveDir::open(path).map_err(|source| RewindError::Archive {
+                    path: path.clone(),
+                    source,
+                })?,
+            ),
+            None => None,
+        },
+    };
+    let (checkpoint, redo) = common_checkpoint(&wal, tdata.checkpoint, fork)?;
+    let scan = scan_target(&wal, checkpoint, redo)?;
     let mut report = Report {
         common_timeline,
         fork,
@@ -474,12 +498,28 @@ fn divergence(target: &TimelineHistory, source: &TimelineHistory) -> Option<(u32
         })
 }
 
+/// The target's WAL: its data directory, then the archive.
+struct TargetWal {
+    backend: Arc<dyn StorageBackend>,
+    cfg: WalConfig,
+    history: TimelineHistory,
+    archive: Option<ArchiveDir>,
+}
+
+impl TargetWal {
+    fn reader(&self, start: Lsn) -> Result<WalReader> {
+        Ok(WalReader::new(self.backend.clone(), self.cfg, start, None)?
+            .with_history(self.history.clone())
+            .with_archive_fallback(self.archive.clone()))
+    }
+}
+
 /// The start and redo point of the latest checkpoint record at or before
 /// `from` that ends at or before `fork`.
-fn common_checkpoint(fetcher: &RecordFetcher, from: Lsn, fork: Lsn) -> Result<(Lsn, Lsn)> {
+fn common_checkpoint(wal: &TargetWal, from: Lsn, fork: Lsn) -> Result<(Lsn, Lsn)> {
     let mut lsn = from;
     loop {
-        let Some((end, d)) = fetcher.fetch_decoded(lsn)? else {
+        let Some((_, end, d)) = wal.reader(lsn)?.next_record()? else {
             return Err(RewindError::TargetWalMissing(lsn));
         };
         if is_checkpoint(&d.record) && end <= fork {
@@ -503,14 +543,8 @@ struct Scan {
     end: Lsn,
 }
 
-fn scan_target(
-    target: Arc<dyn StorageBackend>,
-    cfg: WalConfig,
-    history: &TimelineHistory,
-    checkpoint: Lsn,
-    redo: Lsn,
-) -> Result<Scan> {
-    let mut rd = WalReader::new(target, cfg, redo, None)?.with_history(history.clone());
+fn scan_target(wal: &TargetWal, checkpoint: Lsn, redo: Lsn) -> Result<Scan> {
+    let mut rd = wal.reader(redo)?;
     let mut scan = Scan::default();
     let mut seen_checkpoint = false;
     while let Some((start, _, d)) = rd.next_record()? {

@@ -769,6 +769,9 @@ pub struct WalReader {
     /// local ones before reading (DESIGN r16).
     restore: Option<super::ArchiveDir>,
     fence: Option<Arc<dyn FenceSource>>,
+    /// Segments missing locally are read from this archive, without
+    /// copying them into the data directory (a rewind's target, r38).
+    fallback: Option<super::ArchiveDir>,
     /// Which timeline's file holds each segment (DESIGN r22).
     history: super::TimelineHistory,
 }
@@ -792,6 +795,7 @@ impl WalReader {
             cache: None,
             restore: None,
             fence: None,
+            fallback: None,
             history: super::TimelineHistory::root(cfg.timeline),
         })
     }
@@ -811,6 +815,13 @@ impl WalReader {
     pub fn with_restore(mut self, archive: super::ArchiveDir, fence: Arc<dyn FenceSource>) -> Self {
         self.restore = Some(archive);
         self.fence = Some(fence);
+        self
+    }
+
+    /// Reads segments missing from the data directory from `archive`,
+    /// leaving the data directory as it is.
+    pub fn with_archive_fallback(mut self, archive: Option<super::ArchiveDir>) -> Self {
+        self.fallback = archive;
         self
     }
 
@@ -910,25 +921,43 @@ impl WalReader {
         Ok(true)
     }
 
-    /// Loads segment `segno` from the newest timeline that has it (archive
-    /// first, then local), keeping only the bytes before where that
+    /// Reads segment `segno` of `tl` from the fallback archive into `buf`,
+    /// if it has it.
+    fn fallback_segment(&self, tl: u32, segno: u64, buf: &mut AlignedBuf) -> Result<bool> {
+        let Some(archive) = &self.fallback else {
+            return Ok(false);
+        };
+        archive.get(tl, segno, buf).map_err(|e| {
+            crate::storage::StorageError::FileIo {
+                op: "read from archive",
+                path: archive.path().join(FileKey::wal_name(tl, segno)),
+                source: e,
+            }
+            .into()
+        })
+    }
+
+    /// Loads segment `segno` from the newest timeline that has it (restore
+    /// archive first, then local, then the fallback archive), keeping only the bytes before where that
     /// timeline ended. `None` if no timeline has it.
     fn load_segment(&self, segno: u64) -> Result<Option<AlignedBuf>> {
         let seg = self.cfg.segment_size;
         let mut buf = AlignedBuf::new(seg as usize)?;
         for (tl, end) in self.history.timelines_for_segment(segno, seg) {
-            let found = self.restore_segment(tl, segno, &mut buf)? || {
-                let key = FileKey::Wal {
-                    timeline: tl,
-                    segno,
-                };
-                match self.backend.read_at(key, 0, &mut buf) {
-                    Ok(()) => true,
-                    Err(e) if is_not_found(&e) => false,
-                    Err(crate::storage::StorageError::ShortRead { .. }) => false,
-                    Err(e) => return Err(e.into()),
+            let found = self.restore_segment(tl, segno, &mut buf)?
+                || {
+                    let key = FileKey::Wal {
+                        timeline: tl,
+                        segno,
+                    };
+                    match self.backend.read_at(key, 0, &mut buf) {
+                        Ok(()) => true,
+                        Err(e) if is_not_found(&e) => false,
+                        Err(crate::storage::StorageError::ShortRead { .. }) => false,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
-            };
+                || self.fallback_segment(tl, segno, &mut buf)?;
             if found {
                 if let Some(end) = end
                     && end.0 < (segno + 1) * seg
@@ -1492,6 +1521,37 @@ mod tests {
         assert_eq!(n, 9, "7 records and 2 switches");
         // The restored segments are now local.
         assert_eq!(read_all(&local).0.len(), 9);
+    }
+
+    #[test]
+    fn reader_falls_back_to_the_archive_without_restoring() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = crate::wal::ArchiveDir::open(t.path()).unwrap();
+        let mem = Arc::new(MemBackend::default());
+        let wal = Wal::create(mem.clone(), fence(), cfg()).unwrap();
+        for i in 0..6u8 {
+            wal.insert(&rec(i, 1000)).unwrap();
+        }
+        wal.switch_segment().unwrap();
+        wal.insert(&rec(6, 1000)).unwrap();
+        wal.flush_all();
+        // Segment 0 was archived and then removed locally.
+        let mut buf = AlignedBuf::new(SEG as usize).unwrap();
+        mem.read_at(cfg().key(0), 0, &mut buf).unwrap();
+        archive.put(1, 0, &buf).unwrap();
+        mem.remove(cfg().key(0), FenceToken::new(5)).unwrap();
+        assert!(read_all(&mem).0.is_empty());
+
+        let mut rd = WalReader::new(mem.clone(), cfg(), FIRST_LSN, None)
+            .unwrap()
+            .with_archive_fallback(Some(archive));
+        let mut n = 0;
+        while rd.next_record().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 8, "7 records and a switch");
+        // Nothing was copied into the data directory.
+        assert!(!mem.list().unwrap().contains(&cfg().key(0)));
     }
 
     #[test]

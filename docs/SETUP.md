@@ -237,11 +237,18 @@ kill -TERM <A의 pid>                                  # 종료 체크포인트�
 
 ```sh
 ./target/release/tidemark promote -D ~/standby       # B: 받은 WAL까지로 승격 (async라 마지막 커밋 일부는 없을 수 있다)
-psql -h B -c "SELECT * FROM tidemark_base_backup('sb2')"
-./target/release/tidemark restore -B /backup/base/sb2 -D ~/data2 --standby     # A를 새 백업으로 다시 만든다
+# A의 서버가 멈춰 있는지 확인한 뒤 (rewind는 확인하지 못한다), B가 실행 중이면 복제 포트에서:
+./target/release/tidemark rewind -D ~/data --source-address B:5433 [--archive /backup/arch] [--dry-run]
+./target/release/tidemark server -D ~/data           # A가 B의 대기 사본으로 재생하고 따라간다
 ```
 
-- 크래시한 옛 운영 노드는 B가 받지 못한 WAL을 가졌을 수 있고 pg_rewind가 없으므로 대기 사본으로 되돌릴 수 없다. 분기점을 넘은 대기 사본은 `... the standby needs a new base backup` 오류를 남기며 역시 새 베이스 백업으로 만든다.
+- `rewind`(DESIGN r38, PG의 pg_rewind)는 크래시했거나 정지한 옛 운영 노드, 분기점을 넘어 재생한 대기 사본(`... the standby needs a new base backup` 오류)을 B의 대기 사본으로 만든다. 새 베이스 백업 대신 A가 분기 뒤에 바꾼 페이지와 분기 세그먼트부터의 B의 WAL만 복사한다. 출력은 분기점(`servers diverged at WAL position ... on timeline N`), 공통 체크포인트, 복사·삭제·자른 파일과 페이지 수. `--dry-run`은 계획만 출력한다.
+- 소스: `--source-address host:replication_port`는 실행 중인 B(인증은 A의 tidemark.conf의 replication_secret_file, 다르면 `--secret-file`; B의 max_wal_senders 한 자리를 쓴다), `--source-dir`는 정상 종료한 B의 데이터 디렉터리.
+- tidemark.conf, access.conf, 비밀 파일, TLS 키는 A의 것이 남는다. 기동 전에 A의 tidemark.conf에 primary_address(= B)를 둔다. A는 rewind 때의 B 위치까지 재생해야 일관되며, 그 전에는 승격할 수 없다.
+- `the target's WAL is missing from ...`: A가 분기 뒤 체크포인트(정상 종료 포함)로 공통 체크포인트의 WAL을 지운 것이다. A가 archive_mode = on으로 쓰던 아카이브를 `--archive`로 주면 지워진 세그먼트를 거기서 읽는다(데이터 디렉터리에 복사하지 않음). 같은 디렉터리가 대기 사본이 된 A의 복구 아카이브가 되어, A는 기동하면 그 세그먼트를 아카이브에서 복원한다. 아카이브가 없으면 새 베이스 백업으로 만든다:
+  `psql -h B -c "SELECT * FROM tidemark_base_backup('sb2')"` 뒤 `tidemark restore -B /backup/base/sb2 -D ~/data2 --standby`.
+- `the source has no WAL segment ...`(또는 복제 포트의 `has already been removed`): B가 분기 뒤 체크포인트로 분기 세그먼트를 지웠다. 이 경우는 아카이브로 대신하지 않는다: 새 베이스 백업으로 만든다.
+- 중간에 실패한 rewind는 다시 실행하면 된다(control 파일을 마지막에 쓴다). A의 갈라진 WAL 세그먼트와 다른 timeline의 history 파일은 지우지 않고 남는다.
 - A가 정말 죽었는지는 운영자가 확인한다 (witness를 쓰면 fencing과 자동 전환이 이를 대신한다; 아래 절). 둘 다 운영 노드로 뜨면 같은 아카이브에서 timeline이 충돌한다.
 - 두 노드가 같은 아카이브에 쓰면(archive_mode = on, 같은 archive_dir, 대기 사본은 `--archive`로 생성) 승격 전의 백업으로 승격 뒤의 시점까지 복구할 수 있다: `restore`는 기본으로 최신 timeline을 따라가고, `--target-timeline 1`은 옛 timeline의 끝에서 멈춘다.
 - pg_stat_replication의 replay_lsn은 대기 사본이 메시지에 답할 때 갱신된다. 한가한 운영 노드에서는 다음 keepalive(wal_sender_timeout의 절반)까지 늦게 보인다.
@@ -267,7 +274,7 @@ replication_secret_file = 'repl.secret'   # witness의 secret_file과 같은 내
 - lease는 lease_time의 1/3마다 갱신한다. witness에 닿지 못하면 `could not renew the writer lease` 경고 뒤 lease가 만료되고, 그다음 쓰기에서 서버가 abort한다 (`FATAL: fenced before ...`). 다른 leader가 생겼다는 응답을 받으면 바로 abort한다 (`lost the writer lease`). witness가 하나뿐이라 witness 장애는 운영 노드 정지로 이어진다.
 - 자동 승격: 운영 노드가 죽거나 멈추면 lease_time + lease_margin 뒤, 운영 노드가 마지막 갱신에서 동기 상태라고 보고한 대기 사본 중 flush가 가장 앞선 것이 승격한다 (대기 사본 로그 `the witness orders this standby to lead epoch N`, 이후는 수동 승격과 같은 로그). 동기 상태였던 대기 사본이 없으면 승격하지 않고 witness가 경고만 남긴다. async 구성에서 자동 승격을 쓰려면 witness에 `failover_allow_data_loss = on` (마지막 커밋 일부를 잃을 수 있다).
 - 계획된 전환: 운영 노드를 정상 종료하면(`kill -TERM`) lease를 반납하고(`gave the writer lease up at the witness`), witness는 그 WAL 끝까지 받은 동기 대기 사본을 다음 heartbeat(1초)에서 승격한다. 그 뒤 옛 운영 노드를 `tidemark make-standby`로 되돌린다. **ha 모드에서는 동기 대기 사본이 붙은 운영 노드를 재시작해도 전환이 일어난다.** `tidemark promote`는 쓸 수 없다.
-- 죽었던 옛 운영 노드는 수동 전환 때와 같이 새 베이스 백업으로 대기 사본을 만든다.
+- 죽었던 옛 운영 노드는 수동 전환 때와 같이 `tidemark rewind`(아카이브가 없고 WAL이 지워졌으면 새 베이스 백업)로 대기 사본을 만든다.
 - sync 모드의 강등(대기 사본 없음)은 witness가 확인한 뒤에 커밋을 푼다. witness에 닿지 못하는 동안에는 풀리지 않는다.
 - witness를 재시작하면 lease_time + lease_margin 동안은 기존 leader의 갱신만 받고, leader가 다시 갱신할 때까지 동기 대기 사본 목록을 모른다(그동안 자동 승격 없음). 상태는 `witness.state`(epoch, leader)에 있다.
 - 한계: lease는 "검사 → 프로세스 정지 → 쓰기" 사이의 창을 막지 못한다 (tests/fencing.rs가 failpoint로 재현). 2단계에서는 노드마다 저장소가 따로라 피해가 없지만, 공유 스토리지에서는 스토리지 레벨 fencing이 필요하다. 아카이브와 베이스 백업 디렉토리 쓰기는 검사하지 않는다.

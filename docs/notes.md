@@ -24,6 +24,28 @@ DESIGN.md r36 (2026-12-17): [COPY], [TLS], [인증과 접속].
 
 Rewind (step 38) moved to DESIGN.md r38 [Rewind] (2026-12-18).
 
+### Rewind reads the target's removed WAL from the archive (step 38 unit 3)
+
+Decided by recommendation (2026-12-18), to move into DESIGN r38 [Rewind]
+when the user says so. It replaces "--archive로 읽기는 이후" there.
+
+- The archive given with `--archive` (or the target's existing standby
+  request's) is also where the rewind reads target WAL segments missing
+  from the data directory, for the common checkpoint lookup and the scan
+  from its redo point. Local segments come first; archived ones fill the
+  gaps only. Nothing is copied into the data directory (dry run stays
+  read-only); the standby restores them from the same archive, which the
+  control file's standby request names.
+  Why one flag: in the setups of SETUP.md both nodes archive into the
+  same directory and the standby restores from it. PG's `pg_rewind -c`
+  uses the target's restore_command instead; here the target's
+  tidemark.conf archive_dir is not read (it is the target's archive_mode
+  output, which may be absent or another cluster's).
+- Not covered: a source missing the fork segment is still refused (the
+  running source's `Hold` refuses before anything is read; making the
+  source side fall back to the archive would need the protocol to carry
+  "missing" instead of an error).
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

@@ -104,7 +104,8 @@ usage:
                    [--archive <dir>] [--dry-run]
                                             make a diverged cluster (a crashed old primary)
                                             a standby of the source by copying only the
-                                            changed pages (both servers stopped)
+                                            changed pages (the target stopped); --archive
+                                            also supplies the target's removed WAL
   tidemark witness -D <dir> [-c name=value]...  run the witness (writer lease, automatic failover;
                                             settings in <dir>/witness.conf)
   tidemark --version";

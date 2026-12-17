@@ -1,7 +1,8 @@
 //! The server with a real psql (libpq): SCRAM-SHA-256 login, simple and
 //! extended protocol, role management, SHOW TABLES/DESCRIBE, COPY FROM
-//! STDIN and TO STDOUT, cancel (Ctrl-C), and SCRAM-SHA-256-PLUS channel
-//! binding over TLS (needs a psql built with OpenSSL). Ignored by default:
+//! STDIN and TO STDOUT, cancel (Ctrl-C), ON_ERROR_ROLLBACK savepoints, and
+//! SCRAM-SHA-256-PLUS channel binding over TLS (needs a psql built with
+//! OpenSSL). Ignored by default:
 //! run with the path of a PostgreSQL 18 psql, e.g.
 //! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
@@ -342,4 +343,68 @@ fn psql_channel_binding() {
             );
         }
     }
+}
+
+/// psql's `ON_ERROR_ROLLBACK`: psql wraps each statement of a block in
+/// its own savepoint and rolls back to it after an error, so the failed
+/// statements leave the block usable and the rest commits. It reads the
+/// transaction status of each ReadyForQuery to decide.
+#[test]
+#[ignore = "needs TIDEMARK_PSQL"]
+fn psql_on_error_rollback() {
+    let psql = psql_path();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = dir.path().join("data");
+    initdb(&data);
+    let (server, port) = start_server(&data, &[]);
+    let script = "\\set ON_ERROR_ROLLBACK on
+CREATE TABLE acct (id int PRIMARY KEY, bal int CHECK (bal >= 0));
+BEGIN;
+INSERT INTO acct VALUES (1, 10);
+INSERT INTO acct VALUES (1, 20);
+UPDATE acct SET bal = bal + 5 WHERE id = 1;
+UPDATE acct SET bal = -1 WHERE id = 1;
+INSERT INTO acct VALUES (2, 30);
+SELECT 1 / 0;
+COMMIT;
+SELECT id, bal FROM acct ORDER BY id;
+\\set ON_ERROR_ROLLBACK off
+BEGIN;
+INSERT INTO acct VALUES (3, 40);
+INSERT INTO acct VALUES (3, 40);
+SELECT 1;
+COMMIT;
+SELECT count(*) FROM acct;
+";
+    let (out, err) = run_psql(&psql, &port, "alice", "al1ce-secret", "shop", script);
+    stop_server(server);
+    assert_eq!(
+        out,
+        [
+            "CREATE TABLE",
+            "BEGIN",
+            "INSERT 0 1",
+            "UPDATE 1",
+            "INSERT 0 1",
+            "COMMIT",
+            "1|15",
+            "2|30",
+            "BEGIN",
+            "INSERT 0 1",
+            "ROLLBACK",
+            "2"
+        ],
+        "stderr: {err}"
+    );
+    assert!(
+        err.contains("violates check constraint \"acct_bal_check\""),
+        "{err}"
+    );
+    assert!(err.contains("division by zero"), "{err}");
+    assert!(
+        err.contains(
+            "current transaction is aborted, commands ignored until end of transaction block"
+        ),
+        "{err}"
+    );
 }

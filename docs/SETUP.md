@@ -108,7 +108,7 @@ echo 'my-secret' > ~/pw
 - `statement_timeout`: `SET statement_timeout = '30s';` 또는 tidemark.conf의 `statement_timeout = 30s`(기본 0 = 없음). 문장마다 적용된다(한 메시지의 여러 문장도 각각). 테스트나 확인에는 `SELECT pg_sleep(5);`.
 - 종료는 Ctrl+C 또는 `kill -TERM <pid>` (세션에 57P01을 보내고 체크포인트 후 종료).
 - 아래 절들의 `tidemark_base_backup()`·`pg_switch_wal()`은 superuser만 부를 수 있고, 다른 호스트에서 붙는 psql은 기본 규칙(`all all scram-sha-256`)에 따라 비밀번호가 있는 사용자여야 한다.
-- 실제 psql로 서버를 확인하는 테스트 (SCRAM 로그인, 사용자 생성·권한, SHOW TABLES/DESCRIBE, Ctrl+C 취소, TLS 채널 바인딩 포함; 채널 바인딩 테스트는 OpenSSL로 빌드한 psql 필요): `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+- 실제 psql로 서버를 확인하는 테스트 (SCRAM 로그인, 사용자 생성·권한, SHOW TABLES/DESCRIBE, Ctrl+C 취소, ON_ERROR_ROLLBACK savepoint, TLS 채널 바인딩 포함; 채널 바인딩 테스트는 OpenSSL로 빌드한 psql 필요): `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
 ## WAL 아카이브, 베이스 백업, 시점 복구 (DESIGN r16, r17)
 

@@ -1298,6 +1298,25 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     wait_reader_caught_up(&mut c);
     assert_eq!(rc.one("SELECT v FROM t WHERE id = 599"), "kept");
     assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
+    // ROLLBACK TO on the writer: the reader replays the UNDO records into
+    // pages it has cached (it read them while the changes were in
+    // progress) and sees only what the transaction kept.
+    c.query("BEGIN");
+    c.query("UPDATE t SET v = 'before savepoint' WHERE id = 598");
+    c.query("SAVEPOINT s");
+    c.query("UPDATE t SET v = 'undone' WHERE id = 598");
+    insert(&mut c, 3000..3005);
+    c.query("DELETE FROM t WHERE id = 597");
+    wait_reader_caught_up(&mut c);
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
+    assert_eq!(rc.one("SELECT v FROM t WHERE id = 598"), "row 598");
+    c.query("ROLLBACK TO SAVEPOINT s");
+    c.query("COMMIT");
+    wait_reader_caught_up(&mut c);
+    assert_eq!(rc.one("SELECT v FROM t WHERE id = 598"), "before savepoint");
+    assert_eq!(rc.one("SELECT v FROM t WHERE id = 597"), "row 597");
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
+    assert_eq!(rc.one("SELECT count(*) FROM t WHERE id >= 3000"), "0");
     rc.send(F::Query(Query::new("DELETE FROM t".into())));
     let (code, msg) = rc.until_ready().unwrap_err();
     assert_eq!(code, "25006");

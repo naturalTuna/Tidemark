@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-17 (37번 savepoint 단위 2: SQL 명령과 세션의 실패 블록 유지, DESIGN r37)
+마지막 갱신: 2026-12-17 (37번 savepoint 완료: 단위 3 psql ON_ERROR_ROLLBACK과 reader 재생 확인, DESIGN r37)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 2/4 (35번 COPY, 36번 SSL/TLS 완료; 37번 savepoint 진행 중, 단위 2/3) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 3/4 (35번 COPY, 36번 SSL/TLS, 37번 savepoint 완료; pg_rewind 남음) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -101,10 +101,12 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    같은 날 `cargo test --lib`을 taskset 없이(4 vCPU) 돌렸을 때 `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future`가 2회 실패(attach.rs:451, reader heap 스캔 중 읽기 오류; 한 번은 단독 실행에서 24.6초 뒤). 메시지는 저장하지 못함(실수로 출력을 남기지 않음). 이후 단독 4 vCPU 1회, 2 vCPU 40회 모두 통과. TLS와 무관한 코드: 보류 목록에 추가.
    한계: RSA-PSS 키 미지원(기동 실패), 복제·witness 포트는 평문(HMAC 인증만), 인증서 재적재 없음(재시작 필요), 클라이언트 인증서 인증(clientcert, cert 방식) 없음, PG 17 direct TLS(sslnegotiation=direct) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡음: 평문 startup과 같은 한계).
 
-13. (진행 중, 2026-12-17) 37번 SAVEPOINT / RELEASE / ROLLBACK TO. 설계는 DESIGN r37 [Savepoint](사용자 지시로 추천안 B: 하위 트랜잭션 xid 없이 보상 undo, r7의 "SAVEPOINT 범위 밖"을 변경). 단위 순서: 1 txn + heap, 2 sql/session(세 명령, FailedInBlock, 오류 코드, sqllogictest), 3 psql ON_ERROR_ROLLBACK·reader 재생 확인과 문서.
+13. (완료, 2026-12-17) 37번 SAVEPOINT / RELEASE / ROLLBACK TO. 설계는 DESIGN r37 [Savepoint](사용자 지시로 추천안 B: 하위 트랜잭션 xid 없이 보상 undo, r7의 "SAVEPOINT 범위 밖"을 변경). 단위 순서: 1 txn + heap, 2 sql/session(세 명령, FailedInBlock, 오류 코드, sqllogictest), 3 psql ON_ERROR_ROLLBACK·reader 재생 확인과 문서.
    단위 1(완료): `txn::Transaction`에 savepoint 스택과 undo 목록(`UndoEntry { rel, blk, slot, kind: Inserted|Deleted }`, savepoint가 있을 때만 기록), `savepoint`/`release_savepoint`/`rollback_to_savepoint`(되돌린 범위의 relation 파일은 결과와 관계없이 삭제(`drop_always`), 되돌린 DROP은 유지, 통계는 abort처럼 반영, 카탈로그 변경이 있었으면 캐시 세대 증가), 오류 `NoSavepoint`. heap: `insert_for`(writer와 카탈로그 `insert_row_checked`가 사용), `update_mvcc`·`delete_mvcc`가 성공 시 기록, `HeapFile::undo`와 WAL `UNDO` 레코드(info 7, 페이지마다 (slot, kill|revive)), `tuple::kill_inserter`(xmin = INVALID + XMIN_INVALID)·`clear_deleter`(xmax 해제, ctid 자기 자신, HOT_UPDATED 해제). `access::undo::rollback_to_savepoint`가 페이지별로 묶어 적용. 되돌린 HOT 버전은 기존 prune 규칙(어느 체인도 닿지 않는 dead heap-only)으로 바로 회수된다. 테스트: heap mvcc 4개(삽입·비HOT·HOT 갱신·삭제 되돌리기와 prune·크래시 뒤 redo, 중첩·같은 이름·RELEASE, 되돌린 삽입의 unique 검사 무시와 진행 중 크래시, 통계·카탈로그 세대), recovery 1개(파일 삭제 목록).
    단위 2(완료): sql/session. `Utility::Savepoint/Release/RollbackTo`(이름은 식별자처럼 접힘), 태그 SAVEPOINT·RELEASE·ROLLBACK. 세션 상태 `Failed(Option<Box<Transaction>>)`: 블록 안 오류 때 savepoint가 있으면 트랜잭션을 들고 실패 상태가 된다(reader의 복구 충돌이면 savepoint가 있어도 abort: 스냅샷 충돌은 ROLLBACK TO로 풀리지 않음). 실패 상태에서 ROLLBACK TO는 되돌리고 블록을 되살린다, 없는 이름은 3B001(실패 유지), 그 밖은 25P02. 블록 밖·묵시적 트랜잭션은 25P01(묵시적 트랜잭션은 롤백). 정상 블록에서 없는 이름은 3B001로 블록 실패. 되돌리기 실패는 트랜잭션 abort. 테스트 `sql::savepoint_tests` 6개, `tests/slt/savepoint.slt`(PG 18로 결과 확인). 확인한 동작 차이: 되돌린 행 버전은 xmax가 지워져 새로 오는 갱신이 바로 진행된다(PG의 subxact abort와 같은 결과, InnoDB와 다름); 되돌린 DROP의 AccessExclusive 같은 테이블 lock은 트랜잭션 끝까지 유지(PG는 해제).
-   남은 단위: 3 psql ON_ERROR_ROLLBACK·reader 재생 확인과 문서(DESIGN r7 [트랜잭션] 줄과 PROGRESS 한계 "savepoint 없음" 정리).
+   단위 3(완료): 실제 클라이언트와 복제 경로 확인. tests/psql.rs `psql_on_error_rollback`(ignored, TIDEMARK_PSQL): psql 18의 `ON_ERROR_ROLLBACK on`이 문장마다 숨은 savepoint를 두고 오류 뒤 되돌려 블록의 나머지가 커밋됨(unique·CHECK·0 나누기 오류), `off`이면 25P02 뒤 COMMIT이 ROLLBACK. tests/standby.rs `a_reader_node_follows_the_writer_on_its_directory`에 writer의 ROLLBACK TO 시나리오 추가: reader가 진행 중에 읽어 캐시한 페이지에 UNDO 레코드를 재생하고 커밋 뒤 남긴 변경만 보임(UNDO를 건너뛰면 되돌린 버전이 보이는 경우). 대기 사본은 크래시 복구와 같은 redo 함수(단위 1의 크래시 테스트). DESIGN r37은 단위 1 전에 반영됨.
+   한계(DESIGN r37): ROLLBACK TO 비용이 되돌릴 변경 수에 비례(PG는 O(1)), savepoint 이후 얻은 lock은 최상위 트랜잭션 끝까지 유지(PG·Oracle은 해제, 되돌린 행을 기다리던 세션도 그때 깨어남), undo 목록 상한 없음(항목당 약 24바이트), 되돌린 버전의 인덱스 항목은 vacuum까지 남음.
+   다음 추천: 테스트 `free_port()`의 ephemeral 포트 경쟁 수정(원인 미확인 표 4번, 작고 완료 조건의 신뢰가 걸림), 이어서 마지막 후보 pg_rewind.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -124,7 +126,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, INTERSECT/EXCEPT, 윈도 함수, LATERAL 없음.
 - information_schema/pg_catalog 없음(psql `\d`, GUI 도구, pg_dump 불가).
 - GRANT(테이블 권한), SASLprep, VALID UNTIL, 접속 수 제한, pg_terminate_backend, idle_in_transaction_session_timeout 없음.
-- savepoint 없음, 설정 reload(SIGHUP) 없음.
+- 설정 reload(SIGHUP) 없음. (savepoint는 37번에서 해소)
 
 빌드·배포(사용자 지적, 2026-12-16):
 - x86_64만(aarch64 타깃 없음), rpm/deb 패키지 없음, sd_notify(Type=notify) 없음, musl 정적 빌드는 동시 조회에서 최대 5배 느림(할당기 교체 후보), 컨테이너 이미지 없음, CI 없음.
@@ -437,7 +439,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - CLOG 잘라내기 없음.
 - (30번에서 해소) 카탈로그 캐시: writer에 공유 캐시(r34). reader 노드에는 아직 없어 조회마다 카탈로그를 읽는다. 캐시 미스 때 인덱스의 sys_index 행 찾기는 sys_index 스캔.
 - 크래시 당시 진행 중이던 CREATE의 파일은 고아로 남는다 (PG와 같은 한계).
-- unique 오류 후 트랜잭션은 반드시 abort해야 한다 (넣은 heap 행이 남음). savepoint 없음.
+- unique 오류 후 트랜잭션은 abort해야 한다 (넣은 heap 행이 남음). (37번에서 완화) savepoint가 있으면 ROLLBACK TO로 되돌리고 블록을 이어 간다.
 - (9단계에서 해소) SQL DDL.
 - SQL 미지원: 서브쿼리, CTE, 윈도 함수, UNION, RIGHT/FULL JOIN, USING/NATURAL, RETURNING, EXPLAIN.
 - 제약: ALTER TABLE ADD/DROP CONSTRAINT 없음 (r12). CHECK/DEFAULT는 문장마다 텍스트를 다시 파싱·바인딩한다 (캐시 없음). 이름 길이 63바이트 절단 없음. UNIQUE NULLS NOT DISTINCT 미지원.

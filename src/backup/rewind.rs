@@ -38,6 +38,7 @@ use thiserror::Error;
 use crate::storage::backend::{FenceToken, FileKey, FixedFence, RelFileId, StorageBackend};
 use crate::storage::page::{Lsn, PAGE_SIZE};
 use crate::storage::{AlignedBuf, StorageError};
+use crate::txn::Xid;
 use crate::wal::control::{DbState, RecoveryRequest, RecoveryTarget};
 use crate::wal::record::RmgrId;
 use crate::wal::recovery::{checkpoint_redo, is_checkpoint, rel_from_main};
@@ -96,6 +97,18 @@ pub enum RewindError {
     #[error("the source's checkpoint record at {0} could not be read")]
     BadSourceCheckpoint(Lsn),
 
+    #[error("WAL segment size differs: the source's is {source_size}, the target's {target}")]
+    SegmentSize { source_size: u64, target: u64 },
+
+    #[error("the source moved from timeline {before} to {after} during the rewind: run it again")]
+    SourceChanged { before: u32, after: u32 },
+
+    #[error("source {addr}: {source}")]
+    Remote {
+        addr: String,
+        source: crate::replication::protocol::ProtoError,
+    },
+
     #[error(transparent)]
     Storage(#[from] StorageError),
 
@@ -105,13 +118,28 @@ pub enum RewindError {
 
 pub type Result<T> = std::result::Result<T, RewindError>;
 
+/// What a rewind needs to know about the source cluster.
+#[derive(Debug, Clone)]
+pub struct SourceInfo {
+    pub timeline: u32,
+    /// The history of `timeline`.
+    pub history: TimelineHistory,
+    /// Lower bounds the target starts from (replay raises them).
+    pub next_xid: Xid,
+    pub next_oid: u32,
+}
+
 /// Where a rewind reads the source cluster from.
 pub trait Source {
-    /// The source's control file.
-    fn control(&mut self) -> Result<ControlData>;
+    /// The source's timeline, history and counters.
+    fn info(&mut self) -> Result<SourceInfo>;
 
-    /// The history of `timeline` as the source has it.
-    fn history(&mut self, timeline: u32) -> Result<TimelineHistory>;
+    /// Keeps the source's WAL from `from` on until the rewind ends (a
+    /// running source's checkpoints would remove it). Called once the
+    /// fork point is known, before anything else is read.
+    fn hold(&mut self, _from: Lsn) -> Result<()> {
+        Ok(())
+    }
 
     /// The source's relation files and their lengths in bytes.
     fn relations(&mut self) -> Result<Vec<(RelFileId, u64)>>;
@@ -122,8 +150,9 @@ pub trait Source {
     fn read_relation(&mut self, rel: RelFileId, off: u64, buf: &mut [u8]) -> Result<usize>;
 
     /// Reads WAL segment `segno` of `timeline` into `buf` (the segment
-    /// size). Returns false if the source does not have it.
-    fn read_wal(&mut self, timeline: u32, segno: u64, buf: &mut [u8]) -> Result<bool>;
+    /// size), with nothing past `end`. Returns false if the source does
+    /// not have it.
+    fn read_wal(&mut self, timeline: u32, segno: u64, end: Lsn, buf: &mut [u8]) -> Result<bool>;
 
     /// The source's WAL position once everything has been read: the
     /// copy is consistent only after replaying up to it.
@@ -149,12 +178,13 @@ impl LocalSource {
 }
 
 impl Source for LocalSource {
-    fn control(&mut self) -> Result<ControlData> {
-        Ok(self.data.clone())
-    }
-
-    fn history(&mut self, timeline: u32) -> Result<TimelineHistory> {
-        Ok(crate::wal::timeline::read(self.backend.as_ref(), timeline)?)
+    fn info(&mut self) -> Result<SourceInfo> {
+        Ok(SourceInfo {
+            timeline: self.data.timeline,
+            history: crate::wal::timeline::read(self.backend.as_ref(), self.data.timeline)?,
+            next_xid: self.data.next_xid,
+            next_oid: self.data.next_oid,
+        })
     }
 
     fn relations(&mut self) -> Result<Vec<(RelFileId, u64)>> {
@@ -181,7 +211,8 @@ impl Source for LocalSource {
         Ok(n)
     }
 
-    fn read_wal(&mut self, timeline: u32, segno: u64, buf: &mut [u8]) -> Result<bool> {
+    /// A stopped cluster's WAL ends at `end`: the segment is copied whole.
+    fn read_wal(&mut self, timeline: u32, segno: u64, _end: Lsn, buf: &mut [u8]) -> Result<bool> {
         match self
             .backend
             .read_at(FileKey::Wal { timeline, segno }, 0, buf)
@@ -194,7 +225,7 @@ impl Source for LocalSource {
 
     /// A cleanly shut down cluster's WAL ends with its shutdown checkpoint.
     fn end(&mut self) -> Result<Lsn> {
-        let history = self.history(self.data.timeline)?;
+        let history = crate::wal::timeline::read(self.backend.as_ref(), self.data.timeline)?;
         let cfg = WalConfig {
             timeline: self.data.timeline,
             ..self.cfg
@@ -273,8 +304,8 @@ pub fn rewind(
         Some(_) => return Err(RewindError::RecoveryPending),
         None => opts.archive.clone(),
     };
-    let sdata = source.control()?;
-    let shist = source.history(sdata.timeline)?;
+    let sdata = source.info()?;
+    let shist = sdata.history.clone();
     let thist = crate::wal::timeline::read(target.as_ref(), tdata.timeline)?;
     let (common_timeline, fork) =
         divergence(&thist, &shist).ok_or(RewindError::NoCommonTimeline {
@@ -325,6 +356,7 @@ pub fn rewind(
     }
     report.rewound = true;
 
+    source.hold(fork)?;
     let plan = plan_files(target.as_ref(), source.relations()?, &scan)?;
     for (_, action) in &plan {
         match action {
@@ -387,7 +419,7 @@ pub fn rewind(
     let mut segbuf = AlignedBuf::new(seg as usize)?;
     for segno in fork.0 / seg..=last {
         let timeline = shist.timeline_of_segment(segno, seg);
-        if !source.read_wal(timeline, segno, &mut segbuf)? {
+        if !source.read_wal(timeline, segno, end, &mut segbuf)? {
             return Err(RewindError::SourceWalMissing(FileKey::wal_name(
                 timeline, segno,
             )));
@@ -567,6 +599,9 @@ fn empty_file(backend: &dyn StorageBackend, key: FileKey) -> Result<()> {
     }
     Ok(())
 }
+
+mod remote;
+pub use remote::RemoteSource;
 
 #[cfg(test)]
 mod tests;

@@ -142,6 +142,44 @@ pub enum Msg {
         sync: Vec<String>,
         flushed: Lsn,
     },
+
+    // Rewind sessions (DESIGN r38): a rewinding node reads the source.
+    /// Rewinding node → source, instead of `Start`: open a rewind session.
+    Rewind { name: String },
+    /// Source → rewinding node, first: what the source is.
+    RewindInfo {
+        timeline: u32,
+        segment_size: u64,
+        next_xid: Xid,
+        next_oid: u32,
+        /// The history file of `timeline` (empty on timeline 1).
+        history: String,
+    },
+    /// Rewinding node → source: one request of the session.
+    RewindReq(RewindReq),
+    /// Source → rewinding node: the relation files and their lengths.
+    RewindRels(Vec<(u32, u64)>),
+    /// Source → rewinding node: bytes read (`found`: false if the file or
+    /// WAL segment is gone).
+    RewindData { found: bool, data: Vec<u8> },
+    /// Source → rewinding node: a WAL position (answers `Hold` with the
+    /// flushed position, `End` with the end).
+    RewindPos { lsn: Lsn },
+}
+
+/// A request of a rewind session; each gets one answer (or `Error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindReq {
+    /// Keep the WAL from `from` on until the session ends.
+    Hold { from: Lsn },
+    /// List the relation files.
+    Relations,
+    /// Up to `len` bytes of relation file `rel` at `off`.
+    ReadRel { rel: u32, off: u64, len: u32 },
+    /// Up to `len` flushed WAL bytes from `from`, within one segment.
+    ReadWal { from: Lsn, len: u32 },
+    /// Flush the WAL and tell its end.
+    End,
 }
 
 impl Msg {
@@ -163,6 +201,12 @@ impl Msg {
             Msg::Beat { .. } => b'B',
             Msg::Promote { .. } => b'P',
             Msg::Resign { .. } => b'G',
+            Msg::Rewind { .. } => b'X',
+            Msg::RewindInfo { .. } => b'I',
+            Msg::RewindReq(_) => b'Q',
+            Msg::RewindRels(_) => b'J',
+            Msg::RewindData { .. } => b'Y',
+            Msg::RewindPos { .. } => b'Z',
         }
     }
 
@@ -254,6 +298,50 @@ impl Msg {
                 p.push(u8::from(*reader));
                 p.extend_from_slice(name.as_bytes());
             }
+            Msg::Rewind { name } => p.extend_from_slice(name.as_bytes()),
+            Msg::RewindInfo {
+                timeline,
+                segment_size,
+                next_xid,
+                next_oid,
+                history,
+            } => {
+                p.extend_from_slice(&timeline.to_be_bytes());
+                p.extend_from_slice(&segment_size.to_be_bytes());
+                p.extend_from_slice(&next_xid.0.to_be_bytes());
+                p.extend_from_slice(&next_oid.to_be_bytes());
+                p.extend_from_slice(history.as_bytes());
+            }
+            Msg::RewindReq(r) => match *r {
+                RewindReq::Hold { from } => {
+                    p.push(0);
+                    p.extend_from_slice(&from.0.to_be_bytes());
+                }
+                RewindReq::Relations => p.push(1),
+                RewindReq::ReadRel { rel, off, len } => {
+                    p.push(2);
+                    p.extend_from_slice(&rel.to_be_bytes());
+                    p.extend_from_slice(&off.to_be_bytes());
+                    p.extend_from_slice(&len.to_be_bytes());
+                }
+                RewindReq::ReadWal { from, len } => {
+                    p.push(3);
+                    p.extend_from_slice(&from.0.to_be_bytes());
+                    p.extend_from_slice(&len.to_be_bytes());
+                }
+                RewindReq::End => p.push(4),
+            },
+            Msg::RewindRels(rels) => {
+                for (rel, len) in rels {
+                    p.extend_from_slice(&rel.to_be_bytes());
+                    p.extend_from_slice(&len.to_be_bytes());
+                }
+            }
+            Msg::RewindData { found, data } => {
+                p.push(u8::from(*found));
+                p.extend_from_slice(data);
+            }
+            Msg::RewindPos { lsn } => p.extend_from_slice(&lsn.0.to_be_bytes()),
         }
         p
     }
@@ -333,6 +421,45 @@ impl Msg {
                 epoch: c.u64()?,
                 time_ms: c.u64()?,
             },
+            b'X' => Msg::Rewind {
+                name: c.rest_str()?,
+            },
+            b'I' => Msg::RewindInfo {
+                timeline: c.u32()?,
+                segment_size: c.u64()?,
+                next_xid: Xid(c.u64()?),
+                next_oid: c.u32()?,
+                history: c.rest_str()?,
+            },
+            b'Q' => Msg::RewindReq(match u8::from_be_bytes(c.array()?) {
+                0 => RewindReq::Hold {
+                    from: Lsn(c.u64()?),
+                },
+                1 => RewindReq::Relations,
+                2 => RewindReq::ReadRel {
+                    rel: c.u32()?,
+                    off: c.u64()?,
+                    len: c.u32()?,
+                },
+                3 => RewindReq::ReadWal {
+                    from: Lsn(c.u64()?),
+                    len: c.u32()?,
+                },
+                4 => RewindReq::End,
+                _ => return Err(ProtoError::Malformed("unknown rewind request")),
+            }),
+            b'J' => {
+                let mut rels = Vec::new();
+                while !c.0.is_empty() {
+                    rels.push((c.u32()?, c.u64()?));
+                }
+                Msg::RewindRels(rels)
+            }
+            b'Y' => Msg::RewindData {
+                found: u8::from_be_bytes(c.array()?) != 0,
+                data: c.rest().to_vec(),
+            },
+            b'Z' => Msg::RewindPos { lsn: Lsn(c.u64()?) },
             _ => return Err(ProtoError::Malformed("unknown tag")),
         };
         if !c.0.is_empty() {
@@ -533,6 +660,41 @@ mod tests {
                 epoch: 4,
                 time_ms: 10_000,
             },
+            Msg::Rewind {
+                name: "old-primary".into(),
+            },
+            Msg::RewindInfo {
+                timeline: 2,
+                segment_size: 16 << 20,
+                next_xid: Xid(900),
+                next_oid: 16_500,
+                history: "1\t0/18000\tpromoted\n".into(),
+            },
+            Msg::RewindReq(RewindReq::Hold {
+                from: Lsn(0x1_0000),
+            }),
+            Msg::RewindReq(RewindReq::Relations),
+            Msg::RewindReq(RewindReq::ReadRel {
+                rel: 16_384,
+                off: 8192 * 3,
+                len: 8192 * 32,
+            }),
+            Msg::RewindReq(RewindReq::ReadWal {
+                from: Lsn(0x2_0000),
+                len: 1 << 20,
+            }),
+            Msg::RewindReq(RewindReq::End),
+            Msg::RewindRels(vec![(1, 8192), (16_384, 0)]),
+            Msg::RewindRels(Vec::new()),
+            Msg::RewindData {
+                found: true,
+                data: vec![7; 100],
+            },
+            Msg::RewindData {
+                found: false,
+                data: Vec::new(),
+            },
+            Msg::RewindPos { lsn: Lsn(0x3_0000) },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -566,6 +728,8 @@ mod tests {
                 &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, b'a', 0, 2, 0, 1, b'b'],
             ),
             frame(b'L', &[0; 15]),
+            frame(b'Q', &[9]),
+            frame(b'J', &[0; 11]),
         ] {
             assert!(
                 matches!(read_msg(&mut &f[..]), Err(ProtoError::Malformed(_))),

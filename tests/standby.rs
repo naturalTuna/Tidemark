@@ -920,6 +920,17 @@ fn a_standby_is_promoted_after_the_primary_is_killed() {
 /// gone.
 #[test]
 fn a_killed_old_primary_is_rewound_into_a_standby() {
+    killed_old_primary_rewound(false);
+}
+
+/// The same, reading the new primary over its replication port while it
+/// runs and takes writes during the rewind.
+#[test]
+fn a_killed_old_primary_is_rewound_from_the_running_new_primary() {
+    killed_old_primary_rewound(true);
+}
+
+fn killed_old_primary_rewound(network: bool) {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = |n: &str| t.path().join(n);
     let (a, bk, b) = (dir("a"), dir("bk"), dir("b"));
@@ -972,18 +983,52 @@ fn a_killed_old_primary_is_rewound_into_a_standby() {
     cb.query("CREATE TABLE b_only (x int)");
     cb.query("INSERT INTO b_only VALUES (2)");
     drop(cb);
-    nb.stop();
+    let source_address = format!("127.0.0.1:{brepl}");
+    let source: Vec<&str> = if network {
+        vec![
+            "--source-address",
+            &source_address,
+            "--secret-file",
+            p(&secret),
+        ]
+    } else {
+        vec!["--source-dir", p(&b)]
+    };
+    let running = if network {
+        Some(nb)
+    } else {
+        nb.stop();
+        None
+    };
+    let rewind = |extra: &[&str]| {
+        let mut args = vec!["rewind", "-D", p(&a)];
+        args.extend(&source);
+        args.extend(extra);
+        tidemark(&args)
+    };
 
     // The killed primary is no standby yet: make-standby refuses it.
     assert!(!tidemark(&["make-standby", "-D", p(&a)]).status.success());
-    let o = tidemark(&["rewind", "-D", p(&a), "--source-dir", p(&b), "--dry-run"]);
+    let o = rewind(&["--dry-run"]);
     assert!(o.status.success(), "{o:?}");
     assert!(
         String::from_utf8_lossy(&o.stdout).contains("dry run"),
         "{o:?}"
     );
     assert_eq!(control(&a).1.recovery, None);
-    let o = tidemark(&["rewind", "-D", p(&a), "--source-dir", p(&b)]);
+    // A running source goes on taking writes during the rewind.
+    let writer = running.as_ref().map(|nb| {
+        let mut cb = nb.client();
+        std::thread::spawn(move || {
+            for i in 300..400 {
+                insert(&mut cb, i..i + 1);
+            }
+        })
+    });
+    let o = rewind(&[]);
+    if let Some(w) = writer {
+        w.join().unwrap();
+    }
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -994,12 +1039,14 @@ fn a_killed_old_primary_is_rewound_into_a_standby() {
     assert_eq!(d.timeline, 2);
     assert_eq!(d.recovery.map(|r| r.target), Some(RecoveryTarget::Standby));
 
-    let nb = Server::spawn(&b, bport, &bopts);
+    let nb = running.unwrap_or_else(|| Server::spawn(&b, bport, &bopts));
     let mut na = Server::spawn(&a, aport, &aopts);
     na.wait_log("consistent recovery state reached");
     na.wait_log("WAL receiver streaming from");
     let mut cb = nb.client();
-    insert(&mut cb, 300..400);
+    if !network {
+        insert(&mut cb, 300..400);
+    }
     wait_caught_up(&mut cb);
     drop(cb);
     let log = nb.stop();

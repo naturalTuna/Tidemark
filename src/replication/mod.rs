@@ -5,4 +5,5 @@ pub mod attach;
 pub mod auth;
 pub mod protocol;
 pub mod receiver;
+pub mod rewind;
 pub mod sender;

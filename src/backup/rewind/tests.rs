@@ -337,3 +337,89 @@ fn page_runs() {
         [(0, CHUNK_PAGES as u64), (CHUNK_PAGES as u64, 3)]
     );
 }
+
+const SECRET: &[u8] = b"0123456789abcdef";
+
+/// The replication port of a running engine.
+fn serve(e: &Arc<Engine>) -> crate::replication::sender::WalSenders {
+    crate::replication::sender::WalSenders::start(
+        e,
+        crate::replication::sender::SenderConfig {
+            addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            secret: SECRET.to_vec(),
+            max_senders: 2,
+            allowed: Vec::new(),
+            timeout: std::time::Duration::from_secs(10),
+            keepalive: std::time::Duration::from_millis(100),
+        },
+    )
+    .unwrap()
+}
+
+/// A running new primary is read over its replication port: pages still
+/// only in its buffer pool come from its WAL, and what it writes after
+/// the copy is not part of the rewound node.
+#[test]
+fn a_running_new_primary_is_the_source_over_its_replication_port() {
+    let cfg = seg_cfg(BIG_SEG);
+    let (old, new, fork) = diverged(true, cfg);
+    let n = Arc::new(start_cfg(&new, 16, cfg));
+    insert(&n, HEAP, 3000..3100);
+    n.wal().flush_all();
+    let ws = serve(&n);
+    let addr = ws.local_addrs()[0].to_string();
+    assert!(matches!(
+        RemoteSource::connect(&addr, b"not-the-shared-secret".to_vec(), "old", cfg),
+        Err(RewindError::Remote { .. })
+    ));
+    assert!(matches!(
+        RemoteSource::connect(&addr, SECRET.to_vec(), "old", seg_cfg(SEG)),
+        Err(RewindError::SegmentSize { .. })
+    ));
+
+    let want: Vec<Vec<i64>> = [HEAP, BOTH, NEW_ONLY].map(|r| ids(&n, r)).into();
+    let mut src = RemoteSource::connect(&addr, SECRET.to_vec(), "old", cfg).unwrap();
+    let r = rewind(old.clone(), &mut src, cfg, &Options::default()).unwrap();
+    assert!(r.rewound);
+    assert_eq!((r.common_timeline, r.fork, r.source_timeline), (1, fork, 2));
+    assert_eq!((r.files_removed, r.files_copied), (1, 2), "{r:?}");
+    insert(&n, HEAP, 4000..4010);
+    n.wal().flush_all();
+    drop(src);
+    ws.stop();
+    n.shutdown().unwrap();
+    drop(n);
+
+    let o = finish(&old, cfg);
+    for (rel, want) in [HEAP, BOTH, NEW_ONLY].into_iter().zip(want) {
+        assert_eq!(ids(&o, rel), want, "relation {}", rel.0);
+    }
+    assert!(ids(&o, HEAP).contains(&3099) && !ids(&o, HEAP).contains(&4000));
+    assert!(old.file_len(FileKey::Relation(OLD_ONLY)).is_err());
+    o.shutdown().unwrap();
+}
+
+/// A running source whose checkpoint removed the WAL segment of the fork
+/// point is refused before anything is copied.
+#[test]
+fn a_source_without_the_fork_segment_is_refused() {
+    let (old, new, _) = diverged(true, cfg());
+    let n = Arc::new(start(&new, 16));
+    insert(&n, HEAP, 3000..3400);
+    n.checkpoint().unwrap();
+    let ws = serve(&n);
+    let addr = ws.local_addrs()[0].to_string();
+    let control = ControlFile::read(old.as_ref()).unwrap();
+    let files = old.list().unwrap();
+    let mut src = RemoteSource::connect(&addr, SECRET.to_vec(), "old", cfg()).unwrap();
+    match rewind(old.clone(), &mut src, cfg(), &Options::default()) {
+        Err(e @ RewindError::Remote { .. }) => {
+            assert!(e.to_string().contains("already been removed"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ControlFile::read(old.as_ref()).unwrap(), control);
+    assert_eq!(old.list().unwrap(), files);
+    drop(src);
+    ws.stop();
+}

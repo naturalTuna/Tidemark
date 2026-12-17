@@ -446,6 +446,19 @@ fn serve(shared: &Arc<Shared>, id: u64, mut stream: TcpStream) -> Result<(), Sen
             stream.set_read_timeout(None)?;
             return serve_reader(shared, id, &peer, stream, timeline, needed, name);
         }
+        Msg::Rewind { name } => {
+            *peer.name.lock() = name.clone();
+            log(
+                "LOG",
+                None,
+                &format!(
+                    "rewind of \"{name}\" at {} reading from this server",
+                    peer.peer
+                ),
+            );
+            return super::rewind::serve(&shared.engine, id, &mut stream, shared.cfg.timeout)
+                .map_err(|e| SendError::Refused(e.to_string()));
+        }
         Msg::Start {
             timeline,
             lsn,

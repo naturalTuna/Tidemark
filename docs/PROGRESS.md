@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-18 (38번 rewind 단위 1: 로컬 소스 rewind, DESIGN r38)
+마지막 갱신: 2026-12-18 (38번 rewind 단위 2: 네트워크 소스 rewind, DESIGN r38)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 3/4 (35번 COPY, 36번 SSL/TLS, 37번 savepoint 완료; 38번 rewind 진행 중, 단위 1/3) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 3/4 (35번 COPY, 36번 SSL/TLS, 37번 savepoint 완료; 38번 rewind 진행 중, 단위 2/3) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -114,6 +114,8 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 15. (진행 중, 2026-12-18) 38번 rewind(PG pg_rewind). 설계는 DESIGN r38 [Rewind](추천대로 정함, 2026-12-18 사용자 지시로 docs/notes.md에서 이동). 단위 순서: 1 핵심 + 로컬 소스(정상 종료한 데이터 디렉터리), 2 네트워크 소스(복제 포트, 실행 중인 새 운영 노드), 3 SETUP.md·한계 정리(필요하면 --archive로 지워진 대상 WAL 읽기).
    단위 1(완료): `backup::rewind`. 분기점은 두 history가 공유하는 가장 새 timeline에서 먼저 떠난 지점. 공통 체크포인트는 대상 control 파일의 체크포인트(분기점 뒤면 prev_lsn으로 거슬러 감, `RecordFetcher::fetch_decoded`), 대상 WAL을 그 **redo 지점**부터 끝까지 읽어 블록 참조와 Smgr CREATE를 모은다(PG는 체크포인트 레코드부터: redo~분기점 사이에 바뀐 뒤 hint만 바뀐 페이지까지 덮으려고). 파일: 대상에만 있으면 삭제, 소스에만 있거나 읽은 WAL에서 만들어졌으면 통째 복사(relfile id 재사용 대비), 그 밖은 읽은 블록 중 소스에 있는 것 + 소스 꼬리 복사, 대상이 길면 truncate. 설정·access·비밀·키 파일은 건드리지 않는다(PG는 설정까지 덮어씀). 소스 WAL은 분기 세그먼트부터 소스 끝까지와 history 파일을 복사, 대상의 갈라진 세그먼트는 남긴다(history대로 읽으면 열리지 않고, control 파일을 마지막에 쓰므로 중간 실패 뒤 다시 실행 가능). control 파일: 소스 timeline, 공통 체크포인트, 소스 next_xid/next_oid, backup_end = 소스 끝, Standby 요청, epoch 유지. 크래시한 대상도 복구 없이 받는다(WAL-before-data로 디스크에 쓰인 페이지는 모두 flush된 WAL에 있음; PG 13+는 single-user 복구를 먼저 돌림). 대상 WAL이 분기점에서 끝나면 복사 없이 Standby 요청만. CLI `tidemark rewind -D <dir> --source-dir <dir> [--archive <dir>] [--dry-run]`. 테스트: `backup::rewind::tests` 8개(크래시·정상 종료한 옛 운영 노드가 페이지 단위로 새 운영 노드와 같아짐 — Patch 복사를 끄면 실패하는 것을 확인, 대상 WAL이 지워졌으면 아무것도 바꾸지 않고 거절, dry run, 같은 timeline의 뒤처진 대상·앞선 대상, 실행 중 소스 거절, history 분기 계산, 페이지 묶기), tests/standby.rs `a_killed_old_primary_is_rewound_into_a_standby`(B 승격 뒤에도 A가 쓰고 kill -9 → rewind → A가 B의 대기 사본으로 따라가고, 승격하면 A의 분기 쓰기(행·UPDATE·테이블)는 없고 B의 것은 있음). 전체 `cargo test`(vCPU 0,1, -j 2) 통과.
    발견한 한계: 옛 운영 노드가 분기 뒤 체크포인트(정상 종료 포함)를 하면 공통 체크포인트의 WAL이 지워져 rewind가 거절된다(PG도 같아 -c restore_command가 필요; 여기는 wal_keep_size류 보존이 없어 더 자주 생김 → 단위 3의 --archive 후보). 대상 서버가 실행 중인지 확인할 방법이 없다(데이터 디렉터리 잠금 없음). 로컬 소스는 정상 종료한 디렉터리만(실행 중인 새 운영 노드는 단위 2).
+   단위 2(완료): 네트워크 소스. `tidemark rewind -D <dir> --source-address host:port [--secret-file <file>]`(비밀은 기본으로 대상 tidemark.conf의 replication_secret_file; `--secret-file`은 DESIGN에 없던 세부로 추천대로 추가). 복제 포트에서 HMAC 인증(r16) 뒤 `Start` 대신 `Rewind`로 세션을 연다: 서버가 `RewindInfo`(timeline, 세그먼트 크기, next_xid, next_oid, history)를 보내고, 클라이언트 요청 하나에 답 하나 — `Hold`(분기점부터 WAL 보존, 이미 지워졌으면 거절), `Relations`(목록과 길이), `ReadRel`(디스크의 페이지, 잘린 파일은 새 길이까지), `ReadWal`(flush된 WAL만, `read_flushed`), `End`(insert 위치까지 flush한 위치). 코드: 서버 `replication::rewind`, 클라이언트 `backup::rewind::RemoteSource`, `Source` trait을 `info()`/`hold()`로 정리하고 `read_wal`이 끝 위치 뒤를 0으로 채움(복사 중 소스가 더 쓴 WAL은 대기 사본이 스트리밍으로 받음). 대상 WAL 스캔이 소스의 wal_sender_timeout보다 오래 걸릴 수 있어 첫 교환 뒤 연결을 닫고 복사 때 다시 연다(timeline이 바뀌었으면 오류, hold는 새 연결마다 다시 요청). 세션은 max_wal_senders 한 자리를 쓰고 끝나면 hold를 푼다. 테스트: `backup::rewind::tests` 2개 추가(실행 중인 새 운영 노드에서 rewind — 버퍼 풀에만 있던 페이지도 WAL로 맞춰지고 복사 뒤 쓴 행은 없음, 틀린 비밀·세그먼트 크기 거절; 체크포인트가 분기 세그먼트를 지운 소스는 아무것도 바꾸기 전에 거절), 프로토콜 roundtrip, tests/standby.rs `a_killed_old_primary_is_rewound_from_the_running_new_primary`(B가 실행 중이고 rewind 동안 단건 INSERT 100개를 받는 중에 A를 rewind → A가 대기 사본으로 따라잡고 승격하면 400행, A의 분기 쓰기 없음). 전체 `cargo test`(vCPU 0,1, -j 2) 통과.
+   발견한 한계: 실행 중인 소스가 분기 뒤 체크포인트로 분기 세그먼트를 지웠으면 거절된다(PG도 소스 pg_wal에 없으면 restore_command 필요; 단위 3의 --archive 후보와 같은 문제). 소스 디스크의 페이지를 그대로 읽으므로 rewind된 노드는 `End` 위치까지 재생해야 일관된다(backup_end로 강제). 남은 단위: 3 SETUP.md·한계 정리.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -142,7 +144,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 - 승격 시 reader 세션이 끊김(PolarDB는 유지), 전환 시간 = lease 만료 + 크래시 복구(버퍼 풀 이어 쓰기 없음).
 - 스토리지 레벨 fencing 없음(fence 검사 뒤 멈췄던 옛 writer의 쓰기 하나가 공유 스토리지에 떨어질 수 있음).
 - 새 writer 주소 등록소 없음(primary_address 목록에 없으면 못 찾음), 클라이언트 쪽 전환(target_session_attrs류 안내, 프록시) 없음.
-- (38번 진행 중) pg_rewind: 로컬 소스 rewind 완료, 네트워크 소스 남음. 대기 사본이 writer epoch를 보지 않음.
+- (38번 진행 중) pg_rewind: 로컬·네트워크 소스 rewind 완료, SETUP.md·한계 정리 남음. 대기 사본이 writer epoch를 보지 않음.
 - witness가 하나(DESIGN 645행: witness가 죽어 있으면 운영 노드는 lease 만료 때 멈춘다 — 단일 장애점, 이중화는 범위 밖으로 둠).
 - 시험 안 한 구성: reader 여럿 + 대기 사본, 승격한 대기 사본 쪽으로 공유 스토리지 노드 되돌리기, 공유 스토리지 고장 프로세스 테스트.
 

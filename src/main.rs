@@ -10,7 +10,8 @@
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
 //! tidemark promote -D <dir>
 //! tidemark make-standby -D <dir> [--archive <dir>]
-//! tidemark rewind -D <dir> --source-dir <dir> [--archive <dir>] [--dry-run]
+//! tidemark rewind -D <dir> (--source-dir <dir> | --source-address <host:port> [--secret-file <file>])
+//!                  [--archive <dir>] [--dry-run]
 //! tidemark witness -D <dir> [-c name=value]...
 //! ```
 //!
@@ -99,7 +100,8 @@ usage:
   tidemark make-standby -D <dir> [--archive <dir>]
                                             make a cleanly shut down cluster a standby
                                             (the old primary after a switchover)
-  tidemark rewind -D <dir> --source-dir <dir> [--archive <dir>] [--dry-run]
+  tidemark rewind -D <dir> (--source-dir <dir> | --source-address <host:port> [--secret-file <file>])
+                   [--archive <dir>] [--dry-run]
                                             make a diverged cluster (a crashed old primary)
                                             a standby of the source by copying only the
                                             changed pages (both servers stopped)
@@ -579,14 +581,20 @@ fn make_standby(args: &[String]) -> Result<(), String> {
 
 /// `tidemark rewind` (step 38, PostgreSQL pg_rewind): makes the diverged
 /// cluster in `-D` a standby of the source by copying the pages it changed
-/// since the fork point. Neither server may be running.
+/// since the fork point. The target's server must not be running; the
+/// source is a stopped data directory or a running node's replication
+/// port (authenticated with the target's replication secret unless
+/// `--secret-file` names another).
 fn rewind(args: &[String]) -> Result<(), String> {
     let (mut dir, mut source, mut archive, mut dry_run) = (None, None, None, false);
+    let (mut address, mut secret_file) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "-D" => &mut dir,
             "--source-dir" => &mut source,
+            "--source-address" => &mut address,
+            "--secret-file" => &mut secret_file,
             "--archive" => &mut archive,
             "--dry-run" => {
                 dry_run = true;
@@ -601,7 +609,6 @@ fn rewind(args: &[String]) -> Result<(), String> {
         );
     }
     let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
-    let source = PathBuf::from(source.ok_or_else(|| format!("no source (--source-dir)\n{USAGE}"))?);
     let archive = match archive {
         Some(a) => {
             let abs = std::path::absolute(&a).map_err(|e| format!("archive {a}: {e}"))?;
@@ -616,12 +623,49 @@ fn rewind(args: &[String]) -> Result<(), String> {
         None => None,
     };
     let target = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
-    let source_backend = Arc::new(LocalDirBackend::open(&source).map_err(|e| e.to_string())?);
     let cfg = WalConfig::default();
-    let mut src = tidemark::backup::rewind::LocalSource::open(source_backend, cfg)
-        .map_err(|e| e.to_string())?;
+    if secret_file.is_some() && address.is_none() {
+        return Err("--secret-file goes with --source-address".into());
+    }
+    let mut src: Box<dyn tidemark::backup::rewind::Source> = match (source, address) {
+        (Some(source), None) => {
+            let backend =
+                Arc::new(LocalDirBackend::open(Path::new(&source)).map_err(|e| e.to_string())?);
+            Box::new(
+                tidemark::backup::rewind::LocalSource::open(backend, cfg)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+        (None, Some(address)) => {
+            let path = match secret_file {
+                Some(f) => PathBuf::from(f),
+                None => {
+                    let conf = load_config(&dir.join(CONFIG_FILE), &[])?;
+                    let file = conf.replication_secret_file.ok_or_else(|| {
+                        format!(
+                            "--source-address needs the replication secret: set \
+                             replication_secret_file in {} or give --secret-file",
+                            dir.join(CONFIG_FILE).display()
+                        )
+                    })?;
+                    dir.join(file)
+                }
+            };
+            let secret = read_secret_file(&path)
+                .map_err(|e| format!("replication secret {}: {e}", path.display()))?;
+            Box::new(
+                tidemark::backup::rewind::RemoteSource::connect(&address, secret, "rewind", cfg)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+        _ => {
+            return Err(format!(
+                "give one source: --source-dir or --source-address\n{USAGE}"
+            ));
+        }
+    };
     let opts = tidemark::backup::rewind::Options { dry_run, archive };
-    let r = tidemark::backup::rewind::rewind(target, &mut src, cfg, &opts)
+    let r = tidemark::backup::rewind::rewind(target, src.as_mut(), cfg, &opts)
         .map_err(|e| e.to_string())?;
     if r.fork == Lsn(u64::MAX) {
         println!("servers are on the same timeline {}", r.common_timeline);

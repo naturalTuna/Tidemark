@@ -4,6 +4,10 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r38 (2026-12-18)
+  - [추가] [Rewind] (38단계, PG pg_rewind): 분기점과 공통 체크포인트, 대상 WAL을 공통 체크포인트의 redo 지점부터 읽어 바뀐 블록 모으기, 파일 처리(설정 파일은 대상 것 유지), 소스 WAL과 history 복사, control 파일을 마지막에, 크래시한 대상도 복구 없이, 로컬·네트워크 소스. (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동)
+  - [수정] [fencing과 자동 전환 세부]의 옛 운영 노드 처리와 [전환과 timeline]의 "pg_rewind 없음"·"범위 밖: pg_rewind"를 [Rewind]로 대체.
+  - [추가] tasks에 38번.
 - r37 (2026-12-17)
   - [수정] [트랜잭션과 동시성 제어]의 "SAVEPOINT와 하위 트랜잭션은 지원하지 않는다"(r7)를 [Savepoint](37단계)로 대체: 하위 트랜잭션 xid 없이 savepoint 이후 변경 튜플 목록을 보상 undo로 되돌린다 (사용자 지시로 추천안 B, PG subxid 방식 대신).
   - [추가] [Savepoint] (37단계): undo 목록과 savepoint 스택, heap kill/revive와 UNDO WAL 레코드, 세션의 FailedInBlock 상태와 오류 코드, lock 유지, PG·Oracle·InnoDB와 비교.
@@ -700,7 +704,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   대상은 leader가 마지막 갱신에서 동기 상태(r24의 따라잡은 대기 사본)라고 보고한 대기 사본뿐이다. 그런 대기 사본이 없으면 자동 승격하지 않고 로그만 남긴다. witness 설정 failover_allow_data_loss = on이면 이 조건을 끈다 (async 구성용).
   근거: 강등된 구간의 커밋이 없는 대기 사본을 자동 승격하면 RPO 0 목표가 깨진다 (Data Guard fast-start failover가 동기화된 대기 사본에만 전환하는 것과 같음).
   sync 모드의 운영 노드는 강등(r24)을 witness에 알리고 응답을 받은 뒤에 기다리던 커밋을 푼다 (Data Guard가 observer 확인 뒤 비동기화 상태로 가는 것과 같음). witness에 닿지 못하면 lease 만료가 먼저 온다.
-- 옛 운영 노드: 수동 전환과 같다. 정상 종료했으면 make-standby로, 죽었으면 새 베이스 백업으로 대기 사본을 만든다 (pg_rewind 없음).
+- 옛 운영 노드: 수동 전환과 같다. 정상 종료했으면 make-standby로, 죽었거나 분기점을 넘었으면 `tidemark rewind`로(r38 [Rewind]; 필요한 WAL이 없으면 새 베이스 백업으로) 대기 사본을 만든다.
 - failpoint: fail 크레이트 대신 자체 구현(cluster::failpoint)을 쓴다. 환경 변수 TIDEMARK_FAILPOINTS=`이름=동작;...`(동작: `abort`, `sleep:<ms>`, `wait:<파일>` — 그 파일이 있는 동안 멈춤)로 켜고, debug 빌드(debug_assertions)에만 들어간다.
   근거: 통합 테스트는 서버 바이너리를 따로 띄우므로 프로세스 밖에서 켤 수 있어야 하고, `cargo test`가 만드는 dev 빌드에서 그대로 동작해야 한다. release 빌드에는 코드가 없다.
   검사 직후 쓰기 직전의 지점(`fence-checked`)에서 멈춘 옛 운영 노드의 쓰기는 깨어난 뒤 그대로 나간다. 이 한계(TOCTOU)는 테스트로 재현해 문서화하고, 막는 것은 스토리지 레벨 fencing의 몫이다.
@@ -876,9 +880,25 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   재생 위치가 일관 지점(백업 끝) 전이면 승격을 거절한다 (r23): control 파일은 대기 사본 그대로 두고 프로세스는 오류로 종료하며, 재시작하면 대기 사본으로 이어진다. End로 바꾸면 이후 기동이 매번 일관 지점 오류로 실패한다.
 - 새 timeline을 따라가는 대기 사본: sender는 Start의 timeline이 자기 history에 있고 시작 LSN이 그 timeline을 떠난 분기점 이하이면 History{timeline, 내용} 메시지를 보내고 연결을 닫는다 (r24; 대기 사본은 전환한 뒤 새 timeline으로 다시 접속한다). 아니면 Error("requested starting point X on timeline N is not in this server's history" 등 PG 문구).
   대기 사본은 History를 받으면 수신기와 재생을 멈추고, history 파일을 쓰고, 로컬 WAL 끝이 분기 세그먼트 안이면 그 끝까지를 새 timeline 세그먼트로 복사하고(r24; 더 앞 세그먼트에서 끝났으면 분기 세그먼트 전까지는 조상 timeline의 파일에 이어 쓴다 — history를 따라 읽는 쪽이 찾는 곳이고 PG walreceiver와 같음), control 파일의 timeline을 바꾼 뒤 같은 프로세스에서 대기 사본을 다시 기동한다.
-  근거: 실행 중인 Wal의 timeline을 바꾸는 것보다 단순하다. 분기점을 넘은(갈라진) 대기 사본은 pg_rewind가 없으므로 새 베이스 백업으로 다시 만든다.
+  근거: 실행 중인 Wal의 timeline을 바꾸는 것보다 단순하다. 분기점을 넘은(갈라진) 대기 사본은 `tidemark rewind`(r38)나 새 베이스 백업으로 다시 만든다.
 - 옛 운영 노드를 대기 사본으로: `tidemark make-standby -D <dir> [--archive <dir>]`는 정상 종료된 클러스터에만 복구 요청 Standby를 기록한다 (PG에서 standby.signal을 만드는 것). 계획된 전환(운영 노드 정상 종료 → 대기 사본 승격)에서는 sender가 종료 시 대기 사본의 flush를 기다리므로 옛 운영 노드의 WAL 끝이 분기점과 같아 위 규칙으로 따라붙는다.
-- 범위 밖: 실행 중 primary_address 변경(재시작), pg_rewind, 자동 전환과 fencing(18단계).
+- 범위 밖: 실행 중 primary_address 변경(재시작), 자동 전환과 fencing(18단계). 갈라진 노드의 rewind는 r38 [Rewind].
+
+[Rewind] (r38, 38단계; PG pg_rewind와 비교)
+- 명령: `tidemark rewind -D <대상> (--source-dir <dir> | --source-address host:port) [--archive <dir>] [--dry-run]`. 갈라진 노드(크래시했거나 정지한 옛 운영 노드, 분기점을 넘어 재생한 대기 사본)를 소스의 대기 사본으로 만든다. 새 베이스 백업 대신 대상이 분기 뒤에 바꾼 것만 복사한다. 대상의 서버는 실행 중이면 안 된다.
+- 분기점 F: 대상과 소스의 history가 모두 가진 가장 새로운 timeline(시작 지점도 같아야 함)에서, 둘 중 먼저 그 timeline을 떠난 지점. 같은 timeline이면 대상 WAL 끝이 소스 끝 이하일 때 할 일 없음, 넘으면 오류(소스가 뒤처짐). 공유하는 timeline이 없으면 오류.
+- 공통 체크포인트: 대상 control 파일의 체크포인트 레코드가 F 이하에서 끝나면 그것, 아니면 레코드의 prev_lsn으로 거슬러 F 이하에서 끝나는 첫 체크포인트 레코드.
+- 대상 WAL은 공통 체크포인트의 **redo 지점**부터 끝까지 읽어 모든 블록 참조와 Smgr CREATE를 모은다 (PG는 체크포인트 레코드부터).
+  근거: redo 지점과 F 사이에 바뀐 페이지는 F 뒤의 hint 비트 변경이 FPI를 남기지 않는다(hint FPI는 redo 이후 첫 변경에만). 대상에서만 커밋된 xid의 hint가 남은 페이지를 놓치지 않으려면 redo 지점부터 읽어야 한다.
+  대상에 그 WAL이 없으면(분기 뒤 체크포인트가 지움) 아무것도 바꾸지 않고 거절한다. PG도 같아 -c restore_command가 필요하다. 여기는 wal_keep_size류 보존이 없어 더 자주 생긴다(한계, --archive로 읽기는 이후).
+  대상 WAL이 F 이하에서 끝나면 복사 없이 Standby 요청만 기록한다 (대기 사본이 r22 규칙으로 새 timeline을 따라간다).
+- 크래시한 대상도 복구 없이 받는다: WAL-before-data라 디스크에 쓰인(찢어진 것 포함) 페이지는 모두 flush된 WAL에 있고, 그 페이지는 소스에서 다시 복사된다 (PG 13+는 single-user postgres로 크래시 복구를 먼저 돌린다).
+- 파일: rel/, wal/, control 파일만 다룬다. tidemark.conf, access.conf, 비밀 파일, TLS 키는 대상 것을 둔다 (PG는 소스의 설정 파일로 덮어써 자주 문제가 된다).
+  relation 파일은 대상에만 있으면 삭제, 소스에만 있거나 읽은 WAL에서 생성됐으면 통째 복사(분기 뒤 양쪽이 같은 relfile id를 쓸 수 있음), 그 밖은 읽은 블록 중 소스 파일에 있는 것과 대상 길이를 넘는 소스 꼬리를 복사하고, 대상이 더 길면 소스 길이로 자른다. relation 파일은 그 밖에는 줄지 않고 CLOG도 블록 참조가 있는 relation이라 모든 데이터 파일을 덮는다.
+- WAL: 소스 history가 정하는 timeline으로 F의 세그먼트부터 소스 끝까지의 세그먼트와 소스 timeline의 history 파일을 복사한다. 대상의 갈라진 세그먼트는 남긴다: history대로 읽으면 열리지 않고, 대상 WAL과 control 파일이 마지막까지 그대로라 중간에 실패한 rewind는 다시 실행하면 된다.
+- control 파일(마지막에 한 번): timeline = 소스, checkpoint/redo = 공통 체크포인트, next_xid/next_oid = 소스 값(재생이 올림), backup_end = 복사를 마친 뒤의 소스 위치(그 전에는 일관되지 않음, PG minRecoveryPoint), 복구 요청 Standby(아카이브는 --archive 또는 대상의 기존 요청), state InRecovery, epoch 유지. 기동하면 대기 사본으로 재생하고 나머지를 스트리밍 받는다.
+- 소스: 정상 종료한 로컬 데이터 디렉터리(--source-dir), 또는 실행 중인 노드의 복제 포트(--source-address, r16 HMAC 인증): relation 목록과 길이, 파일 범위와 WAL 읽기(디스크에서; 동시 쓰기로 찢어진 페이지는 공통 redo 이후 첫 변경의 FPI가 복구, 베이스 백업과 같음), 복사 뒤 flush 위치.
+- 한계: 데이터 디렉터리 잠금이 없어 대상 서버가 실행 중인지 확인하지 못한다(reader와 writer가 한 디렉터리를 쓰는 구성과 충돌해 잠금을 두지 않음). 대상에 남은 다른 timeline의 history 파일은 지우지 않는다.
 
 [WAL 아카이브] (r16)
 - 내장 archiver 스레드가 다 쓴 세그먼트(flush 위치가 세그먼트 끝을 지난 것)를 archive_dir에 같은 이름으로 복사한다: 임시 파일에 쓰고 fsync → rename → 디렉토리 fsync. 이미 같은 이름의 파일이 있으면 내용을 비교해 같으면 건너뛰고, 다르면 덮어쓰지 않고 오류(WARNING 로그, 같은 오류는 한 번만)로 남긴다. 그 세그먼트부터는 아카이브되지 않은 것으로 보아 로컬에 보존한다 (r17).
@@ -984,6 +1004,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 35. COPY FROM STDIN / TO STDOUT (text, CSV), 서버 파일 COPY (r36)
 36. 클라이언트 포트 TLS(rustls), access.conf ssl/nossl, pg_stat_ssl, SCRAM-SHA-256-PLUS (r36)
 37. SAVEPOINT / RELEASE / ROLLBACK TO (보상 undo, r37)
+38. rewind: 갈라진 노드를 바뀐 페이지만 복사해 대기 사본으로 (PG pg_rewind, r38)
 </tasks>
 
 <rust_guidelines>

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-17 (37번 savepoint 완료: 단위 3 psql ON_ERROR_ROLLBACK과 reader 재생 확인, DESIGN r37)
+마지막 갱신: 2026-12-18 (38번 rewind 단위 1: 로컬 소스 rewind, DESIGN r38 후보는 docs/notes.md)
 
 ## 진행률
 
@@ -10,7 +10,7 @@
 | 로드맵 이후 항목(23~29번) 7개 중 완료 | 7개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징, 29번 비교 벤치마크) |
 | 30번(카탈로그 캐시 + 계획 재사용) | 완료 (단위 1 공유 카탈로그 캐시, 단위 2 prepared 계획 재사용, 단위 3 실행마다 now()와 다시 측정) |
 | 31~34번(DESIGN r35: pruning+HOT, tm_wait_events, EXPLAIN, 서브쿼리/CTE/UNION) | 4개 완료 |
-| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 3/4 (35번 COPY, 36번 SSL/TLS, 37번 savepoint 완료; pg_rewind 남음) |
+| 다음 후보(COPY, SSL, savepoint, pg_rewind) | 3/4 (35번 COPY, 36번 SSL/TLS, 37번 savepoint 완료; 38번 rewind 진행 중, 단위 1/3) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -111,6 +111,10 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 14. (완료, 2026-12-17) 테스트 포트 할당. 원인 미확인 표 4번의 "Address already in use": `free_port()`(bind :0 후 닫기)가 ephemeral 범위의 포트를 골라, 서버가 bind하기 전에 다른 outbound 연결이 source port로 가져갈 수 있었다. `tests/common/port.rs`의 `free_port()`가 ephemeral 범위 아래(20000부터 `/proc/sys/net/ipv4/ip_local_port_range` 하한 전까지)에서 프로세스마다 pid 해시로 시작점을 정하고 원자 카운터로 같은 포트를 두 번 주지 않으며, 이미 누가 listen 중인 포트는 건너뛴다. 통합 테스트 4곳의 복사본과 bind :0 인라인 6곳(server, psql, pitr, wal::standby, cluster::node, replication::attach)을 바꿨고, 단위 테스트는 `test_util`이 같은 파일을 `#[path]`로 포함한다. WAL sender처럼 listener를 열어 둔 채 쓰는 `127.0.0.1:0`은 경쟁이 없어 그대로 둔다. 확인: 전체 `cargo test`(vCPU 0,1, -j 2) 1회 통과. 한계: 동시에 도는 다른 프로세스와는 bind 확인과 시작점 분산으로만 피한다(그 사이 경쟁은 남음).
    다음 추천: 마지막 후보 pg_rewind.
 
+15. (진행 중, 2026-12-18) 38번 rewind(PG pg_rewind). 설계는 docs/notes.md "Step 38: rewind"(추천대로 정함, DESIGN r38 후보: DESIGN 반영은 사용자 확인 뒤). 단위 순서: 1 핵심 + 로컬 소스(정상 종료한 데이터 디렉터리), 2 네트워크 소스(복제 포트, 실행 중인 새 운영 노드), 3 SETUP.md·한계 정리(필요하면 --archive로 지워진 대상 WAL 읽기).
+   단위 1(완료): `backup::rewind`. 분기점은 두 history가 공유하는 가장 새 timeline에서 먼저 떠난 지점. 공통 체크포인트는 대상 control 파일의 체크포인트(분기점 뒤면 prev_lsn으로 거슬러 감, `RecordFetcher::fetch_decoded`), 대상 WAL을 그 **redo 지점**부터 끝까지 읽어 블록 참조와 Smgr CREATE를 모은다(PG는 체크포인트 레코드부터: redo~분기점 사이에 바뀐 뒤 hint만 바뀐 페이지까지 덮으려고). 파일: 대상에만 있으면 삭제, 소스에만 있거나 읽은 WAL에서 만들어졌으면 통째 복사(relfile id 재사용 대비), 그 밖은 읽은 블록 중 소스에 있는 것 + 소스 꼬리 복사, 대상이 길면 truncate. 설정·access·비밀·키 파일은 건드리지 않는다(PG는 설정까지 덮어씀). 소스 WAL은 분기 세그먼트부터 소스 끝까지와 history 파일을 복사, 대상의 갈라진 세그먼트는 남긴다(history대로 읽으면 열리지 않고, control 파일을 마지막에 쓰므로 중간 실패 뒤 다시 실행 가능). control 파일: 소스 timeline, 공통 체크포인트, 소스 next_xid/next_oid, backup_end = 소스 끝, Standby 요청, epoch 유지. 크래시한 대상도 복구 없이 받는다(WAL-before-data로 디스크에 쓰인 페이지는 모두 flush된 WAL에 있음; PG 13+는 single-user 복구를 먼저 돌림). 대상 WAL이 분기점에서 끝나면 복사 없이 Standby 요청만. CLI `tidemark rewind -D <dir> --source-dir <dir> [--archive <dir>] [--dry-run]`. 테스트: `backup::rewind::tests` 8개(크래시·정상 종료한 옛 운영 노드가 페이지 단위로 새 운영 노드와 같아짐 — Patch 복사를 끄면 실패하는 것을 확인, 대상 WAL이 지워졌으면 아무것도 바꾸지 않고 거절, dry run, 같은 timeline의 뒤처진 대상·앞선 대상, 실행 중 소스 거절, history 분기 계산, 페이지 묶기), tests/standby.rs `a_killed_old_primary_is_rewound_into_a_standby`(B 승격 뒤에도 A가 쓰고 kill -9 → rewind → A가 B의 대기 사본으로 따라가고, 승격하면 A의 분기 쓰기(행·UPDATE·테이블)는 없고 B의 것은 있음). 전체 `cargo test`(vCPU 0,1, -j 2) 통과.
+   발견한 한계: 옛 운영 노드가 분기 뒤 체크포인트(정상 종료 포함)를 하면 공통 체크포인트의 WAL이 지워져 rewind가 거절된다(PG도 같아 -c restore_command가 필요; 여기는 wal_keep_size류 보존이 없어 더 자주 생김 → 단위 3의 --archive 후보). 대상 서버가 실행 중인지 확인할 방법이 없다(데이터 디렉터리 잠금 없음). 로컬 소스는 정상 종료한 디렉터리만(실행 중인 새 운영 노드는 단위 2).
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -138,7 +142,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 - 승격 시 reader 세션이 끊김(PolarDB는 유지), 전환 시간 = lease 만료 + 크래시 복구(버퍼 풀 이어 쓰기 없음).
 - 스토리지 레벨 fencing 없음(fence 검사 뒤 멈췄던 옛 writer의 쓰기 하나가 공유 스토리지에 떨어질 수 있음).
 - 새 writer 주소 등록소 없음(primary_address 목록에 없으면 못 찾음), 클라이언트 쪽 전환(target_session_attrs류 안내, 프록시) 없음.
-- pg_rewind 없음(옛 운영 노드는 새 베이스 백업으로만 복귀), 대기 사본이 writer epoch를 보지 않음.
+- (38번 진행 중) pg_rewind: 로컬 소스 rewind 완료, 네트워크 소스 남음. 대기 사본이 writer epoch를 보지 않음.
 - witness가 하나(DESIGN 645행: witness가 죽어 있으면 운영 노드는 lease 만료 때 멈춘다 — 단일 장애점, 이중화는 범위 밖으로 둠).
 - 시험 안 한 구성: reader 여럿 + 대기 사본, 승격한 대기 사본 쪽으로 공유 스토리지 노드 되돌리기, 공유 스토리지 고장 프로세스 테스트.
 

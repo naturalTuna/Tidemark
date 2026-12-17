@@ -997,6 +997,12 @@ impl RecordFetcher {
     /// there is no valid record there (its segment was removed, or the
     /// bytes are not a record).
     pub fn fetch(&self, lsn: Lsn) -> Result<Option<(Lsn, Record)>> {
+        Ok(self.fetch_decoded(lsn)?.map(|(end, d)| (end, d.record)))
+    }
+
+    /// [`RecordFetcher::fetch`] keeping the record's `prev_lsn`, to walk
+    /// the log backwards.
+    pub fn fetch_decoded(&self, lsn: Lsn) -> Result<Option<(Lsn, Decoded)>> {
         let Some(header) = self.read(lsn.0, HEADER_SIZE)? else {
             return Ok(None);
         };
@@ -1008,7 +1014,7 @@ impl RecordFetcher {
         };
         Ok(record::decode(&bytes)
             .ok()
-            .map(|d| (Lsn(lsn.0 + len as u64), d.record)))
+            .map(|d| (Lsn(lsn.0 + len as u64), d)))
     }
 
     /// Reads `len` bytes at `lsn`, or `None` if a segment is missing.

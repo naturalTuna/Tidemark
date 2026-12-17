@@ -809,7 +809,7 @@ pub fn record_epoch(rec: &Record) -> Option<u64> {
     Some(u64::from_le_bytes(b))
 }
 
-fn rel_from_main(rec: &Record) -> Option<RelFileId> {
+pub(crate) fn rel_from_main(rec: &Record) -> Option<RelFileId> {
     let b: [u8; 4] = rec.main.as_slice().try_into().ok()?;
     Some(RelFileId(u32::from_le_bytes(b)))
 }

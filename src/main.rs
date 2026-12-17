@@ -10,6 +10,7 @@
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
 //! tidemark promote -D <dir>
 //! tidemark make-standby -D <dir> [--archive <dir>]
+//! tidemark rewind -D <dir> --source-dir <dir> [--archive <dir>] [--dry-run]
 //! tidemark witness -D <dir> [-c name=value]...
 //! ```
 //!
@@ -98,6 +99,10 @@ usage:
   tidemark make-standby -D <dir> [--archive <dir>]
                                             make a cleanly shut down cluster a standby
                                             (the old primary after a switchover)
+  tidemark rewind -D <dir> --source-dir <dir> [--archive <dir>] [--dry-run]
+                                            make a diverged cluster (a crashed old primary)
+                                            a standby of the source by copying only the
+                                            changed pages (both servers stopped)
   tidemark witness -D <dir> [-c name=value]...  run the witness (writer lease, automatic failover;
                                             settings in <dir>/witness.conf)
   tidemark --version";
@@ -124,6 +129,7 @@ fn main() -> ExitCode {
             false => Err(format!("promote takes no -c options\n{USAGE}")),
         }),
         Some("make-standby") => make_standby(&args[1..]),
+        Some("rewind") => rewind(&args[1..]),
         Some("witness") => parse_args(&args[1..]).and_then(|(dir, opts)| witness(&dir, &opts)),
         Some("--version" | "-V") => {
             println!("tidemark {}", env!("CARGO_PKG_VERSION"));
@@ -568,6 +574,96 @@ fn make_standby(args: &[String]) -> Result<(), String> {
         dir.display(),
         dir.display()
     );
+    Ok(())
+}
+
+/// `tidemark rewind` (step 38, PostgreSQL pg_rewind): makes the diverged
+/// cluster in `-D` a standby of the source by copying the pages it changed
+/// since the fork point. Neither server may be running.
+fn rewind(args: &[String]) -> Result<(), String> {
+    let (mut dir, mut source, mut archive, mut dry_run) = (None, None, None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "-D" => &mut dir,
+            "--source-dir" => &mut source,
+            "--archive" => &mut archive,
+            "--dry-run" => {
+                dry_run = true;
+                continue;
+            }
+            other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
+        };
+        *slot = Some(
+            it.next()
+                .ok_or_else(|| format!("{a} needs a value"))?
+                .clone(),
+        );
+    }
+    let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
+    let source = PathBuf::from(source.ok_or_else(|| format!("no source (--source-dir)\n{USAGE}"))?);
+    let archive = match archive {
+        Some(a) => {
+            let abs = std::path::absolute(&a).map_err(|e| format!("archive {a}: {e}"))?;
+            if !abs.is_dir() {
+                return Err(format!(
+                    "WAL archive \"{}\" is not a directory",
+                    abs.display()
+                ));
+            }
+            Some(abs.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    let target = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
+    let source_backend = Arc::new(LocalDirBackend::open(&source).map_err(|e| e.to_string())?);
+    let cfg = WalConfig::default();
+    let mut src = tidemark::backup::rewind::LocalSource::open(source_backend, cfg)
+        .map_err(|e| e.to_string())?;
+    let opts = tidemark::backup::rewind::Options { dry_run, archive };
+    let r = tidemark::backup::rewind::rewind(target, &mut src, cfg, &opts)
+        .map_err(|e| e.to_string())?;
+    if r.fork == Lsn(u64::MAX) {
+        println!("servers are on the same timeline {}", r.common_timeline);
+    } else {
+        println!(
+            "servers diverged at WAL position {} on timeline {}",
+            r.fork, r.common_timeline
+        );
+    }
+    let done = if dry_run { "would be " } else { "" };
+    if !r.rewound {
+        println!(
+            "no rewind required: the target's WAL ends at {}",
+            r.target_end
+        );
+    } else {
+        println!(
+            "rewinding from last common checkpoint at {} (redo {})",
+            r.checkpoint, r.redo
+        );
+        println!(
+            "{} relation files {done}copied, {} removed, {} truncated; {} pages {done}copied; \
+             {} WAL segments {done}copied",
+            r.files_copied, r.files_removed, r.files_truncated, r.pages_copied, r.wal_segments
+        );
+    }
+    if dry_run {
+        println!("dry run: nothing changed");
+    } else {
+        println!(
+            "{} is now a standby of timeline {}{}: set primary_address (and \
+             replication_secret_file) in its {CONFIG_FILE}, then run tidemark server -D {}",
+            dir.display(),
+            r.source_timeline,
+            if r.rewound {
+                format!(", consistent once it has replayed to {}", r.source_end)
+            } else {
+                String::new()
+            },
+            dir.display()
+        );
+    }
     Ok(())
 }
 

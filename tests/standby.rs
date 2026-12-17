@@ -913,6 +913,119 @@ fn a_standby_is_promoted_after_the_primary_is_killed() {
     na.stop();
 }
 
+/// Rewind (step 38): the standby is promoted while the old primary still
+/// takes writes, then the old primary is killed. `tidemark rewind` turns it
+/// into a standby of the new primary by copying the pages it changed after
+/// the fork; it then follows the new primary, and its divergent writes are
+/// gone.
+#[test]
+fn a_killed_old_primary_is_rewound_into_a_standby() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = |n: &str| t.path().join(n);
+    let (a, bk, b) = (dir("a"), dir("bk"), dir("b"));
+    let secret = dir("repl.secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&a)])
+            .status
+            .success()
+    );
+    let (aport, arepl, bport, brepl) = (free_port(), free_port(), free_port(), free_port());
+    let opts = |repl: u16, peer: u16| {
+        vec![
+            "max_wal_senders=2".to_owned(),
+            format!("replication_port={repl}"),
+            format!("primary_address=127.0.0.1:{peer}"),
+            format!("replication_secret_file={}", p(&secret)),
+            "wal_retrieve_retry_interval=100ms".to_owned(),
+            common::setting("wal_sender_timeout", Duration::from_secs(2)),
+            format!("backup_directory={}", p(&bk)),
+        ]
+    };
+    let (aopts, bopts) = (opts(arepl, brepl), opts(brepl, arepl));
+
+    let na = Server::spawn(&a, aport, &aopts);
+    let mut ca = na.client();
+    ca.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    insert(&mut ca, 0..100);
+    ca.query("SELECT label FROM tidemark_base_backup('b1')");
+    let o = tidemark(&["restore", "-B", p(&bk.join("b1")), "-D", p(&b), "--standby"]);
+    assert!(o.status.success(), "{o:?}");
+    let mut nb = Server::spawn(&b, bport, &bopts);
+    nb.wait_log("consistent recovery state reached");
+    insert(&mut ca, 100..200);
+    wait_caught_up(&mut ca);
+
+    // Split brain: B is promoted while A goes on.
+    let o = tidemark(&["promote", "-D", p(&b)]);
+    assert!(o.status.success(), "{o:?}\n{}", nb.log_text());
+    nb.wait_log("ready to accept connections");
+    insert(&mut ca, 1000..1100);
+    ca.query("UPDATE t SET v = 'diverged' WHERE id = 5");
+    ca.query("CREATE TABLE a_only (x int)");
+    ca.query("INSERT INTO a_only VALUES (1)");
+    drop(ca);
+    na.kill();
+    let mut cb = nb.client();
+    insert(&mut cb, 200..300);
+    cb.query("CREATE TABLE b_only (x int)");
+    cb.query("INSERT INTO b_only VALUES (2)");
+    drop(cb);
+    nb.stop();
+
+    // The killed primary is no standby yet: make-standby refuses it.
+    assert!(!tidemark(&["make-standby", "-D", p(&a)]).status.success());
+    let o = tidemark(&["rewind", "-D", p(&a), "--source-dir", p(&b), "--dry-run"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("dry run"),
+        "{o:?}"
+    );
+    assert_eq!(control(&a).1.recovery, None);
+    let o = tidemark(&["rewind", "-D", p(&a), "--source-dir", p(&b)]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("diverged at WAL position") && out.contains("is now a standby of timeline 2"),
+        "{out}"
+    );
+    let d = control(&a).1;
+    assert_eq!(d.timeline, 2);
+    assert_eq!(d.recovery.map(|r| r.target), Some(RecoveryTarget::Standby));
+
+    let nb = Server::spawn(&b, bport, &bopts);
+    let mut na = Server::spawn(&a, aport, &aopts);
+    na.wait_log("consistent recovery state reached");
+    na.wait_log("WAL receiver streaming from");
+    let mut cb = nb.client();
+    insert(&mut cb, 300..400);
+    wait_caught_up(&mut cb);
+    drop(cb);
+    let log = nb.stop();
+    assert!(!log.contains("had not flushed"), "{log}");
+
+    let o = tidemark(&["promote", "-D", p(&a)]);
+    assert!(o.status.success(), "{o:?}\n{}", na.log_text());
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("continues on timeline 3"),
+        "{o:?}"
+    );
+    // A's log holds its run as the old primary too.
+    na.wait_log_after("new timeline 3", "ready to accept connections");
+    let mut c = na.client();
+    assert_eq!(c.one("SELECT count(*) FROM t"), "400");
+    assert_eq!(c.one("SELECT count(*) FROM t WHERE id >= 1000"), "0");
+    assert_eq!(c.one("SELECT v FROM t WHERE id = 5"), "row 5");
+    assert_eq!(c.one("SELECT x FROM b_only"), "2");
+    let mut probe = Client::connect(aport);
+    probe.send(F::Query(Query::new("SELECT * FROM a_only".to_owned())));
+    let err = probe.until_ready().unwrap_err();
+    assert_eq!(err.0, "42P01", "{err:?}");
+    drop(c);
+    na.stop();
+}
+
 /// Point-in-time recovery across a promotion (DESIGN r22): both nodes
 /// archive into one directory, and a base backup taken on timeline 1 is
 /// recovered through the history into timeline 2, to its end or to a

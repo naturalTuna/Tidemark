@@ -2529,6 +2529,52 @@ fn a_reader_snapshot_whose_rows_vacuum_removed_fails_with_a_conflict() {
 }
 
 #[test]
+fn a_reader_snapshot_older_than_an_index_does_not_use_it() {
+    let (w, r, rdb) = writer_and_reader();
+    let mut ws = w.session();
+    ok(&mut ws, "CREATE TABLE t (id int, v text)");
+    for i in 0..300 {
+        ok(&mut ws, &format!("INSERT INTO t VALUES ({i}, 'v{i}')"));
+    }
+    reader_attached(&w, &r);
+
+    let mut kept = rdb.session();
+    ok(&mut kept, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(q(&mut kept, "SELECT count(*) FROM t"), rows(&[&["300"]]));
+
+    // No link: the writer has not heard of the reader's xmin. The
+    // deleted row is dead to the writer, so the new index leaves it out,
+    // though the kept snapshot still sees it; nothing is removed, so no
+    // conflict cancels the snapshot (PostgreSQL hides such an index from
+    // older snapshots with indcheckxmin).
+    ok(&mut ws, "DELETE FROM t WHERE id = 7");
+    ok(&mut ws, "CREATE INDEX t_id ON t (id)");
+    reader_caught_up(&w, &r);
+    let index_scan = rows(&[&["Index Scan using t_id on t"], &["  Index Cond: (id = 7)"]]);
+
+    // A new snapshot uses the index and does not see the row.
+    let mut fresh = rdb.session();
+    assert_eq!(
+        q(&mut fresh, "EXPLAIN SELECT v FROM t WHERE id = 7"),
+        index_scan
+    );
+    assert_eq!(q(&mut fresh, "SELECT v FROM t WHERE id = 7"), rows(&[]));
+    // The reader reads its catalogs with the statement's snapshot (it
+    // has no catalog cache, and plans are not reused): the kept snapshot
+    // does not know the index and finds the row by a scan.
+    assert_eq!(
+        q(&mut kept, "EXPLAIN SELECT v FROM t WHERE id = 7"),
+        rows(&[&["Seq Scan on t"], &["  Filter: (id = 7)"]])
+    );
+    assert_eq!(
+        q(&mut kept, "SELECT v FROM t WHERE id = 7"),
+        rows(&[&["v7"]])
+    );
+    ok(&mut kept, "COMMIT");
+    assert_eq!(q(&mut kept, "SELECT v FROM t WHERE id = 7"), rows(&[]));
+}
+
+#[test]
 fn a_reader_statement_on_a_dropped_table_fails_with_a_conflict() {
     let (w, r, rdb) = writer_and_reader();
     let mut ws = w.session();

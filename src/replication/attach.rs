@@ -694,9 +694,21 @@ mod tests {
         };
         // Scans with a small pool: pages come from disk again and again
         // while the writer evicts and checkpoints.
+        // A failed scan has failed twice on 4 vCPUs (2026-12-16) and not
+        // in thousands of runs on 2: its message says where the reader was.
         let mut scans = 0;
         while !done.load(Ordering::SeqCst) {
-            rows(&r);
+            if let (n, Some(err)) = scan_rows(&r) {
+                panic!(
+                    "scan {scans} failed after {n} rows: {err}; reader replayed {}, \
+                     needs {}, future reads {}, error {:?}; writer flushed {}",
+                    r.replayed(),
+                    r.needed(),
+                    r.future_reads(),
+                    r.error(),
+                    e.wal().flushed_lsn()
+                );
+            }
             scans += 1;
         }
         w.join().unwrap();

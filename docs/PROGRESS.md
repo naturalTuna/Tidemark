@@ -129,10 +129,11 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림(1회 측정, 재측정부터).
 - 4~8 클라이언트 점 조회가 PG의 57~84%.
 - fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
-- `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장; 2 vCPU 40회 통과). 정합성 의심: 다시 보이면 전체 출력 저장.
+- `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.
+- (해소, 2026-12-18) `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates` 전체 테스트 중 1회 실패(120초 대기 초과, 메시지 미저장): 대기 중 b가 heartbeat를 보내지 않아, 대기 스레드가 idle 끊김(lease×2 = 400ms)보다 늦게 깨면 b도 끊겨 후보가 비게 됨. 승격될 때까지 b가 heartbeat를 보내게 고침(2 vCPU 30회 통과).
 - 수동 승격 약 1초(PG 0.15초), 단계별 시간 미측정.
 - WAL 양이 PG보다 13~40% 많음(HOT 뒤 재측정 안 함).
-- 정합성 의심 미확인: reader의 CREATE INDEX가 죽은 버전을 빠뜨릴 가능성(indcheckxmin 없음), 종료 체크포인트 뒤 running-xacts 기록.
+- 정합성 의심 미확인: 종료 체크포인트 뒤 running-xacts 기록. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
 
 기능 한계(SQL·운영):
 - 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, INTERSECT/EXCEPT, 윈도 함수, LATERAL 없음.
@@ -167,7 +168,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 | 6 | 수동 승격 약 1초 (PG 0.15초) | 후보: promote 파일 100ms 폴링, restartpoint, timeline 생성 | 단계별 시간 미측정 |
 | 7 | 같은 작업의 WAL이 PG보다 13~40% 많음 | HOT 추가(2026-12-16) 전 측정 | 64비트 xid 헤더, HOT 없어 갱신마다 인덱스 레코드(HOT로 줄었을 것, 다시 재지 않음) |
 
-확인하지 않은 정합성 의심: reader에서 CREATE INDEX가 죽은 버전을 빠뜨릴 수 있음(indcheckxmin 없음), 종료 체크포인트 뒤 running-xacts 기록.
+확인하지 않은 정합성 의심: 종료 체크포인트 뒤 running-xacts 기록. (reader CREATE INDEX 건은 2026-12-18 해소, 보류 목록 참고.)
 원인을 아는 것(참고): 갱신이 한 행에 몰리면 느려짐(scale 1 TPC-B 약 3배) — HOT 없음. 2026-12-16 갱신 시 pruning(heap bloat 절반)과 HOT 갱신(scale 1 1 클라이언트 TPS 약 2.5배)으로 해소; PG와 다시 비교는 안 함.
 
 다음 순서 (추천, 사용자 확정 전):

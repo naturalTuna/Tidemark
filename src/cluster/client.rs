@@ -257,19 +257,6 @@ mod tests {
         )
     }
 
-    /// Waits until the witness's candidates are `names`.
-    fn wait_for_candidates(w: &Witness, names: &[&str]) {
-        let start = Instant::now();
-        while w.candidates() != names {
-            assert!(
-                start.elapsed() < crate::test_util::DEADLINE,
-                "candidates {:?}, expected {names:?}",
-                w.candidates()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     #[test]
     fn lease_then_failover_over_tcp() {
         let t = tempfile::tempdir().unwrap();
@@ -374,7 +361,11 @@ mod tests {
         // not when its heartbeat goes stale (the Core tests cover that a
         // dropped standby no longer holds the others back).
         drop(c);
-        wait_for_candidates(&w, &["b"]);
+        // b keeps sending heartbeats until it is promoted, which it cannot
+        // be while c, ahead of it, is a candidate. A silent b would itself
+        // be disconnected after twice the lease (400 ms): waiting for the
+        // candidates to be ["b"] without heartbeats failed once when the
+        // waiting thread woke up later than that and saw none.
         let start = Instant::now();
         loop {
             match b.heartbeat("b", Lsn(10)).unwrap() {
@@ -384,8 +375,13 @@ mod tests {
                 }
                 Heartbeat::Leader { .. } => std::thread::sleep(Duration::from_millis(20)),
             }
-            assert!(start.elapsed() < crate::test_util::DEADLINE, "no promotion");
+            assert!(
+                start.elapsed() < crate::test_util::DEADLINE,
+                "no promotion, candidates {:?}",
+                w.candidates()
+            );
         }
+        assert!(!w.candidates().contains(&"c".to_owned()));
         assert_eq!(w.state().leader, "b");
     }
 

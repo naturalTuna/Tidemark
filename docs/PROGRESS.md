@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-18 (38번 rewind 완료: 단위 3 아카이브에서 대상 WAL 읽기, SETUP.md)
+마지막 갱신: 2026-12-19 (원인 미확인 정리: 종료 체크포인트 뒤 WAL 기록 금지)
 
 ## 진행률
 
@@ -120,6 +120,9 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    남은 한계: 소스(실행 중인 새 운영 노드)가 분기 세그먼트를 지웠으면 여전히 거절(`Hold`가 먼저 거절; 아카이브로 대신하려면 프로토콜이 "없음"을 알려야 함), 대상 서버 실행 여부 확인 없음(데이터 디렉터리 잠금 없음), 대상의 다른 timeline history 파일은 남음, 대상 tidemark.conf의 archive_dir은 읽지 않음(--archive로 명시).
    다음 추천: 다음 후보 4개가 끝났으므로 보류 목록에서 고른다. 추천은 원인 미확인의 정합성 의심 2건(reader 페이지 미래 읽기 테스트 실패, reader CREATE INDEX의 indcheckxmin 부재) 재현 시도, 이어서 TPC-B 동시성 3~4 vCPU 측정(VM 조치 필요 여부 확인).
 
+16. (완료, 2026-12-18~19) 원인 미확인 정리: 정합성 의심 2건(reader CREATE INDEX — 해소, 종료 체크포인트 뒤 running-xacts 기록 — 재현 후 수정), reader 미래 읽기 테스트는 재현 안 됨(실패 시 진단 정보를 남기게 함), witness 후보 테스트 간헐 실패 수정. 자세한 것은 보류 목록.
+   다음 추천: TPC-B 동시성 3~4 vCPU 측정. VM 제한(2 vCPU까지)과 충돌하므로 사용자 확인이 먼저 필요하다. 그 대신 2 vCPU 안에서 할 수 있는 것: scale 10 TPC-B 1 클라이언트 prepared 대 simple 재측정(원인 미확인 2번).
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -133,7 +136,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - (해소, 2026-12-18) `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates` 전체 테스트 중 1회 실패(120초 대기 초과, 메시지 미저장): 대기 중 b가 heartbeat를 보내지 않아, 대기 스레드가 idle 끊김(lease×2 = 400ms)보다 늦게 깨면 b도 끊겨 후보가 비게 됨. 승격될 때까지 b가 heartbeat를 보내게 고침(2 vCPU 30회 통과).
 - 수동 승격 약 1초(PG 0.15초), 단계별 시간 미측정.
 - WAL 양이 PG보다 13~40% 많음(HOT 뒤 재측정 안 함).
-- 정합성 의심 미확인: 종료 체크포인트 뒤 running-xacts 기록. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
+- (해소, 2026-12-19) 종료 체크포인트 뒤 running-xacts 기록: 서버는 종료 체크포인트를 쓴 뒤에 WAL sender를 멈추므로, 그 사이 붙은 reader 때문에 sender가 체크포인트 뒤에 레코드를 쓰고 flush했다(재현: 종료 뒤 `log_running_xacts`가 성공). 기동은 WAL 끝까지 재생하므로 덮어쓰기는 없었지만, rewind의 로컬 소스는 "정상 종료한 WAL은 종료 체크포인트에서 끝난다"고 가정하고, 종료 뒤 체크포인트(base backup)는 control을 다시 InProduction으로 바꿀 수 있었다. 수정: 종료 체크포인트 레코드를 넣는 것과 같은 잠금(`Engine::closed`, checkpoint_lock과 별개)에서 WAL을 닫고, 그 뒤의 running-xacts와 체크포인트는 `RecoveryError::ShutDown`으로 거절(PG는 종료 뒤 삽입이 PANIC). sender는 이 오류를 조용히 건너뜀. 종료 control 쓰기도 한 번으로 줄임. 테스트 `wal::recovery::tests::nothing_is_logged_after_the_shutdown_checkpoint`. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
 
 기능 한계(SQL·운영):
 - 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, INTERSECT/EXCEPT, 윈도 함수, LATERAL 없음.
@@ -168,7 +171,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 | 6 | 수동 승격 약 1초 (PG 0.15초) | 후보: promote 파일 100ms 폴링, restartpoint, timeline 생성 | 단계별 시간 미측정 |
 | 7 | 같은 작업의 WAL이 PG보다 13~40% 많음 | HOT 추가(2026-12-16) 전 측정 | 64비트 xid 헤더, HOT 없어 갱신마다 인덱스 레코드(HOT로 줄었을 것, 다시 재지 않음) |
 
-확인하지 않은 정합성 의심: 종료 체크포인트 뒤 running-xacts 기록. (reader CREATE INDEX 건은 2026-12-18 해소, 보류 목록 참고.)
+확인하지 않은 정합성 의심: 없음. (reader CREATE INDEX 건은 2026-12-18, 종료 체크포인트 뒤 running-xacts 기록은 2026-12-19 해소, 보류 목록 참고.)
 원인을 아는 것(참고): 갱신이 한 행에 몰리면 느려짐(scale 1 TPC-B 약 3배) — HOT 없음. 2026-12-16 갱신 시 pruning(heap bloat 절반)과 HOT 갱신(scale 1 1 클라이언트 TPS 약 2.5배)으로 해소; PG와 다시 비교는 안 함.
 
 다음 순서 (추천, 사용자 확정 전):
@@ -439,7 +442,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 
 ## 이전 단계에서 넘어온 한계와 미결 사항
 
-- reader(19~21번): 읽기 전용 질의만 받는다. 붙어 있지 않거나 안전 지점 전인 reader, 그리고 얼었다 깨어나 끊긴 것을 아직 모르는 reader는 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다: 그런 질의는 57P03으로 실패한다(검사는 문장 단위이고 미래 페이지 수는 reader 전체의 것이라, 다른 세션이 읽은 미래 페이지로도 실패한다; primary_address 없는 reader는 접속을 받지 못한다). 붙은 뒤 안전 지점까지 재생하고 writer가 부착 때 기록한 running-xacts를 읽을 때까지 접속을 거절한다. writer의 vacuum은 reader가 보고한 xmin을 지키지만, 보고가 닿기 전(부착 직후, 끊겨 있던 동안)에 horizon이 이미 지나간 튜플은 지워질 수 있다: 그 튜플이 필요한 스냅샷의 문장은 40001(recovery conflict)로 실패한다. 충돌 검사는 문장이 끝난 뒤 한 번이라 긴 문장은 끝까지 돈 뒤 실패한다(PG는 도중에 취소). 재생은 질의를 기다리지 않는다(max_standby_streaming_delay 같은 유예 없음). writer가 DROP한 테이블을 옛 스냅샷으로 읽는 문장도 40001이고, writer가 파일을 지운 뒤 reader가 그 커밋을 재생하기 전의 짧은 순간에는 아직 DROP을 모르는 새 스냅샷의 문장도 같은 오류를 받을 수 있다(다시 시도하면 된다). reader는 삭제된 relation의 id를 재시작 전까지 기억한다(DROP 하나에 4바이트). writer의 CREATE INDEX는 이미 죽은 버전을 색인하지 않으므로, 그 버전이 보이는 reader 스냅샷이 새 인덱스로 찾으면 빠질 수 있다(PG의 indcheckxmin에 해당하는 처리 없음; 확인하지 않음). 떠나 있는 reader의 xmin은 잡아 두지 않는다(슬롯 없음). 오래 열린 reader 스냅샷은 writer의 vacuum을 그만큼 막는다(PG hot_standby_feedback과 같음; 한도 없음). writer 종료 중에 붙은 reader 때문에 종료 체크포인트 뒤에 running-xacts 레코드가 쓰일 수 있다(다음 기동이 그 위치부터 다시 쓴다; 확인하지 않음). Describe(extended 프로토콜)는 안전 검사 없이 카탈로그를 읽는다. reader의 pg_stat_activity·pg_locks는 그 reader의 세션만 보이고, 테이블 통계(pg_stat_user_tables)는 writer의 메모리에 있어 reader에서는 writer의 값을 보여 주지 않는다. 제외 통지는 유실될 수 있다(끊김으로 처리). 제외 판단은 재생 위치만 본다(reader의 질의 부하는 모름). 시작한 timeline에 머문다(reader 승격은 timeline을 바꾸지 않는다; 공유 디렉터리의 timeline이 바뀌면 reader를 다시 띄운다). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(primary_address가 있으면 다시 붙을 때 거절되어 FATAL로 끝나고, 재시작하면 새 redo부터 다시 시작). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
+- reader(19~21번): 읽기 전용 질의만 받는다. 붙어 있지 않거나 안전 지점 전인 reader, 그리고 얼었다 깨어나 끊긴 것을 아직 모르는 reader는 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다: 그런 질의는 57P03으로 실패한다(검사는 문장 단위이고 미래 페이지 수는 reader 전체의 것이라, 다른 세션이 읽은 미래 페이지로도 실패한다; primary_address 없는 reader는 접속을 받지 못한다). 붙은 뒤 안전 지점까지 재생하고 writer가 부착 때 기록한 running-xacts를 읽을 때까지 접속을 거절한다. writer의 vacuum은 reader가 보고한 xmin을 지키지만, 보고가 닿기 전(부착 직후, 끊겨 있던 동안)에 horizon이 이미 지나간 튜플은 지워질 수 있다: 그 튜플이 필요한 스냅샷의 문장은 40001(recovery conflict)로 실패한다. 충돌 검사는 문장이 끝난 뒤 한 번이라 긴 문장은 끝까지 돈 뒤 실패한다(PG는 도중에 취소). 재생은 질의를 기다리지 않는다(max_standby_streaming_delay 같은 유예 없음). writer가 DROP한 테이블을 옛 스냅샷으로 읽는 문장도 40001이고, writer가 파일을 지운 뒤 reader가 그 커밋을 재생하기 전의 짧은 순간에는 아직 DROP을 모르는 새 스냅샷의 문장도 같은 오류를 받을 수 있다(다시 시도하면 된다). reader는 삭제된 relation의 id를 재시작 전까지 기억한다(DROP 하나에 4바이트). writer의 CREATE INDEX는 이미 죽은 버전을 색인하지 않으므로, 그 버전이 보이는 reader 스냅샷이 새 인덱스로 찾으면 빠질 수 있다(PG의 indcheckxmin에 해당하는 처리 없음; 확인하지 않음). 떠나 있는 reader의 xmin은 잡아 두지 않는다(슬롯 없음). 오래 열린 reader 스냅샷은 writer의 vacuum을 그만큼 막는다(PG hot_standby_feedback과 같음; 한도 없음). writer 종료 체크포인트 뒤에 붙은 reader는 running-xacts 기록을 받지 못한다(종료 뒤 WAL은 닫힘, 2026-12-19). Describe(extended 프로토콜)는 안전 검사 없이 카탈로그를 읽는다. reader의 pg_stat_activity·pg_locks는 그 reader의 세션만 보이고, 테이블 통계(pg_stat_user_tables)는 writer의 메모리에 있어 reader에서는 writer의 값을 보여 주지 않는다. 제외 통지는 유실될 수 있다(끊김으로 처리). 제외 판단은 재생 위치만 본다(reader의 질의 부하는 모름). 시작한 timeline에 머문다(reader 승격은 timeline을 바꾸지 않는다; 공유 디렉터리의 timeline이 바뀌면 reader를 다시 띄운다). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(primary_address가 있으면 다시 붙을 때 거절되어 FATAL로 끝나고, 재시작하면 새 redo부터 다시 시작). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
 
 - (6단계에서 해소) 미커밋 행 비가시, 커밋 flush 후 hint, 동시 delete/update 보호.
 - B+Tree 엔트리에는 가시성 정보가 없다: 인덱스 스캔은 heap에서 다시 확인해야 한다 (`fetch_visible`). unique 검사는 10단계.

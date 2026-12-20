@@ -32,7 +32,7 @@ use super::protocol::{MAX_WAL_CHUNK, Msg, ProtoError, read_msg, write_msg};
 use crate::server::config::{Cidr, canonical};
 use crate::server::log::log;
 use crate::storage::page::Lsn;
-use crate::wal::{Engine, SyncRep, WalError};
+use crate::wal::{Engine, RecoveryError, SyncRep, WalError};
 
 /// What an excluded reader is told before it is disconnected (DESIGN:
 /// reader lag limit). The reader must start over: pages newer than its
@@ -764,9 +764,14 @@ fn read_feedback(s: &mut TcpStream, peer: &Peer, engine: &Engine, id: u64) {
 /// reader reports only after it was told the flushed position that is
 /// its safe point, so this record lies behind that point: the reader
 /// meets it once its pages are consistent, as it must to start from it.
+///
+/// After the shutdown checkpoint nothing is logged: a reader attaching
+/// while the senders finish gets its snapshot from that checkpoint's
+/// record at its redo point, or none before the writer is gone.
 fn announce_running(engine: &Engine, peer: &Peer) {
     match engine.log_running_xacts() {
         Ok(end) => engine.wal().flush_to(end),
+        Err(RecoveryError::ShutDown) => {}
         Err(e) => log(
             "WARNING",
             None,

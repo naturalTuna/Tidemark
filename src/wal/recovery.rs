@@ -81,6 +81,9 @@ pub enum RecoveryError {
     #[error("internal error: {0}")]
     Internal(&'static str),
 
+    #[error("the cluster has been shut down: nothing may be logged after its shutdown checkpoint")]
+    ShutDown,
+
     #[error("WAL archive {path}: {source}")]
     Archive {
         path: String,
@@ -201,6 +204,12 @@ pub struct Engine {
     checkpoint_lock: Mutex<()>,
     /// Insert position right after the last running-transactions record.
     running_logged: AtomicU64,
+    /// Set together with the shutdown checkpoint record's insert: nothing
+    /// may be logged after it (PostgreSQL PANICs on such an insert). A
+    /// mutex of its own, not `checkpoint_lock`: a checkpoint waits for
+    /// readers while holding that, and the WAL sender that logs for an
+    /// attaching reader must not wait behind it.
+    closed: Mutex<bool>,
     recovered: Option<RecoveryInfo>,
 }
 
@@ -417,6 +426,7 @@ impl Engine {
             control: Mutex::new((cf, data)),
             checkpoint_lock: Mutex::new(()),
             running_logged: AtomicU64::new(0),
+            closed: Mutex::new(false),
             recovered,
         };
         if let Some(epoch) = opts.epoch {
@@ -495,8 +505,16 @@ impl Engine {
     /// Logs the transactions running now (PostgreSQL's LogStandbySnapshot),
     /// so a reader following the WAL can build snapshots. Returns the
     /// record's end.
+    ///
+    /// Fails with [`RecoveryError::ShutDown`] after the shutdown
+    /// checkpoint.
     pub fn log_running_xacts(&self) -> Result<Lsn> {
+        let closed = self.closed.lock();
+        if *closed {
+            return Err(RecoveryError::ShutDown);
+        }
         let (_, end) = self.wal.insert(&self.txn.running_xacts().to_record())?;
+        drop(closed);
         self.running_logged.fetch_max(end.0, Ordering::SeqCst);
         Ok(end)
     }
@@ -515,7 +533,17 @@ impl Engine {
     /// Runs a checkpoint and returns the control data it recorded (its
     /// location and redo point; a base backup starts from it).
     pub fn checkpoint_control(&self) -> Result<ControlData> {
+        self.checkpoint_as(false)
+    }
+
+    /// A checkpoint; the shutdown checkpoint closes the WAL for good. After
+    /// that every checkpoint fails with [`RecoveryError::ShutDown`] (it
+    /// would also mark the cluster running again).
+    fn checkpoint_as(&self, shutdown: bool) -> Result<ControlData> {
         let _serial = self.checkpoint_lock.lock();
+        if *self.closed.lock() {
+            return Err(RecoveryError::ShutDown);
+        }
         let redo = self.wal.begin_checkpoint();
         // At the redo point, where a reader starting from this checkpoint
         // begins: it has a snapshot as soon as it has read this.
@@ -540,10 +568,19 @@ impl Engine {
         if let Err(e) = self.pool.sync_pending() {
             fatal("data file fsync failed during checkpoint", &e);
         }
-        let (start, end) = self.wal.insert(&checkpoint_record(redo))?;
+        let (start, end) = {
+            let mut closed = self.closed.lock();
+            let r = self.wal.insert(&checkpoint_record(redo))?;
+            *closed = shutdown;
+            r
+        };
         self.wal.flush_to(end);
         let mut ctl = self.control.lock();
-        ctl.1.state = DbState::InProduction;
+        ctl.1.state = if shutdown {
+            DbState::Shutdown
+        } else {
+            DbState::InProduction
+        };
         ctl.1.checkpoint = start;
         ctl.1.redo = redo;
         ctl.1.next_xid = self.txn.next_xid();
@@ -559,12 +596,7 @@ impl Engine {
     /// Checkpoints and marks the cluster cleanly shut down. Background
     /// threads must be stopped first.
     pub fn shutdown(&self) -> Result<()> {
-        self.checkpoint()?;
-        let mut ctl = self.control.lock();
-        ctl.1.state = DbState::Shutdown;
-        let data = ctl.1.clone();
-        ctl.0.write(&data);
-        Ok(())
+        self.checkpoint_as(true).map(|_| ())
     }
 }
 
@@ -1041,6 +1073,38 @@ mod tests {
         assert_eq!(data.state, DbState::Shutdown);
         let e = start(&mem, 16);
         assert_eq!(verify(&e), (0..10).collect());
+    }
+
+    /// Nothing may follow the shutdown checkpoint: a reader attaching
+    /// while the WAL senders still run (they stop after it) used to log
+    /// its running-transactions record there, and a base backup's
+    /// checkpoint would have marked the cluster running again.
+    #[test]
+    fn nothing_is_logged_after_the_shutdown_checkpoint() {
+        let mem = fresh();
+        let e = start(&mem, 16);
+        create_tables(&e);
+        load(&e, 0..3);
+        e.shutdown().unwrap();
+        let end = e.wal().insert_lsn();
+        assert!(matches!(
+            e.log_running_xacts(),
+            Err(RecoveryError::ShutDown)
+        ));
+        assert!(matches!(e.checkpoint(), Err(RecoveryError::ShutDown)));
+        assert_eq!(e.wal().insert_lsn(), end);
+        let (_, data) = ControlFile::open(mem.clone(), Arc::new(FixedFence(FENCE))).unwrap();
+        assert_eq!(data.state, DbState::Shutdown);
+        // The WAL ends with the shutdown checkpoint record.
+        let fetcher = crate::wal::log::RecordFetcher::new(
+            mem.clone(),
+            WalConfig::default(),
+            crate::wal::TimelineHistory::root(1),
+        )
+        .unwrap();
+        let (rec_end, rec) = fetcher.fetch(data.checkpoint).unwrap().unwrap();
+        assert!(checkpoint_redo(&rec).is_some());
+        assert_eq!(rec_end, end);
     }
 
     #[test]

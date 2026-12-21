@@ -46,6 +46,23 @@ when the user says so. It replaces "--archive로 읽기는 이후" there.
   source side fall back to the archive would need the protocol to carry
   "missing" instead of an error).
 
+## 결정 필요: prepared 문장의 실행 계획 재사용 (2026-12-22)
+
+문제: 4 vCPU, 8 클라이언트 prepared 점 조회의 서버 CPU 중 약 20%가 실행마다 하는 계획 작업이다
+(perf, frame pointer 빌드: `Session::optimize_bound` 11%, `params::instantiate` 4.4%, `Bound`·`Plan` clone 약 5.7%).
+DESIGN r34는 "항상 custom plan"(실행마다 파라미터를 상수로 바꾸고 최적화)이라, 이를 바꾸려면 결정 변경이 필요하다.
+
+선택지:
+- A. 결정 유지, 비용만 줄임: clone을 줄이고(최적화를 제자리에서), 인덱스 목록 조회를 캐시. 효과는 일부(clone 몫, 약 5%)에 그침.
+- B. (추천) 값과 무관한 계획은 최적화 결과까지 캐시(generic plan): 규칙 기반 플래너의 선택(인덱스, 조인 방식)은
+  술어의 모양(`col = $1`)으로 정해지고 값으로 바뀌지 않으므로, `Expr::Param`을 남긴 채 최적화한 물리 계획을 캐시하고
+  실행 때 파라미터 배열로 평가한다. 값을 보는 최적화(상수 접기로 술어가 사라지는 경우, LIKE 접두사의 범위 변환 등)가
+  있는 문장은 지금처럼 custom. 무효화는 지금의 카탈로그 세대 그대로. 기대 효과: 점 조회 서버 CPU 약 15~20% 감소.
+- C. PG 방식: 처음 다섯 번 custom 뒤 비용 비교로 generic. 비용 모델이 없는 규칙 기반 플래너에는 비교 기준이 없어 맞지 않음.
+
+트레이드오프: B는 값을 보는 최적화를 문장 단위로 판별해야 한다(판별이 틀리면 계획이 값에 맞지 않음; 결과는 같고 성능만 다름).
+비교 자료: PG(5회 custom 후 generic), Oracle(bind peeking + adaptive cursor sharing)과 다른 "모양으로 판별" 방식.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

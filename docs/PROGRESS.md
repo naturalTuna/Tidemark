@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-20 (원인 미확인 정리: prepared 대 simple 재측정, 점 조회 질의당 CPU 비교)
+마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소)
 
 ## 진행률
 
@@ -145,14 +145,27 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    읽기: 질의당 CPU는 1 클라이언트에서 Tidemark가 PG보다 5~20% 많고, 8 클라이언트에서는 같거나 적다. 2 vCPU 안에서는 8 클라이언트 prepared가 PG보다 오히려 빨리 끝난다. 즉 29·30번의 4~8 클라이언트 격차(4 vCPU, 고정 안 함)는 질의당 비용이 아니라 CPU가 2개를 넘을 때의 확장성(경합) 문제로 보이며, TPC-B 동시성(원인 미확인 1번)과 같은 질문으로 모인다. 1 클라이언트의 5~20%는 작은 차이로 남긴다(perf로 볼 후보).
    다음 추천: 남은 원인 미확인 두 건(TPC-B 동시성, 점 조회 확장성)은 모두 3~4 vCPU 측정이 있어야 진전된다. VM 제한(2 vCPU까지)과 충돌하므로 사용자 확인이 필요하다. 제안: 서버 vCPU 0~2, pgbench vCPU 3 고정, 1회 10초 이내, 전체 5분 이내, perf record(서버만) 포함, trap으로 정리.
 
+19. (완료, 2026-12-22, 사용자 승인으로 4 vCPU) 원인 미확인 1번(TPC-B 동시성)과 점 조회 확장성. scale 10, prepared, 10초씩, Tidemark와 PG를 번갈아 2회.
+   | 조건 | TPC-B c=8 Tidemark / PG | 점 조회 c=8 Tidemark / PG | 점 조회 서버 CPU us/질의 |
+   |---|---|---|---|
+   | 서버 vCPU 0~2, pgbench vCPU 3 | 273, 326 / 258, 329 | 3625, 3494 / 3498, 3574 (pgbench 1 vCPU가 병목) | 165~174 / 171~173 |
+   | 고정 안 함(29·30번과 같은 조건) | 391, 299 / 222, 404 | 13277, 11079 / 28053, 28747 | 92~111 / 61~64 |
+   (VM이 전반적으로 느린 시간대라 절대값은 예전보다 낮다. 한 번은 10초 실행이 47초 걸렸다: 타이머 지연.)
+   읽기: **TPC-B 동시성 격차(예전 8 클라이언트 PG의 약 1/3)는 재현되지 않는다.** 원인 미확인 1번은 HOT 갱신(2026-12-16) 뒤로 해소된 것으로 본다(예전 측정은 HOT 전). 1 클라이언트도 76~87로 PG와 같음. 남은 차이는 점 조회: 4 vCPU를 서버와 pgbench가 같이 쓸 때 Tidemark의 질의당 CPU가 PG의 약 1.6배.
+   perf(frame pointer 빌드 `RUSTFLAGS="-C force-frame-pointers=yes" CARGO_TARGET_DIR=target/fp`, 사용자 공간만; perf_event_paranoid=2): `SlottedPage::open` 11%(페이지를 열 때마다 line pointer 전부 검사; B-tree leaf는 수백 개), 그 루프의 `StorageError` drop 4.4%. 잠금 대기 함수(`lock_contended`)는 상위에 없다: 경합보다 질의당 비용이었다.
+   수정(storage): release 빌드의 `SlottedPage::open`은 헤더만 검사하고 line pointer 전체 검사는 debug 빌드(테스트)에서만 한다. 디스크에서 읽은 페이지는 체크섬이 지키고, 페이지 밖을 가리키는 line pointer는 항목을 읽을 때 slice 경계 검사에서 멈춘다(PG의 PageGetItemId도 검사하지 않음). 테스트 `open_rejects_corrupt_line_pointers`는 debug 전용.
+   효과(점 조회 c=8, 고정 안 함, 이전·이후 바이너리와 PG를 번갈아 3회): 서버 CPU 112~135 → 95~105 us/질의, TPS 8.8k~11.2k → 9.9k~12.3k (같은 시간대 PG 10.3k~19.2k, 61~121 us/질의로 흔들림).
+   다음 프로파일 상위: prepared 실행마다의 계획 작업 약 20%(`optimize_bound` 11%, `instantiate` 4.4%, Bound·Plan clone), malloc/free 약 15%, 버퍼 pin 3.5%. 계획 작업은 DESIGN r34("항상 custom plan")를 바꿔야 해서 `docs/notes.md` "결정 필요: prepared 문장의 실행 계획 재사용"으로 올렸다.
+   원자료: 이 표와 로그만(스크립트는 세션 임시 디렉터리).
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
 
 원인 미확인:
-- TPC-B 동시성(8 클라이언트 PG의 약 1/3): 남은 가설은 vCPU 확장성, 3~4 vCPU 측정은 VM 조치 뒤.
+- (해소, 2026-12-22) TPC-B 동시성(8 클라이언트 PG의 약 1/3): 4 vCPU 재측정에서 재현 안 됨(PG와 같은 수준, 재개 지점 19번). HOT 갱신 전 측정이었다.
 - (해소, 2026-12-20) scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림: 번갈아 재측정하니 차이 없음(재개 지점 17번). 순서 고정 1회 측정과 VM의 fsync 변동 때문이었다.
-- 4~8 클라이언트 점 조회가 PG의 57~84%: 2 vCPU 고정에서는 질의당 CPU가 PG와 같음(재개 지점 18번). 남은 가설은 2 vCPU를 넘을 때의 확장성(TPC-B 동시성과 같은 질문).
+- 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). 남은 큰 몫은 prepared 실행마다의 계획 작업(결정 필요, docs/notes.md).
 - fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
 - `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.
 - (해소, 2026-12-18) `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates` 전체 테스트 중 1회 실패(120초 대기 초과, 메시지 미저장): 대기 중 b가 heartbeat를 보내지 않아, 대기 스레드가 idle 끊김(lease×2 = 400ms)보다 늦게 깨면 b도 끊겨 후보가 비게 됨. 승격될 때까지 b가 heartbeat를 보내게 고침(2 vCPU 30회 통과).
@@ -185,7 +198,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 
 | # | 증상 | 수치·상황 | 추정 (확인 안 됨) |
 |---|---|---|---|
-| 1 | TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | (2026-12-16 재개 지점 8번) 그룹 커밋 약함 가설은 기각: 2 vCPU 고정에서 fsync당 커밋이 PG와 같고 TPS 차이 5~25%(측정 변동 수준). 남은 가설: vCPU가 늘 때의 확장성(lock manager 등 전역 mutex). 3~4 vCPU 측정 필요 |
+| 1 | (해소, 2026-12-22: 4 vCPU 재측정에서 PG와 같은 수준, HOT 전 측정이었음; 재개 지점 19번) TPC-B가 클라이언트 수만큼 늘지 않음 | scale 10, 8 클라이언트 Tidemark 226~242 대 PG 701 TPS. autovacuum 1초에서도 261 | (2026-12-16 재개 지점 8번) 그룹 커밋 약함 가설은 기각: 2 vCPU 고정에서 fsync당 커밋이 PG와 같고 TPS 차이 5~25%(측정 변동 수준). 남은 가설: vCPU가 늘 때의 확장성(lock manager 등 전역 mutex). 3~4 vCPU 측정 필요 |
 | 2 | (해소, 2026-12-20) scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림 | 118 대 230 (29번에서도 110 대 184) | 측정 문제: 번갈아 재측정하면 두 모드 모두 약 95~120 TPS, PG도 같은 시간대 89~118. 순서 고정 1회 측정과 fsync 변동 (재개 지점 17번) |
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
 | 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회; 2026-12-17 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`에서 다시 보였고 로그로 원인 확인: 승격한 reader의 replication listener가 "could not bind 127.0.0.1:42215: Address already in use". 테스트의 `free_port()`(bind :0 후 닫기)가 ephemeral 범위(32768~60999)의 포트를 몇 초 먼저 고르고, 그 사이 outbound 연결이 같은 포트를 source port로 가져갈 수 있다. 2026-12-17 수정: 테스트 포트를 ephemeral 범위 아래(20000~ip_local_port_range 하한)에서 프로세스별 시작점과 카운터로 할당, `tests/common/port.rs`를 단위 테스트도 `test_util`에서 같이 씀) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |

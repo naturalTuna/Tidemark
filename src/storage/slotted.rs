@@ -123,7 +123,8 @@ pub struct SlottedPage<B> {
 }
 
 impl<B: AsRef<[u8]>> SlottedPage<B> {
-    /// Validates the header and every line pointer of an existing page.
+    /// Validates the header of an existing page (and, in debug builds,
+    /// every line pointer).
     pub fn open(buf: B) -> Result<Self> {
         let page = Self { buf };
         let h = PageHeader::decode(page.bytes())?;
@@ -133,12 +134,27 @@ impl<B: AsRef<[u8]>> SlottedPage<B> {
         if !usize::from(h.upper).is_multiple_of(ITEM_ALIGN) {
             return Err(StorageError::CorruptPage("misaligned upper"));
         }
-        for i in 0..page.slot_count() {
-            let id = ItemId::decode(page.raw_lp(i))
-                .ok_or(StorageError::CorruptPage("invalid line pointer state"))?;
-            check_item_id(id, h.upper, h.special)?;
+        // Walking every line pointer on each open cost about 11% of the
+        // server's CPU on point SELECTs (a B-tree leaf holds hundreds), so
+        // release builds check only the header here, like PostgreSQL's
+        // PageGetItemId. Pages from disk are covered by their checksum;
+        // a line pointer reaching past the page still fails the slice
+        // bounds check when its item is read. Debug builds (the tests)
+        // keep checking every line pointer.
+        if cfg!(debug_assertions) {
+            page.check_line_pointers(h.upper, h.special)?;
         }
         Ok(page)
+    }
+
+    /// Checks every line pointer against the item area.
+    fn check_line_pointers(&self, upper: u16, special: u16) -> Result<()> {
+        for i in 0..self.slot_count() {
+            let id = ItemId::decode(self.raw_lp(i))
+                .ok_or(StorageError::CorruptPage("invalid line pointer state"))?;
+            check_item_id(id, upper, special)?;
+        }
+        Ok(())
     }
 
     /// Releases the underlying buffer.
@@ -697,6 +713,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)] // release builds check only the header
     fn open_rejects_corrupt_line_pointers() {
         let mut p = empty(0);
         p.add_item(b"abc").unwrap().unwrap();

@@ -217,6 +217,18 @@ impl BufferPool {
 
     /// Attaches the WAL: pages are written only after the WAL is flushed up
     /// to their LSN, and modifications are expected to be logged.
+    /// Replaces the flush control: the start hands its replay pool, with
+    /// the replayed pages, over to the engine (DESIGN r40).
+    pub fn with_control(mut self, control: Arc<dyn FlushControl>) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// Dirty pages now.
+    pub fn dirty_count(&self) -> usize {
+        self.frames.iter().filter(|f| f.hdr.lock().dirty).count()
+    }
+
     pub fn with_wal(mut self, wal: Arc<Wal>) -> Self {
         self.wal = Some(wal);
         self

@@ -1215,15 +1215,13 @@ fn primary(
         None,
         &format!(
             "redo done at {}: {} records ({} bytes of WAL from {}) in {} ms, \
-             {} pages written in {} ms, timeline switch in {} ms, \
-             end-of-recovery checkpoint in {} ms",
+             {} pages to write, timeline switch in {} ms, end-of-recovery in {} ms",
             st.end,
             st.records,
             st.end.0.saturating_sub(st.redo.0),
             st.redo,
             st.replay.as_millis(),
             st.pages,
-            st.flush.as_millis(),
             st.switch.as_millis(),
             st.checkpoint.as_millis()
         ),

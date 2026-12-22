@@ -200,8 +200,8 @@ pub struct StartStats {
     pub records: u64,
     /// Replaying the records.
     pub replay: Duration,
-    /// Writing and syncing the replayed pages, and how many.
-    pub flush: Duration,
+    /// Replayed pages left for the end-of-recovery checkpoint to write
+    /// (the replay pool becomes the engine's pool, DESIGN r40).
     pub pages: usize,
     /// The timeline switch of an archive recovery: the new timeline's
     /// first segment and its history file.
@@ -383,14 +383,18 @@ impl Engine {
                 }
             }
             stats.replay = began.elapsed();
-            let flushing = Instant::now();
-            stats.pages = pool.flush_all()?.written;
-            stats.flush = flushing.elapsed();
-            (end, last, max_xid)
+            stats.pages = pool.dirty_count();
+            (pool, end, last, max_xid)
         };
-        stats.end = replayed.0;
+        let (pool, end, last, max_xid) = replayed;
+        stats.end = end;
         let switching = Instant::now();
-        let (end, last, max_xid) = replayed;
+        // The replayed pages stay in the pool, which the engine keeps
+        // (DESIGN r40). The checkpoint that writes them comes before the
+        // control file ends the recovery, so the consistent point must
+        // cover them first, as each write during replay does.
+        replay.reached(end);
+        let pool = pool.with_control(flush);
         let Ok(replay) = Arc::try_unwrap(replay) else {
             return Err(RecoveryError::Internal("replay pool still referenced"));
         };
@@ -448,7 +452,7 @@ impl Engine {
             // Until the archiver has looked at them.
             wal.set_floor(0);
         }
-        let pool = Arc::new(BufferPool::new(nframes, disk.clone(), flush)?.with_wal(wal.clone()));
+        let pool = Arc::new(pool.with_wal(wal.clone()));
         let txn = Arc::new(LocalTxnManager::new(pool.clone(), next_xid)?);
         let engine = Self {
             backend: backend.clone(),

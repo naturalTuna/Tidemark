@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-22 (복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -217,6 +217,13 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    효과(bench/failover.sh tm-manual, 24번과 같은 조건, 3회): **1.43~1.46초 → 0.47~0.59초**. 같은 시간대 PG 수동 승격 0.53초, 5.44초(2회째는 29번에서도 본 PG 이상값). 남은 몫: promote 요청 감지와 CLI 확인 주기(각 100ms), 재생 29~78ms, 세그먼트 복사 76~140ms, end-of-recovery 14~23ms, 그 밖에 control·history 열기 약 60ms.
    다음 추천: (1) 크래시 복구 끝의 페이지 쓰기 묶기(24번에서 발견, 복구 시간의 92%). (2) 점 조회 4 vCPU 재측정. (3) promote 요청을 100ms 파일 확인 대신 즉시 전달(남은 승격 시간의 몫이 이제 큼).
 
+26. (완료, 2026-12-22) 25번의 다음 추천 (1)·(3). (2) 점 조회 4 vCPU 재측정은 VM 제한(모든 vCPU 부하) 때문에 사용자 지시로 나중에.
+   - `6d097ce` buffer: 대량 flush(체크포인트, 복구 끝의 종료 체크포인트, `flush_relation`)가 frame 순서로 페이지마다 O_DIRECT 쓰기 한 번을 했다. 더러운 페이지를 (relation, block) 순으로 정렬하고 연속 블록을 최대 16페이지(128KB, PG `io_combine_limit` 기본값)씩 한 번에 쓴다(`DiskManager::write_pages`, 페이지마다 체크섬). 미룬(deferred) 페이지와 사이가 빈 블록에서 묶음이 끊긴다. 쓰기 실패면 묶음 전체를 다시 dirty로. PG checkpointer도 정렬하지만 묶기는 OS 페이지 캐시에 맡긴다(direct I/O라 직접 함). bgwriter와 victim 쓰기는 그대로 한 페이지씩. 테스트 `bulk_flush_writes_sorted_runs_of_consecutive_blocks`, `failed_bulk_write_keeps_the_run_dirty_and_unpinned`.
+     효과(bench/recovery.sh scale 10, 4 클라이언트 × 5,000, vCPU 0,1, 직전 커밋 d5ad181과 1회씩): 크래시 복구 **13.7초 → 5.2초**(24번의 PG 5.4초). 로그: 재생 0.85~0.92초로 같고, 종료 체크포인트(9,145~9,150페이지) 12.7초 → 4.2초. 남은 쓰기는 accounts의 흩어진 블록이라 묶음이 짧다: 더 줄이려면 여러 스레드로 동시에 쓰기(이번에는 안 함).
+   - `a838e95` wal: promote 파일 확인과 `tidemark promote`의 완료 확인 주기 100ms → 10ms(`PROMOTE_POLL`). DESIGN 878행 "100ms마다"와 달라 `docs/notes.md`에 추천대로 정한 항목으로 기록(DESIGN 반영 대기). PG는 pid 파일로 신호를 보내지만 여기는 pid 파일·데이터 디렉터리 잠금이 없다.
+     효과(bench/failover.sh tm-manual, vCPU 0,1, 이전·이후 바이너리 교대 2회): 이전 0.64·0.42초, 이후 0.41·0.75초. 회차 간 변동(약 ±0.2초)이 기대 효과(약 0.1초)보다 커서 차이를 말할 수 없다. 남은 몫은 25번대로 세그먼트 복사와 재생.
+   다음 추천: (1) 데이터 디렉터리 잠금(pid 파일): rewind·promote가 대상 서버 실행 여부를 확인하지 못하는 한계(38번)와 promote 신호 전달을 함께 푼다. DESIGN에 없는 결정이라 먼저 설계 확인. (2) 복구 끝 페이지 쓰기 병렬화(효과 측정 뒤 판단). (3) 점 조회 4 vCPU 재측정(사용자가 정할 때).
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -231,7 +238,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - (해소, 2026-12-18) `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates` 전체 테스트 중 1회 실패(120초 대기 초과, 메시지 미저장): 대기 중 b가 heartbeat를 보내지 않아, 대기 스레드가 idle 끊김(lease×2 = 400ms)보다 늦게 깨면 b도 끊겨 후보가 비게 됨. 승격될 때까지 b가 heartbeat를 보내게 고침(2 vCPU 30회 통과).
 - (해소, 2026-12-22) 수동 승격 약 1초(PG 0.15초): 단계별로 재고(재개 지점 24번) 버퍼 풀 mmap과 DESIGN r40(승격 때 restartpoint 없음, 재생 풀 이어받기, fast promotion)으로 0.47~0.59초, 같은 시간대 PG 0.53초(재개 지점 25번).
 - (원인 확인, 2026-12-22) WAL 양: HOT 뒤 PG보다 8.6% 많음(예전 13~40%). 둘 다 86%가 full page image. 차이는 non-HOT 갱신이 많아 생기는 image(+5.5MB)와 레코드·튜플 헤더(+1MB). 재개 지점 24번.
-- 크래시 복구가 PG보다 느림(2만 트랜잭션 13.8초 대 5.4초, 2026-12-22): 재생은 0.5초, 끝의 페이지 쓰기(O_DIRECT로 한 페이지씩)가 92%. 재개 지점 24번.
+- (해소, 2026-12-22) 크래시 복구가 PG보다 느림(2만 트랜잭션 13.8초 대 5.4초): 끝의 페이지 쓰기(O_DIRECT로 한 페이지씩)가 92%였다. 정렬과 연속 블록 묶어 쓰기로 13.7초 → 5.2초(재개 지점 26번).
 - (해소, 2026-12-19) 종료 체크포인트 뒤 running-xacts 기록: 서버는 종료 체크포인트를 쓴 뒤에 WAL sender를 멈추므로, 그 사이 붙은 reader 때문에 sender가 체크포인트 뒤에 레코드를 쓰고 flush했다(재현: 종료 뒤 `log_running_xacts`가 성공). 기동은 WAL 끝까지 재생하므로 덮어쓰기는 없었지만, rewind의 로컬 소스는 "정상 종료한 WAL은 종료 체크포인트에서 끝난다"고 가정하고, 종료 뒤 체크포인트(base backup)는 control을 다시 InProduction으로 바꿀 수 있었다. 수정: 종료 체크포인트 레코드를 넣는 것과 같은 잠금(`Engine::closed`, checkpoint_lock과 별개)에서 WAL을 닫고, 그 뒤의 running-xacts와 체크포인트는 `RecoveryError::ShutDown`으로 거절(PG는 종료 뒤 삽입이 PANIC). sender는 이 오류를 조용히 건너뜀. 종료 control 쓰기도 한 번으로 줄임. 테스트 `wal::recovery::tests::nothing_is_logged_after_the_shutdown_checkpoint`. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
 
 기능 한계(SQL·운영):

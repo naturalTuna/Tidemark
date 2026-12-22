@@ -65,7 +65,7 @@ use tidemark::storage::backend::{FenceSource, FenceToken, FixedFence, StorageBac
 use tidemark::storage::local::LocalDirBackend;
 use tidemark::storage::page::Lsn;
 use tidemark::wal::control::RecoveryTarget;
-use tidemark::wal::standby::PROMOTE_FILE;
+use tidemark::wal::standby::{PROMOTE_FILE, PROMOTE_POLL};
 use tidemark::wal::{
     ArchiveDir, Background, ControlData, ControlFile, Engine, Standby, StartOptions, WalConfig,
     WalReader,
@@ -534,7 +534,7 @@ fn promote(dir: &Path) -> Result<(), String> {
     std::fs::write(&file, b"").map_err(|e| format!("could not create {}: {e}", file.display()))?;
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(PROMOTE_POLL);
         // The server is writing the control file meanwhile: a read that
         // fails is tried again.
         if let Ok(d) = control()
@@ -1444,7 +1444,7 @@ fn standby(
     let halt = AtomicBool::new(false);
     let end = std::thread::scope(|s| {
         // Passes the replay position to the receiver's feedback, and
-        // watches for the promote file (every 100ms at least).
+        // watches for the promote file (every PROMOTE_POLL at least).
         let watcher = s.spawn(|| {
             let mut consistent = false;
             let end = loop {
@@ -1495,7 +1495,7 @@ fn standby(
                 if let Some(e) = standby.error() {
                     break StandbyEnd::Failed(e);
                 }
-                standby.wait_replayed(Lsn(at.0 + 1), Duration::from_millis(100));
+                standby.wait_replayed(Lsn(at.0 + 1), PROMOTE_POLL);
             };
             halt.store(true, Ordering::SeqCst);
             end

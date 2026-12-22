@@ -53,6 +53,21 @@ restartpoint and no page writes at promotion, the replay pool becomes the
 engine's pool, and fast promotion with an END_OF_RECOVERY record. The
 measurements behind it are in docs/PROGRESS.md (resume point 24).
 
+### Promote file check every 10ms (resume point 26)
+
+Decided by recommendation (2026-12-22), to move into DESIGN.md
+[전환과 타임라인] when the user says so. It replaces "대기 사본은 100ms마다
+그 파일을 확인한다" there.
+
+- The standby looks for the promote file, and `tidemark promote` reads the
+  control file for the finished promotion, every 10ms
+  (`wal::standby::PROMOTE_POLL`) instead of every 100ms. The two checks
+  were about 100ms of a 0.5s promotion; a stat and a small file read every
+  10ms cost nothing next to replay.
+- PostgreSQL signals the postmaster (pg_ctl reads postmaster.pid). Here
+  there is no pid file or data directory lock yet, so a signal has no
+  target; polling stays.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

@@ -48,6 +48,12 @@ use crate::txn::Xid;
 /// signal file).
 pub const PROMOTE_FILE: &str = "promote";
 
+/// How often the standby looks for the promote file and `tidemark promote`
+/// for the finished promotion. A file check (and a control file read) every
+/// 10ms costs nothing next to replay; at 100ms the two checks added about
+/// 100ms to a promotion of 0.5s (PostgreSQL signals instead of polling).
+pub const PROMOTE_POLL: Duration = Duration::from_millis(10);
+
 /// How long the replay thread waits for new WAL before checking for stop.
 const POLL: Duration = Duration::from_millis(50);
 

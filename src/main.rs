@@ -68,6 +68,7 @@ use tidemark::wal::control::RecoveryTarget;
 use tidemark::wal::standby::PROMOTE_FILE;
 use tidemark::wal::{
     ArchiveDir, Background, ControlData, ControlFile, Engine, Standby, StartOptions, WalConfig,
+    WalReader,
 };
 
 /// The fencing token of a single-mode server (DESIGN: ignored there).
@@ -106,6 +107,10 @@ usage:
                                             a standby of the source by copying only the
                                             changed pages (the target stopped); --archive
                                             also supplies the target's removed WAL
+  tidemark walstats -D <dir> [--start X/Y] [--end X/Y]
+                                            WAL volume by record type (default: from the
+                                            last checkpoint's redo point to the end of WAL;
+                                            the server may be running)
   tidemark witness -D <dir> [-c name=value]...  run the witness (writer lease, automatic failover;
                                             settings in <dir>/witness.conf)
   tidemark --version";
@@ -133,6 +138,7 @@ fn main() -> ExitCode {
         }),
         Some("make-standby") => make_standby(&args[1..]),
         Some("rewind") => rewind(&args[1..]),
+        Some("walstats") => walstats(&args[1..]),
         Some("witness") => parse_args(&args[1..]).and_then(|(dir, opts)| witness(&dir, &opts)),
         Some("--version" | "-V") => {
             println!("tidemark {}", env!("CARGO_PKG_VERSION"));
@@ -547,6 +553,44 @@ fn promote(dir: &Path) -> Result<(), String> {
         WAIT.as_secs(),
         dir.display()
     ))
+}
+
+/// `tidemark walstats`: WAL volume by record type (PostgreSQL's
+/// `pg_waldump --stats=record`), read from the data directory.
+fn walstats(args: &[String]) -> Result<(), String> {
+    let (mut dir, mut start, mut end) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "-D" => {
+                dir = it.next().map(PathBuf::from);
+                continue;
+            }
+            "--start" => &mut start,
+            "--end" => &mut end,
+            other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
+        };
+        let v = it.next().ok_or_else(|| format!("{a} needs an LSN (X/Y)"))?;
+        *slot = Some(Lsn::parse(v).ok_or_else(|| format!("invalid LSN \"{v}\""))?);
+    }
+    let dir = dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?;
+    let backend = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
+    let fence = FixedFence(FENCE);
+    let (_, data) =
+        ControlFile::open(backend.clone(), Arc::new(fence)).map_err(|e| e.to_string())?;
+    let history = tidemark::wal::timeline::load(backend.as_ref(), &fence, None, data.timeline)
+        .map_err(|e| e.to_string())?;
+    let start = start.unwrap_or(data.redo);
+    let cfg = WalConfig {
+        timeline: data.timeline,
+        ..WalConfig::default()
+    };
+    let mut rd = WalReader::new(backend, cfg, start, None)
+        .map_err(|e| e.to_string())?
+        .with_history(history);
+    let stats = tidemark::wal::walstats::collect(&mut rd, start, end).map_err(|e| e.to_string())?;
+    print!("{}", stats.report());
+    Ok(())
 }
 
 /// `tidemark make-standby` (DESIGN r22): records the standby request in

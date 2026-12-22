@@ -5,6 +5,9 @@
 # connections. Checks the balances afterwards. Writes
 # $RESULTS/recovery.csv.
 #   SCALE=10 CLIENTS=4 TXNS=5000 ROUNDS=3 bench/recovery.sh
+# WALSTATS=1 also writes the run's WAL by record type, read before the
+# restart (tidemark walstats, pg_waldump --stats=record), to
+# $RESULTS/walstats-<system>-<round>.txt.
 source "$(dirname "$0")/lib.sh"
 
 SCALE=${SCALE:-10}
@@ -36,6 +39,14 @@ for sys in $SYSTEMS; do
         after=$(psql_to "$sys" -At -c "SELECT pg_current_wal_lsn()")
         wal=$(( $(lsn_bytes "$after") - $(lsn_bytes "$before") ))
         kill9 "$sys" "$dir"
+        if [ -n "${WALSTATS:-}" ]; then
+            out=$RESULTS/walstats${TAG:+-$TAG}-$sys-$round.txt
+            if [ "$sys" = tidemark ]; then
+                "$TIDEMARK" walstats -D "$dir/data" --start "$before" --end "$after" >"$out"
+            else
+                "$PGBIN/pg_waldump" --stats=record -p "$dir/data/pg_wal" -s "$before" -e "$after" >"$out"
+            fi
+        fi
         start=$(date +%s.%N)
         if [ "$sys" = tidemark ]; then start_tm "$dir" "${HOLD[@]}"; else start_pg "$dir"; fi
         secs=$(echo "$(date +%s.%N) - $start" | bc)

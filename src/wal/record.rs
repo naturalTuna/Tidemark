@@ -291,6 +291,12 @@ fn decode_block(r: &mut Reader<'_>) -> Result<BlockRef> {
 
 /// The free-space hole of a page image, if the page has a valid header and
 /// the hole is all zeros; otherwise no hole.
+/// The bytes a full page image takes in a record: the page without its
+/// hole, and the hole's offset and length.
+pub fn image_stored_len(page: &[u8]) -> usize {
+    page.len() - hole(page).1 + 4
+}
+
 fn hole(page: &[u8]) -> (usize, usize) {
     match PageHeader::decode(page) {
         Ok(h) => {

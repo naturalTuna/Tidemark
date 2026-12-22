@@ -10,6 +10,7 @@ pub mod recovery;
 pub mod standby;
 pub mod syncrep;
 pub mod timeline;
+pub mod walstats;
 
 use crate::storage::StorageError;
 

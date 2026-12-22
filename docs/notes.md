@@ -46,58 +46,12 @@ when the user says so. It replaces "--archive로 읽기는 이후" there.
   source side fall back to the archive would need the protocol to carry
   "missing" instead of an error).
 
-### Decision needed: faster promotion (unresolved item 6, 2026-12-22)
+### Faster promotion (unresolved item 6)
 
-Measured (bench/failover.sh tm-manual, scale 1 TPC-B 4 clients, vCPU 0,1,
-after the two fixes below): about 1.4~1.5s from the kill to the first write
-on the standby (PG 0.15s). Where it goes, from the new server log lines:
-
-| part | ms |
-|---|---|
-| kill -> promote request seen (CLI start, 100ms file poll) | ~120 |
-| standby's last restartpoint: ~350 replayed pages written and synced | 380~510 |
-| normal start: replay the same ~2.7MB again from the restartpoint's redo | 43 |
-| normal start: write the same ~350 pages again | 380~520 |
-| new timeline: copy the switch segment (16MB written and synced) | 110~600 |
-| end-of-recovery checkpoint | 23~83 |
-| ready -> first write seen (CLI 100ms poll, psql) | ~110 |
-
-Fixed without changing a decision: the buffer pool's 128MB was allocated
-and zeroed frame by frame (120~160ms per pool, and a promotion makes two:
-replay and engine) - now one anonymous mmap; the segment copy reads only
-the bytes before the switch point. Together 1.6~2.0s -> 1.4~1.5s.
-
-The rest is DESIGN [승격 절차] (r22): "restartpoint -> control file ->
-normal start path (archive recovery, end-of-recovery checkpoint)". The pages
-are written twice and the WAL since the last checkpoint record replayed
-twice, because the start path rebuilds everything the standby had in
-memory. PostgreSQL's startup process keeps its buffers (shared buffers),
-writes an end-of-recovery record instead of a checkpoint and asks the
-checkpointer for one in the background (fast promotion, 9.3+).
-
-Options:
-- A. Keep. Simple and crash safe by construction (every crash point ends
-  in a plain archive recovery), ~1.4s.
-- B. No restartpoint and no page writes at promotion: the standby drops
-  its replayed pages (the WAL holds them, it is durable locally) and the
-  start replays from the control file's checkpoint. Saves ~0.4s. Small
-  change; cost: the start replays from the last restartpoint (at most
-  checkpoint_timeout of WAL, replay here ~60MB/s) instead of the last
-  checkpoint record.
-- C. B plus fast promotion: the start of an archive recovery ending in a
-  promotion keeps the replayed pages in the engine's pool (the replay pool
-  becomes the engine pool with the WAL attached), writes an end-of-recovery
-  record on the new timeline instead of the checkpoint and lets the
-  background checkpointer write the pages. Saves another ~0.4s (to about
-  0.3~0.5s, the segment copy and the CLI polls are left). A crash before
-  that checkpoint replays from the old checkpoint across the timeline
-  switch (history already allows it; PostgreSQL does the same).
-  The control file's request must be cleared by the end-of-recovery record's
-  control write instead of the checkpoint's.
-
-Recommendation: B then C, as their own step (B is one unit; C two:
-pool handover, then the end-of-recovery record and its recovery tests).
-Not started: both change r22's procedure.
+Decided 2026-12-22 (option B then C) and moved to DESIGN.md r40: no
+restartpoint and no page writes at promotion, the replay pool becomes the
+engine's pool, and fast promotion with an END_OF_RECOVERY record. The
+measurements behind it are in docs/PROGRESS.md (resume point 24).
 
 ## Constraints to enforce later
 

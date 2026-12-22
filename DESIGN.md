@@ -4,6 +4,8 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r40 (2026-12-22)
+  - [수정] [전환과 timeline]의 승격 절차(r22): 승격 때 restartpoint와 재생한 페이지 쓰기를 하지 않는다. 기동은 재생에 쓴 버퍼 풀을 그대로 엔진의 풀로 쓰고, 대기 사본의 승격으로 시작한 아카이브 복구는 종료 체크포인트 대신 END_OF_RECOVERY 레코드와 control 파일 쓰기 한 번으로 새 timeline에 들어간 뒤 체크포인트를 checkpointer에 맡긴다 (PG fast promotion). (사용자 지시로 추천안 B 다음 C, docs/notes.md "Decision needed: faster promotion"에서 이동)
 - r39 (2026-12-22)
   - [수정] [프로토콜]의 파라미터 항목(r34): prepared 문장은 "항상 custom plan" 대신 바인딩과 최적화를 한 번 하고 그 물리 계획(generic plan)을 캐시한다. 실행마다 파라미터를 값으로 바꾸고 인덱스 key 범위만 그 값으로 정한다 (사용자 지시로 추천안 B, docs/notes.md "결정 필요: prepared 문장의 실행 계획 재사용"에서 이동).
 - r38 (2026-12-18)
@@ -877,7 +879,11 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   서버는 기동 시 남아 있던 promote 파일을 지운다 (PG와 같음, r23). 명령이 시간 초과로 끝나도 파일은 남기며 다음 기동이 지운다.
   근거(r23): 요청이 Standby에서 End로 바뀐 시점에는 control 파일의 timeline이 아직 옛 값이라 새 timeline을 출력할 수 없다.
   근거: pid 파일이 없어 신호를 보낼 대상이 없다. 파일은 PG의 promote 신호 파일과 같은 역할이다. 원격 승격 명령은 18단계(witness, r16 인증)에서.
-- 승격 절차(같은 프로세스): 수신기 정지 → 로컬에 flush된 WAL 끝까지 재생 → restartpoint → control 파일의 복구 요청을 Standby에서 End(아카이브 경로 유지)로 한 번에 바꿈 → promote 파일 삭제 → 대기 사본 리스너 닫기 → 일반 기동 경로(아카이브 복구가 새 timeline, history, 종료 체크포인트로 요청 삭제) → 클라이언트 포트, sender, archiver(설정대로).
+- 승격 절차(같은 프로세스, r40으로 개정): 수신기 정지 → 로컬에 flush된 WAL 끝까지 재생 → control 파일의 복구 요청을 Standby에서 End(아카이브 경로 유지)로 한 번에 바꿈 → promote 파일 삭제 → 대기 사본 리스너 닫기 → 일반 기동 경로(아카이브 복구가 새 timeline, history, END_OF_RECOVERY 레코드와 control 파일 쓰기로 요청 삭제) → 클라이언트 포트, sender, archiver(설정대로) → checkpointer가 바로 체크포인트.
+  r40: 승격 때 restartpoint와 재생한 페이지 쓰기를 하지 않는다. 재생한 페이지는 버리고(그 WAL은 로컬에 flush되어 있음), 기동이 control 파일의 체크포인트(마지막 restartpoint)부터 다시 재생한다. 근거: restartpoint는 마지막으로 재생한 체크포인트 레코드까지만 control 파일을 옮길 수 있어, 기동은 어차피 그 redo부터 다시 재생하고 같은 페이지를 다시 쓴다 (측정: 승격 약 1.4초 중 restartpoint 0.3~0.5초). 대가: 다시 재생할 WAL이 마지막 restartpoint부터라 checkpoint_timeout만큼까지 늘 수 있다(재생은 페이지 쓰기보다 훨씬 빠름).
+  r40: 모든 기동은 재생에 쓴 버퍼 풀을 그대로 엔진의 풀로 쓴다(재생 뒤 flush 제어를 운영용으로 바꾸고 WAL을 붙임). 재생한 페이지는 종료 체크포인트(또는 아래 fast promotion 뒤 checkpointer)가 쓴다. 재생 중 페이지를 쓸 때의 일관 지점 규칙(backup_end)은 그대로다. 근거: 재생한 뒤 모든 페이지를 쓰고 같은 크기의 풀을 다시 만들 이유가 없다(PG startup process도 shared buffers에 재생).
+  r40 fast promotion: 대기 사본의 승격으로 시작한 아카이브 복구(같은 프로세스에서 승격 뒤의 기동만; 크래시 뒤 재기동의 End 요청, restore, 크래시 복구, reader 승격은 종래대로 종료 체크포인트)는 새 timeline의 history·세그먼트를 만든 뒤 END_OF_RECOVERY 레코드(Xlog info 5, main = 새 timeline u32, 이전 timeline u32; redo 없음)를 쓰고 flush한 다음, control 파일 한 번 쓰기로 새 timeline, 요청 삭제, backup_end 지움, InProduction, next_xid/next_oid를 기록한다. checkpoint/redo는 옛 값(마지막 restartpoint) 그대로이고, checkpointer에 체크포인트를 바로 요청한다. 그 체크포인트 전에 크래시하면 다음 기동은 크래시 복구로 옛 체크포인트부터 history를 따라(분기점까지 옛 timeline, 그 뒤 새 timeline) WAL 끝까지 재생한다. 근거: 쓰기를 받기 전에 페이지를 모두 쓰는 시간(측정 약 0.4초)을 없앤다. PG 9.3+ fast promotion과 같다 (PG는 end-of-recovery 레코드 뒤 RequestCheckpoint(CHECKPOINT_FORCE)).
+  비교: Oracle의 failover(ACTIVATE STANDBY / Data Guard)는 미적용 redo를 적용한 뒤 바로 열고 체크포인트를 기다리지 않는다. Tidemark의 남은 시간은 새 timeline 세그먼트 복사(16MB 쓰기와 fsync)와 promote 파일·CLI 확인 주기다.
   근거: 기존 아카이브 복구를 그대로 써서 새 코드가 적고, 중간에 크래시해도 재기동이 End 요청으로 승격을 마친다. 대기 사본에서 무시하던 archive_mode, max_wal_senders는 승격 뒤 적용된다.
   End 요청의 목표 timeline은 현재 timeline으로 고정한다 (r23): latest로 두면 아카이브에 다른 노드가 만든 더 새로운 timeline이 있을 때 그쪽을 따라간다.
   재생 위치가 일관 지점(백업 끝) 전이면 승격을 거절한다 (r23): control 파일은 대기 사본 그대로 두고 프로세스는 오류로 종료하며, 재시작하면 대기 사본으로 이어진다. End로 바꾸면 이후 기동이 매번 일관 지점 오류로 실패한다.

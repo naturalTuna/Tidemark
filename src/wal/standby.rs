@@ -186,7 +186,7 @@ impl Replayer {
                     seen = flushed;
                 }
             }
-            if shared.finish.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
+            if promoting(shared) {
                 // Promotion: nothing is appended any more (the receiver
                 // has stopped), so this is the whole local WAL.
                 let began = Instant::now();
@@ -207,6 +207,13 @@ impl Replayer {
             }
             Ok(())
         })();
+        if r.is_ok() && promoting(shared) {
+            // No restartpoint and no page writes (DESIGN r40): the start
+            // that ends the promotion replays from the control file's
+            // checkpoint anyway, so the replayed pages are dropped; their
+            // WAL is flushed locally.
+            return Ok(());
+        }
         if r.is_ok() {
             self.restartpoint(wal)?;
         }
@@ -214,6 +221,11 @@ impl Replayer {
         self.pool.flush_all()?;
         r
     }
+}
+
+/// Replay ends for a promotion (not a stop).
+fn promoting(shared: &Shared) -> bool {
+    shared.finish.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst)
 }
 
 impl Standby {
@@ -414,10 +426,12 @@ impl Standby {
         self.halt()
     }
 
-    /// Ends standby mode for a promotion (DESIGN r22): replays the rest of
-    /// the local WAL, makes a last restartpoint, and replaces the standby
-    /// request in the control file by a recovery to the end of the WAL on
-    /// this timeline (keeping the archive), in one write. The next
+    /// Ends standby mode for a promotion (DESIGN r22, r40): replays the
+    /// rest of the local WAL, drops the replayed pages (no restartpoint:
+    /// the next start replays from the control file's checkpoint), and
+    /// replaces the standby request in the control file by a recovery to
+    /// the end of the WAL on this timeline (keeping the archive), in one
+    /// write. The next
     /// [`super::Engine::start`] then finishes the promotion as an archive
     /// recovery: new timeline, history file, checkpoint. A crash after the
     /// control file write still ends promoted.
@@ -756,9 +770,12 @@ mod tests {
         ship(&p, &s);
         // Not waiting for replay: promotion replays the rest itself.
         let end = p.wal().flushed_lsn();
+        let fence = || -> Arc<dyn FenceSource> { Arc::new(FixedFence(FENCE)) };
+        let before = ControlFile::open(sm.clone(), fence()).unwrap().1;
         assert_eq!(s.promote(Some(7)).unwrap(), end);
 
-        let fence = || -> Arc<dyn FenceSource> { Arc::new(FixedFence(FENCE)) };
+        // No restartpoint at the replayed checkpoint record (DESIGN r40):
+        // the start replays from the base backup's checkpoint.
         assert!(!Standby::requested(sm.clone(), fence()).unwrap());
         let data = ControlFile::open(sm.clone(), fence()).unwrap().1;
         assert_eq!(data.epoch, 7, "the epoch of an ordered promotion");
@@ -771,6 +788,10 @@ mod tests {
             })
         );
         assert_eq!(data.timeline, 1);
+        assert_eq!(
+            (data.checkpoint, data.redo),
+            (before.checkpoint, before.redo)
+        );
 
         let e = engine(&sm).unwrap();
         let info = e.recovery_info().unwrap();

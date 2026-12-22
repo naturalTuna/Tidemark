@@ -64,9 +64,41 @@ Decided by recommendation (2026-12-22), to move into DESIGN.md
   (`wal::standby::PROMOTE_POLL`) instead of every 100ms. The two checks
   were about 100ms of a 0.5s promotion; a stat and a small file read every
   10ms cost nothing next to replay.
-- PostgreSQL signals the postmaster (pg_ctl reads postmaster.pid). Here
-  there is no pid file or data directory lock yet, so a signal has no
-  target; polling stays.
+- PostgreSQL signals the postmaster (pg_ctl reads postmaster.pid). The
+  data directory lock (below) now names the pid, but a signal handler
+  could only set a flag that the standby would still poll, so polling
+  stays.
+
+### Data directory lock (resume point 27)
+
+Decided by recommendation (2026-12-22), to move into DESIGN.md when the
+user says so (it changes [전환과 타임라인] "pid 파일이 없어 신호를 보낼
+대상이 없다" and the rewind limit "대상 서버 실행 여부 확인 없음").
+
+- `<dir>/tidemark.pid`, held with an exclusive `flock` (std
+  `File::try_lock`) for the life of the process; text: pid, role, port,
+  start time (`server::pidfile`). The lock decides, the text is for
+  messages. The file is never removed (unlinking a locked file would let a
+  second server lock a new file of the same name). A probe takes a shared
+  lock and never creates the file; `acquire` retries for about 100ms so a
+  probe does not make a start fail.
+- `tidemark server` (writer or standby) locks first, before reading
+  anything; a second server stops with the holder's pid.
+- Readers take no lock on the shared directory: on real shared storage
+  `flock` does not reach across nodes, and epoch and lease fencing decide.
+  A promoted reader takes the lock if it can and otherwise warns (a frozen
+  old writer on the same host may still hold it). On one host the lock
+  then refuses a restarted old writer before it asks the witness.
+- restore, rewind and make-standby refuse a locked target and hold the
+  lock while they change it (a rewind dry run only checks, leaving no
+  file). rewind refuses a running source directory (use
+  `--source-address`). promote fails at once when no server holds the
+  lock, instead of waiting 60 seconds. walstats and initdb do not look.
+- Comparison: PostgreSQL judges postmaster.pid by whether the pid is
+  alive (plus a shared memory key), so a reused pid can fool it and a
+  stale file needs cleanup; the kernel drops a `flock` when the process
+  dies. Oracle locks `lk<SID>` the same way. Neither works across hosts
+  on network file systems.
 
 ## Constraints to enforce later
 

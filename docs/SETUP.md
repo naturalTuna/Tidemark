@@ -222,7 +222,7 @@ sync_timeout = 10s           # sync에서 커밋이 이만큼 기다리면 async
 
 ```sh
 kill -TERM <A의 pid>                                  # 종료 체크포인트까지 B가 받을 때를 기다린다
-./target/release/tidemark promote -D ~/standby       # B: 새 timeline 출력 (최대 60초 대기)
+./target/release/tidemark promote -D ~/standby       # B: 새 timeline 출력 (최대 60초 대기, 서버가 없으면 바로 오류)
 ./target/release/tidemark make-standby -D ~/data [--archive /backup/arch]   # A: 대기 사본으로
 ./target/release/tidemark server -D ~/data           # A가 B를 따라간다
 ```
@@ -237,7 +237,7 @@ kill -TERM <A의 pid>                                  # 종료 체크포인트�
 
 ```sh
 ./target/release/tidemark promote -D ~/standby       # B: 받은 WAL까지로 승격 (async라 마지막 커밋 일부는 없을 수 있다)
-# A의 서버가 멈춰 있는지 확인한 뒤 (rewind는 확인하지 못한다), B가 실행 중이면 복제 포트에서:
+# A의 서버가 실행 중이면 rewind가 거절한다(데이터 디렉터리 잠금 tidemark.pid). B가 실행 중이면 복제 포트에서:
 ./target/release/tidemark rewind -D ~/data --source-address B:5433 [--archive /backup/arch] [--dry-run]
 ./target/release/tidemark server -D ~/data           # A가 B의 대기 사본으로 재생하고 따라간다
 ```

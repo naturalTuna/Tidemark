@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-22 (데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -117,7 +117,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    단위 2(완료): 네트워크 소스. `tidemark rewind -D <dir> --source-address host:port [--secret-file <file>]`(비밀은 기본으로 대상 tidemark.conf의 replication_secret_file; `--secret-file`은 DESIGN에 없던 세부로 추천대로 추가). 복제 포트에서 HMAC 인증(r16) 뒤 `Start` 대신 `Rewind`로 세션을 연다: 서버가 `RewindInfo`(timeline, 세그먼트 크기, next_xid, next_oid, history)를 보내고, 클라이언트 요청 하나에 답 하나 — `Hold`(분기점부터 WAL 보존, 이미 지워졌으면 거절), `Relations`(목록과 길이), `ReadRel`(디스크의 페이지, 잘린 파일은 새 길이까지), `ReadWal`(flush된 WAL만, `read_flushed`), `End`(insert 위치까지 flush한 위치). 코드: 서버 `replication::rewind`, 클라이언트 `backup::rewind::RemoteSource`, `Source` trait을 `info()`/`hold()`로 정리하고 `read_wal`이 끝 위치 뒤를 0으로 채움(복사 중 소스가 더 쓴 WAL은 대기 사본이 스트리밍으로 받음). 대상 WAL 스캔이 소스의 wal_sender_timeout보다 오래 걸릴 수 있어 첫 교환 뒤 연결을 닫고 복사 때 다시 연다(timeline이 바뀌었으면 오류, hold는 새 연결마다 다시 요청). 세션은 max_wal_senders 한 자리를 쓰고 끝나면 hold를 푼다. 테스트: `backup::rewind::tests` 2개 추가(실행 중인 새 운영 노드에서 rewind — 버퍼 풀에만 있던 페이지도 WAL로 맞춰지고 복사 뒤 쓴 행은 없음, 틀린 비밀·세그먼트 크기 거절; 체크포인트가 분기 세그먼트를 지운 소스는 아무것도 바꾸기 전에 거절), 프로토콜 roundtrip, tests/standby.rs `a_killed_old_primary_is_rewound_from_the_running_new_primary`(B가 실행 중이고 rewind 동안 단건 INSERT 100개를 받는 중에 A를 rewind → A가 대기 사본으로 따라잡고 승격하면 400행, A의 분기 쓰기 없음). 전체 `cargo test`(vCPU 0,1, -j 2) 통과.
    발견한 한계: 실행 중인 소스가 분기 뒤 체크포인트로 분기 세그먼트를 지웠으면 거절된다(PG도 소스 pg_wal에 없으면 restore_command 필요; 단위 3의 --archive 후보와 같은 문제). 소스 디스크의 페이지를 그대로 읽으므로 rewind된 노드는 `End` 위치까지 재생해야 일관된다(backup_end로 강제). 남은 단위: 3 SETUP.md·한계 정리.
    단위 3(완료): 대상 WAL을 아카이브에서 읽기와 문서. `--archive`(또는 대상의 기존 Standby 요청의 아카이브)를 공통 체크포인트 찾기와 redo 지점부터의 스캔에도 쓴다: 로컬 세그먼트가 먼저이고 없는 것만 아카이브에서 읽으며 데이터 디렉터리에 복사하지 않는다(dry run도 읽기 전용; 대기 사본이 같은 아카이브에서 복원). 코드: `WalReader::with_archive_fallback`, `backup::rewind`의 `TargetWal`(RecordFetcher 대신 WalReader로 한 레코드씩 거슬러 감), 오류 `Archive`, TargetWalMissing 메시지에 --archive 안내. DESIGN에 없던 세부라 추천대로 정하고 `docs/notes.md`에 반영 대기로 기록(DESIGN r38의 "--archive로 읽기는 이후"를 대체할 내용). 테스트: `wal::log::tests::reader_falls_back_to_the_archive_without_restoring`, `backup::rewind::tests::removed_target_wal_is_read_from_the_archive`(정상 종료로 공통 체크포인트 세그먼트가 지워진 옛 운영 노드를 아카이브로 rewind → 새 운영 노드와 같은 행; fallback을 끄면 실패함을 확인). SETUP.md 장애 전환 절을 rewind 절차·오류별 대처로 바꿈, CLI 도움말 갱신. 전체 `cargo test`(vCPU 0,1, -j 2) 통과.
-   남은 한계: 소스(실행 중인 새 운영 노드)가 분기 세그먼트를 지웠으면 여전히 거절(`Hold`가 먼저 거절; 아카이브로 대신하려면 프로토콜이 "없음"을 알려야 함), 대상 서버 실행 여부 확인 없음(데이터 디렉터리 잠금 없음), 대상의 다른 timeline history 파일은 남음, 대상 tidemark.conf의 archive_dir은 읽지 않음(--archive로 명시).
+   남은 한계: 소스(실행 중인 새 운영 노드)가 분기 세그먼트를 지웠으면 여전히 거절(`Hold`가 먼저 거절; 아카이브로 대신하려면 프로토콜이 "없음"을 알려야 함), (해소, 재개 지점 27번) 대상 서버 실행 여부 확인, 대상의 다른 timeline history 파일은 남음, 대상 tidemark.conf의 archive_dir은 읽지 않음(--archive로 명시).
    다음 추천: 다음 후보 4개가 끝났으므로 보류 목록에서 고른다. 추천은 원인 미확인의 정합성 의심 2건(reader 페이지 미래 읽기 테스트 실패, reader CREATE INDEX의 indcheckxmin 부재) 재현 시도, 이어서 TPC-B 동시성 3~4 vCPU 측정(VM 조치 필요 여부 확인).
 
 16. (완료, 2026-12-18~19) 원인 미확인 정리: 정합성 의심 2건(reader CREATE INDEX — 해소, 종료 체크포인트 뒤 running-xacts 기록 — 재현 후 수정), reader 미래 읽기 테스트는 재현 안 됨(실패 시 진단 정보를 남기게 함), witness 후보 테스트 간헐 실패 수정. 자세한 것은 보류 목록.
@@ -222,7 +222,16 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
      효과(bench/recovery.sh scale 10, 4 클라이언트 × 5,000, vCPU 0,1, 직전 커밋 d5ad181과 1회씩): 크래시 복구 **13.7초 → 5.2초**(24번의 PG 5.4초). 로그: 재생 0.85~0.92초로 같고, 종료 체크포인트(9,145~9,150페이지) 12.7초 → 4.2초. 남은 쓰기는 accounts의 흩어진 블록이라 묶음이 짧다: 더 줄이려면 여러 스레드로 동시에 쓰기(이번에는 안 함).
    - `a838e95` wal: promote 파일 확인과 `tidemark promote`의 완료 확인 주기 100ms → 10ms(`PROMOTE_POLL`). DESIGN 878행 "100ms마다"와 달라 `docs/notes.md`에 추천대로 정한 항목으로 기록(DESIGN 반영 대기). PG는 pid 파일로 신호를 보내지만 여기는 pid 파일·데이터 디렉터리 잠금이 없다.
      효과(bench/failover.sh tm-manual, vCPU 0,1, 이전·이후 바이너리 교대 2회): 이전 0.64·0.42초, 이후 0.41·0.75초. 회차 간 변동(약 ±0.2초)이 기대 효과(약 0.1초)보다 커서 차이를 말할 수 없다. 남은 몫은 25번대로 세그먼트 복사와 재생.
-   다음 추천: (1) 데이터 디렉터리 잠금(pid 파일): rewind·promote가 대상 서버 실행 여부를 확인하지 못하는 한계(38번)와 promote 신호 전달을 함께 푼다. DESIGN에 없는 결정이라 먼저 설계 확인. (2) 복구 끝 페이지 쓰기 병렬화(효과 측정 뒤 판단). (3) 점 조회 4 vCPU 재측정(사용자가 정할 때).
+   다음 추천: (1) (27번에서 완료) 데이터 디렉터리 잠금(pid 파일): rewind·promote가 대상 서버 실행 여부를 확인하지 못하는 한계(38번)와 promote 신호 전달을 함께 푼다. DESIGN에 없는 결정이라 먼저 설계 확인. (2) 복구 끝 페이지 쓰기 병렬화(효과 측정 뒤 판단). (3) 점 조회 4 vCPU 재측정(사용자가 정할 때).
+
+27. (완료, 2026-12-22) 26번의 다음 추천 (1) 데이터 디렉터리 잠금. DESIGN에 없는 결정이라 설계를 먼저 제시하고 사용자 동의("추천대로")로 진행, `docs/notes.md` "Data directory lock"에 기록(DESIGN 반영 대기). 단위 3개.
+   - `edb4f15` server: `server::pidfile`. `<dir>/tidemark.pid`에 flock 배타 잠금(std `File::try_lock`, unsafe 없음)을 프로세스 수명 동안 쥐고 pid·역할·포트·시작 시각을 적는다. 잠금이 기준이고 내용은 메시지용, 파일은 지우지 않는다. 확인은 공유 잠금으로 하고 파일을 만들지 않는다.
+   - `6877c92` main: `tidemark server`(writer, 대기 사본)가 맨 먼저 잠근다: 같은 디렉터리의 두 번째 서버는 "a server (pid N, server) is running on data directory"로 끝난다. reader는 공유 디렉터리를 잠그지 않고(실제 공유 스토리지에서는 노드 사이에 flock이 없고 fencing이 기준), 승격한 reader는 잠글 수 있으면 잠그고 아니면 경고. 그래서 한 호스트에서는 다시 띄운 옛 writer를 witness보다 잠금이 먼저 거절한다(`tests/fencing.rs` 단언 변경, witness 거절은 다른 테스트가 계속 다룸).
+   - `8bb5bdd` main: restore·rewind·make-standby는 대상이 잠겨 있으면 거절하고 작업 중 잠금을 쥔다(rewind --dry-run은 확인만). rewind는 실행 중인 소스 디렉터리를 거절하고 `--source-address`를 안내. promote는 서버가 없으면 60초 기다리지 않고 바로 실패. 테스트 `tests/server.rs` `binary_initdb_server_and_sigterm`(두 번째 서버, 도구 5개, 서버 없는 promote), `tests/standby.rs` 단언 변경(실행 중인 primary·standby의 make-standby가 잠금으로 거절).
+   전체 `cargo test`(vCPU 0,1, -j 2, --test-threads=2) 651개 통과.
+   PG와 비교: postmaster.pid는 pid 생존과 공유 메모리 키로 판단해 pid 재사용에 속을 수 있고 남은 파일 정리가 필요하다. flock은 프로세스가 죽으면 커널이 푼다. Oracle `lk<SID>`와 같은 방식. 둘 다 네트워크 파일시스템의 여러 호스트 사이에서는 쓸 수 없다.
+   promote 신호 전달은 하지 않았다: 신호 처리기는 플래그만 세울 수 있어 10ms 확인과 차이가 없다.
+   다음 추천: (1) 복구 끝 페이지 쓰기 병렬화(효과 측정 뒤 판단). (2) 점 조회 4 vCPU 재측정(사용자가 정할 때). (3) 대기 사본이 writer epoch를 보지 않는 한계(38번)나 sd_notify 같은 운영 항목.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -254,7 +263,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 - 승격 시 reader 세션이 끊김(PolarDB는 유지), 전환 시간 = lease 만료 + 크래시 복구(버퍼 풀 이어 쓰기 없음).
 - 스토리지 레벨 fencing 없음(fence 검사 뒤 멈췄던 옛 writer의 쓰기 하나가 공유 스토리지에 떨어질 수 있음).
 - 새 writer 주소 등록소 없음(primary_address 목록에 없으면 못 찾음), 클라이언트 쪽 전환(target_session_attrs류 안내, 프록시) 없음.
-- (38번에서 해소) pg_rewind. 남은 것: 소스가 분기 세그먼트를 지웠으면 거절(아카이브로 대신하지 않음), 대상 서버 실행 여부 확인 없음, 대기 사본이 writer epoch를 보지 않음.
+- (38번에서 해소) pg_rewind. 남은 것: 소스가 분기 세그먼트를 지웠으면 거절(아카이브로 대신하지 않음), 대기 사본이 writer epoch를 보지 않음. (대상 서버 실행 여부 확인은 27번 데이터 디렉터리 잠금으로 해소)
 - witness가 하나(DESIGN 645행: witness가 죽어 있으면 운영 노드는 lease 만료 때 멈춘다 — 단일 장애점, 이중화는 범위 밖으로 둠).
 - 시험 안 한 구성: reader 여럿 + 대기 사본, 승격한 대기 사본 쪽으로 공유 스토리지 노드 되돌리기, 공유 스토리지 고장 프로세스 테스트.
 

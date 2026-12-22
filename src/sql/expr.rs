@@ -715,43 +715,50 @@ impl Expr {
         }
     }
 
-    /// The direct subexpressions (not those inside a subquery's plan).
-    pub(super) fn children_mut(&mut self) -> Vec<&mut Expr> {
+    /// Calls `f` on each direct subexpression (not those inside a
+    /// subquery's plan), stopping at the first error. Allocates nothing:
+    /// it runs for every node of a prepared plan at every execution.
+    pub(super) fn try_for_each_child_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut Expr) -> Result<()>,
+    ) -> Result<()> {
         match self {
             Expr::Const(_)
             | Expr::Column(_)
             | Expr::Param(_)
             | Expr::TxnStart
-            | Expr::OuterParam(_) => Vec::new(),
-            Expr::Neg(a) | Expr::Not(a) => vec![a],
-            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => vec![arg],
-            Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => vec![l, r],
+            | Expr::OuterParam(_) => Ok(()),
+            Expr::Neg(a) | Expr::Not(a) => f(a),
+            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => f(arg),
+            Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
+                f(l)?;
+                f(r)
+            }
             Expr::Case { whens, otherwise } => {
-                let mut v: Vec<&mut Expr> = Vec::new();
                 for (c, t) in whens {
-                    v.push(c);
-                    v.push(t);
+                    f(c)?;
+                    f(t)?;
                 }
-                if let Some(o) = otherwise {
-                    v.push(o);
+                match otherwise {
+                    Some(o) => f(o),
+                    None => Ok(()),
                 }
-                v
             }
-            Expr::Like { arg, pattern, .. } => vec![arg, pattern],
+            Expr::Like { arg, pattern, .. } => {
+                f(arg)?;
+                f(pattern)
+            }
             Expr::InList { arg, list, .. } => {
-                let mut v: Vec<&mut Expr> = vec![arg];
-                v.extend(list.iter_mut());
-                v
+                f(arg)?;
+                list.iter_mut().try_for_each(f)
             }
-            Expr::Coalesce(args) | Expr::Func { args, .. } => args.iter_mut().collect(),
+            Expr::Coalesce(args) | Expr::Func { args, .. } => args.iter_mut().try_for_each(f),
             Expr::SubPlan(sp) => {
                 let sp = &mut **sp;
-                let mut v: Vec<&mut Expr> = match &mut sp.kind {
-                    SubKind::In(arg) => vec![arg],
-                    _ => Vec::new(),
-                };
-                v.extend(sp.params.iter_mut());
-                v
+                if let SubKind::In(arg) = &mut sp.kind {
+                    f(arg)?;
+                }
+                sp.params.iter_mut().try_for_each(f)
             }
         }
     }
@@ -775,11 +782,7 @@ impl Expr {
                     *self = Expr::Const(cast(v.clone(), *to, *mode)?);
                 }
             }
-            e => {
-                for c in e.children_mut() {
-                    c.bind_outer(values)?;
-                }
-            }
+            e => e.try_for_each_child_mut(&mut |c| c.bind_outer(values))?,
         }
         Ok(())
     }
@@ -793,10 +796,7 @@ impl Expr {
         if let Expr::SubPlan(sp) = self {
             f(sp)?;
         }
-        for c in self.children_mut() {
-            c.for_each_subplan(f)?;
-        }
-        Ok(())
+        self.try_for_each_child_mut(&mut |c| c.for_each_subplan(f))
     }
 
     /// Rewrites column references with `f` (e.g. to shift them when the

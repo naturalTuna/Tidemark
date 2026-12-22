@@ -20,7 +20,7 @@ use sqlparser::ast;
 use super::binder::{Bound, parse_expr};
 use super::datum::{format_float8, format_timestamp, parse_value};
 use super::error::{Result, SqlError, code};
-use super::expr::{Expr, cast};
+use super::expr::{CastMode, Expr, cast};
 use super::plan::OutCol;
 use super::planner::bind_all_index_bounds;
 use crate::lock::LockMode;
@@ -223,6 +223,18 @@ fn value(values: &[Value], i: usize) -> Result<Value> {
     })
 }
 
+/// Parameter `i` converted to `to`. A text value (a parameter of
+/// unspecified type) cast to a non-text type is parsed where it lies
+/// instead of being copied first, as `cast` would need.
+fn cast_param(values: &[Value], i: usize, to: DataType, mode: CastMode) -> Result<Value> {
+    match values.get(i) {
+        Some(Value::Text(s)) if !matches!(to, DataType::Text | DataType::Varchar(_)) => {
+            parse_value(to, s)
+        }
+        _ => cast(value(values, i)?, to, mode),
+    }
+}
+
 /// `e` with each parameter replaced by its value, and a conversion of a
 /// parameter applied to the value (so the planner sees `column = constant`).
 pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Result<Expr> {
@@ -233,7 +245,7 @@ pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Res
             let Expr::Param(i) = **arg else {
                 return Err(SqlError::internal("parameter cast"));
             };
-            Ok(Expr::Const(cast(value(values, i)?, *to, *mode)?))
+            Ok(Expr::Const(cast_param(values, i, *to, *mode)?))
         }
         Expr::SubPlan(_) => {
             let mut e = e.rebuild(&mut |c| instantiate_expr(c, values, now))?;
@@ -260,16 +272,14 @@ fn instantiate_mut(e: &mut Expr, values: &[Value], now: TimestampMicros) -> Resu
             let Expr::Param(i) = **arg else {
                 return Err(SqlError::internal("parameter cast"));
             };
-            *e = Expr::Const(cast(value(values, i)?, *to, *mode)?);
+            *e = Expr::Const(cast_param(values, i, *to, *mode)?);
         }
         e => {
             if let Expr::SubPlan(sp) = e {
                 sp.plan
                     .for_each_expr(&mut |x| instantiate_mut(x, values, now))?;
             }
-            for c in e.children_mut() {
-                instantiate_mut(c, values, now)?;
-            }
+            e.try_for_each_child_mut(&mut |c| instantiate_mut(c, values, now))?;
         }
     }
     Ok(())

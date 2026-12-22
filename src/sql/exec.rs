@@ -184,7 +184,30 @@ pub struct IndexScan {
     env: Arc<ExecEnv>,
     filter: Option<Expr>,
     tids: std::vec::IntoIter<Tid>,
-    seen: std::collections::HashSet<Tid>,
+    seen: SeenTids,
+}
+
+/// The TIDs an index scan has returned. Most scans return one row, so the
+/// first is kept apart and the set (hashing, an allocation) is used only
+/// from the second on.
+#[derive(Default)]
+struct SeenTids {
+    first: Option<Tid>,
+    rest: std::collections::HashSet<Tid>,
+}
+
+impl SeenTids {
+    /// Records `tid`; false if it was already recorded.
+    fn insert(&mut self, tid: Tid) -> bool {
+        match self.first {
+            None => {
+                self.first = Some(tid);
+                true
+            }
+            Some(f) if f == tid => false,
+            Some(_) => self.rest.insert(tid),
+        }
+    }
 }
 
 impl IndexScan {
@@ -198,7 +221,7 @@ impl IndexScan {
         env: Arc<ExecEnv>,
     ) -> Result<Self> {
         let mut tids = Vec::new();
-        for e in tree.scan(lower, upper)? {
+        for e in tree.scan_tids(lower, upper)? {
             if tids.len().is_multiple_of(CHECK_EVERY) {
                 env.check()?;
             }
@@ -210,7 +233,7 @@ impl IndexScan {
             env,
             filter,
             tids: tids.into_iter(),
-            seen: std::collections::HashSet::new(),
+            seen: SeenTids::default(),
         })
     }
 
@@ -1339,4 +1362,31 @@ pub fn run(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Vec<Row>> {
 pub fn run_instrumented(plan: &Plan, env: &Arc<ExecEnv>, ins: &mut Instrument) -> Result<Vec<Row>> {
     let mut op = build_with(plan, env, Some(ins))?;
     collect(op.as_mut())
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::SeenTids;
+    use crate::access::tuple::Tid;
+    use crate::storage::page::BlockNumber;
+    use crate::storage::slotted::SlotId;
+
+    fn tid(blk: u32, slot: u16) -> Tid {
+        Tid {
+            blk: BlockNumber(blk),
+            slot: SlotId(slot),
+        }
+    }
+
+    #[test]
+    fn seen_tids_reports_repeats_before_and_after_the_first() {
+        let mut s = SeenTids::default();
+        assert!(s.insert(tid(1, 1)));
+        assert!(!s.insert(tid(1, 1)));
+        assert!(s.insert(tid(1, 2)));
+        assert!(s.insert(tid(2, 1)));
+        assert!(!s.insert(tid(1, 2)));
+        assert!(!s.insert(tid(1, 1)));
+        assert!(!s.insert(tid(2, 1)));
+    }
 }

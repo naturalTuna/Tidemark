@@ -665,9 +665,18 @@ impl BTree {
             tree: self,
             lower,
             upper,
+            keys: true,
             state: ScanState::Start,
             buffered: Vec::new().into_iter(),
         })
+    }
+
+    /// Like [`scan`](Self::scan), but the entries come with an empty key:
+    /// for callers that only want the TIDs, so no key is copied.
+    pub fn scan_tids(&self, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> Result<BTreeScan<'_>> {
+        let mut scan = self.scan(lower, upper)?;
+        scan.keys = false;
+        Ok(scan)
     }
 
     fn fetch(&self, blk: u32) -> Result<PinGuard<'_>> {
@@ -1255,6 +1264,8 @@ pub struct BTreeScan<'a> {
     tree: &'a BTree,
     lower: Bound<Vec<u8>>,
     upper: Bound<Vec<u8>>,
+    /// Whether entries carry their key (`scan_tids`: an empty key).
+    keys: bool,
     state: ScanState,
     buffered: std::vec::IntoIter<(Vec<u8>, Tid)>,
 }
@@ -1264,11 +1275,11 @@ impl BTreeScan<'_> {
     fn load(&mut self) -> Result<()> {
         let (pin, target) = match self.state {
             ScanState::Start => {
-                let target = match &self.lower {
-                    Bound::Included(k) | Bound::Excluded(k) => k.clone(),
-                    Bound::Unbounded => Vec::new(),
+                let target: &[u8] = match &self.lower {
+                    Bound::Included(k) | Bound::Excluded(k) => k,
+                    Bound::Unbounded => &[],
                 };
-                (self.tree.descend(&target)?.0, Some(target))
+                (self.tree.descend(target)?.0, Some(target))
             }
             ScanState::Next(blk) => (self.tree.fetch(blk)?, None),
             ScanState::Done => return Ok(()),
@@ -1313,7 +1324,8 @@ impl BTreeScan<'_> {
                     finished = true;
                     break;
                 }
-                out.push((key.to_vec(), decode_tid(&entry[cut..])?));
+                let key = if self.keys { key.to_vec() } else { Vec::new() };
+                out.push((key, decode_tid(&entry[cut..])?));
             }
             let next = node.opaque().next;
             self.state = if finished || next == P_NONE {
@@ -1518,6 +1530,29 @@ mod tests {
         assert_eq!(all(&other).len(), 401);
         assert_eq!(hint.get(), Some(root));
         check_invariants(&tree);
+    }
+
+    #[test]
+    fn tid_scans_return_the_same_entries_without_keys() {
+        let (_mem, _pool, tree) = setup();
+        for i in 0..300 {
+            tree.insert(&key(i % 50, 100), tid(i as u32)).unwrap();
+        }
+        let lower = Bound::Included(key(10, 100));
+        let upper = Bound::Excluded(key(20, 100));
+        let full: Vec<Tid> = tree
+            .scan(lower.clone(), upper.clone())
+            .unwrap()
+            .map(|e| e.unwrap().1)
+            .collect();
+        let tids: Vec<(Vec<u8>, Tid)> = tree
+            .scan_tids(lower, upper)
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(full.len(), 60);
+        assert!(tids.iter().all(|(k, _)| k.is_empty()));
+        assert_eq!(tids.into_iter().map(|e| e.1).collect::<Vec<_>>(), full);
     }
 
     #[test]

@@ -1,0 +1,2 @@
+system,round,txns,wal_bytes,recovery_s,mb_per_s,consistent,history_rows
+tidemark,1,20000,81608363,3.251717937,23.9,true,20000

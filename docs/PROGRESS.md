@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-22 (대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -232,6 +232,20 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    PG와 비교: postmaster.pid는 pid 생존과 공유 메모리 키로 판단해 pid 재사용에 속을 수 있고 남은 파일 정리가 필요하다. flock은 프로세스가 죽으면 커널이 푼다. Oracle `lk<SID>`와 같은 방식. 둘 다 네트워크 파일시스템의 여러 호스트 사이에서는 쓸 수 없다.
    promote 신호 전달은 하지 않았다: 신호 처리기는 플래그만 세울 수 있어 10ms 확인과 차이가 없다.
    다음 추천: (1) 복구 끝 페이지 쓰기 병렬화(효과 측정 뒤 판단). (2) 점 조회 4 vCPU 재측정(사용자가 정할 때). (3) 대기 사본이 writer epoch를 보지 않는 한계(38번)나 sd_notify 같은 운영 항목.
+
+28. (완료, 2026-12-22) 27번의 다음 추천 (1) 복구 끝 페이지 쓰기 병렬화. 단위 2개. `docs/notes.md` "Parallel bulk flush"에 추천대로 정한 항목으로 기록.
+   - 측정 먼저(Python O_DIRECT 스크립트, 200MB 파일에 흩어진 8kB 쓰기 4,000번, vCPU 0,1): 1 스레드 1.20ms/페이지, 2 스레드 0.81, 4 스레드 0.53, 8 스레드 0.47(마지막 1 스레드 반복 1.20). 장치가 동시 쓰기를 겹쳐 처리한다.
+   - `17b5390` buffer: 더러운 페이지 256개 이상인 대량 flush(체크포인트, 종료 체크포인트, `flush_relation`)는 정렬한 목록을 4조각으로 나눠 scoped 스레드로 쓴다(`FLUSH_WORKERS`, `PARALLEL_MIN_PAGES`). 자르는 위치는 연속 블록을 넘겨서 묶음 쓰기가 갈라지지 않는다. 실패한 묶음은 조각마다 dirty로 남고 모두 끝난 뒤 첫 오류를 돌려준다. 테스트 `a_large_bulk_flush_writes_in_parallel_without_splitting_runs`(쓰기 횟수 = 묶음 수, 실패 시 모두 dirty·unpin), `split_at_runs_keeps_runs_whole`.
+   - 효과(bench/recovery.sh scale 10, 4 클라이언트 × 5,000, vCPU 0,1, 직전 커밋과 교대 각 3회, 결과 `bench/results/recovery-par-*.csv`):
+     | | 이전 (8d54082) | 이후 |
+     |---|---|---|
+     | 복구 시간 | 5.64 / 4.32 / 5.81초 | 3.71 / 3.25 / 4.26초 |
+     | 종료 체크포인트(약 9,150페이지) | 4.47 / 3.23 / 4.48초 | 2.59 / 2.13 / 2.86초 |
+     | 재생 | 0.96~1.17초 | 0.98~1.29초 |
+     읽기: 체크포인트 약 1.6배(쓰기만의 2.3배보다 작다: 연속 블록 묶음과 fsync는 그대로). 같은 조건 PG 5.4초(24번)보다 빠르다. 남은 몫은 재생 약 1초와 쓰기.
+   - 하지 않은 것: 분산 체크포인트(PG의 checkpoint_completion_target). 평상시 체크포인트도 더 짧고 굵게 쓴다.
+   전체 `cargo test`(vCPU 0,1, -j 2) 653개 통과.
+   다음 추천: (1) 점 조회 4 vCPU 재측정(사용자가 정할 때). (2) 대기 사본이 writer epoch를 보지 않는 한계(38번). (3) sd_notify(Type=notify) 같은 운영 항목. (4) 체크포인트 분산 쓰기(평상시 지연 영향 측정 뒤).
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

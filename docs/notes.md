@@ -100,6 +100,24 @@ user says so (it changes [전환과 타임라인] "pid 파일이 없어 신호�
   dies. Oracle locks `lk<SID>` the same way. Neither works across hosts
   on network file systems.
 
+### Parallel bulk flush (resume point 28)
+
+Decided by recommendation (2026-12-22); an implementation detail of the
+buffer manager, listed here in case DESIGN should name it.
+
+- A bulk flush (checkpoint, end-of-recovery checkpoint,
+  `flush_relation`) with at least 256 dirty pages splits its sorted list
+  into four slices and writes them on scoped threads
+  (`buffer::pool::FLUSH_WORKERS`, `PARALLEL_MIN_PAGES`). A cut moves past
+  consecutive blocks, so no combined write is split. Each slice leaves a
+  failed run dirty; the first error is returned after all finish.
+- Why: O_DIRECT writes go to the device one at a time per thread; on the
+  dev VM four threads write scattered pages 2.3 times as fast. PostgreSQL
+  writes into the OS cache and lets kernel writeback (or PG 18's
+  `io_workers`, 3) overlap them.
+- Not done: a spread checkpoint (PG's checkpoint_completion_target). A
+  normal checkpoint now writes in a shorter, heavier burst.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

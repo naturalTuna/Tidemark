@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소)
+마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용)
 
 ## 진행률
 
@@ -177,6 +177,20 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    읽기: clone 몫은 줄었지만 이 방식(실행마다 계획을 복사하고 값을 넣음)으로 남은 몫은 약 9%이고, 실행기도 operator를 만들 때 식을 다시 clone한다. 계획을 아예 복사하지 않으려면 파라미터를 실행 환경으로 넘기고 index 범위를 scan을 열 때 계산하는 구조(PG의 runtime key)가 필요하다: `Expr::eval`의 문맥과 `run_subplans`의 계획 내 결과 저장을 바꾸는 큰 변경이라 효과(최대 약 9%) 대비 뒤로 둔다.
    다음 추천: 더 싼 몫부터. (a) `BTree::meta`(3.1%): 점 조회마다 meta 페이지를 pin해 root를 읽는다. root를 캐시하고 root가 바뀌면(분할) 다시 읽기(PG는 relcache `rd_amcache`에 metapage 사본). (b) `IndexScan::new`가 범위의 TID를 Vec으로 모두 모은 뒤 heap을 읽는다: 점 조회는 1개라 작지만 할당이 생김. (c) 할당기 약 20%: 큰 몫이지만 여러 곳에 흩어져 있어 호출자별 분해가 먼저.
 
+23. (완료, 2026-12-22) 점 조회 질의당 CPU, 22번의 다음 추천 (a)~(c). 단위 4개.
+   - `e87d350` btree: 루트 블록 힌트(`RootHint`, PG의 relcache `rd_amcache`). `IndexInfo.root`(카탈로그 캐시 항목이라 세션들이 공유)에 두고, 인덱스 스캔·인덱스 유지·RI가 `IndexInfo::open_tree`로 연다(페이지 안 읽음). 하강은 힌트 블록이 아직 ROOT 플래그를 가지면 거기서 시작하고, 아니면(루트 분할, 삭제 후 재사용) metapage를 다시 읽는다. 전에는 `BTree::open`과 하강에서 metapage를 두 번 pin했다. 테스트 `a_shared_root_hint_follows_root_splits_and_survives_bad_values`.
+   - `8d385f4` sql: 실행마다의 할당 축소. 할당기 몫을 DWARF 콜그래프(`perf record --call-graph dwarf`)로 호출자별로 나눠 보니 한 곳에 몰리지 않았다(전체 18%: Conn::run 1.4%, 파라미터 값 복사 1.2%, Session::run_in 1.1%, pgwire Bind 해석 약 1.9%, 잠금 관리자 약 1.2%, 식 순회 Vec 약 1% 등). 고친 것: `Expr::children_mut`(Vec 생성)을 `try_for_each_child_mut`로, 타입 미지정 텍스트 파라미터를 복사하지 않고 그 자리에서 해석(`params::cast_param`), TID만 쓰는 인덱스 스캔이 항목마다 키를 복사하지 않음(`BTree::scan_tids`), 스캔 하한 clone 제거, IndexScan의 중복 검사 집합은 두 번째 행부터 만듦(`SeenTids`). Halloween 안전을 위해 TID를 먼저 모으는 동작은 유지.
+   - `c9fc299` lock: 트랜잭션 종료(`release_all`)가 전역 mutex 아래에서 잠금 표 전체를 retain으로 훑었다(세션·키 잠금이 많을수록 커지는 비용). 소유자별 태그 목록(`Table::owned`, PG의 LOCALLOCK)을 같은 mutex 안에 두고 자기 잠금만 방문한다. 잠금마다의 holders HashMap(해시와 할당)을 짧은 Vec로 바꿨다. 테스트 `release_all_visits_only_the_owners_locks_and_forgets_failed_waits`.
+   - `ca04759` tests: `a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test`(-j 2) 1회에서 다시 실패했다(358행, 후보가 []: 설정 중 VM이 idle 한도 400ms보다 오래 멈춰 b·c 모두 끊김). lease를 1초(idle 2초)로 늘렸다(단독 3회 통과). 더 긴 멈춤에는 여전히 걸릴 수 있다.
+   효과(scale 1 점 조회 prepared, 서버 vCPU 0, pgbench vCPU 1, 2만 질의, 03e8735와 교대 3회, 질의당 서버 CPU us):
+   | 클라이언트 | 이전 | 이후 |
+   |---|---|---|
+   | 1 | 120.5~142 | 93.5~106.5 |
+   | 8 | 60.5~83.5 | 60~82 |
+   TPC-B scale 1 c=4(8초): 이전 130~134, 이후 133~148 TPS.
+   읽기: 1 클라이언트에서 약 15~25% 감소(세 번 모두 이후가 낮음). 8 클라이언트와 TPC-B는 회차 간 변동(약 ±20%)이 커서 차이를 말할 수 없다. 잠금 해제 개선은 잠금 표가 클 때(많은 세션, 키 잠금) 효과가 나므로 이 측정으로는 보이지 않는다.
+   다음 후보: pgwire Bind 해석과 `Conn::run`의 할당(외부 crate 경계, 약 3%), 계획을 clone하지 않는 실행(22번 읽기: 최대 약 9%), 관계 잠금의 fast path(PG처럼 약한 관계 잠금은 공유 표를 거치지 않음: 동시성이 높을 때의 전역 mutex 경합). 4 vCPU 점 조회 재측정으로 PG 대비 격차를 다시 볼 것.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -184,7 +198,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 원인 미확인:
 - (해소, 2026-12-22) TPC-B 동시성(8 클라이언트 PG의 약 1/3): 4 vCPU 재측정에서 재현 안 됨(PG와 같은 수준, 재개 지점 19번). HOT 갱신 전 측정이었다.
 - (해소, 2026-12-20) scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림: 번갈아 재측정하니 차이 없음(재개 지점 17번). 순서 고정 1회 측정과 VM의 fsync 변동 때문이었다.
-- 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). 남은 큰 몫은 prepared 실행마다의 계획 작업(결정 필요, docs/notes.md).
+- 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). prepared 계획 작업은 generic plan(20번)과 clone 축소(22번), 루트 힌트·실행 할당 축소(23번, 1 클라이언트 약 15~25%)로 줄임. 4 vCPU 재측정은 아직.
 - fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
 - `tests/crash.rs`의 `kill9_recovery` "worker made no progress" 1회(2026-12-22, worker의 `tree.insert(..).unwrap()` panic, 메시지 잃음). 재현 안 됨(재개 지점 21번). 이제 실패 메시지에 worker stderr가 들어간다.
 - `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단)
+마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소)
 
 ## 진행률
 
@@ -170,6 +170,12 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 21. (완료, 2026-12-22) 20번에서 본 `kill9_recovery` "worker made no progress" 재현 시도. vCPU 0,1에 세 인스턴스 동시 8분 323회, 전체 `cargo test`(-j 2) 3회 모두 통과: 재현 안 됨. 코드 확인: 이 경로(`SingleModeFlush`)는 flush를 미루지 않으므로 `Exhausted`는 32 frame이 연속으로 pin·읽기 중이어야 하고, worker의 동시 pin은 10개 아래라 후보가 약하다. 분할 미완료는 insert가 마무리한다. 디스크 부족도 아님(전체 테스트 중 최소 여유 2.39G). 원인 후보를 못 찾았다.
    수정(tests): 실패가 스스로 설명되게 했다. worker의 stderr를 파일로 받고, ACK가 없으면 worker를 정리한 뒤 round, 종료 상태, worker stderr 끝 40줄을 실패 메시지에 넣는다(예전에는 inherit라 출력을 거르면 잃었다). 주입한 panic으로 확인.
    다음 추천: 이 테스트가 다시 실패하면 메시지로 원인을 본다. 그 전까지 남은 원인 미확인 중 다음은 점 조회 질의당 CPU(20번 다음 후보: 계획 clone 없이 실행, malloc/free).
+
+22. (완료, 2026-12-22) 점 조회 질의당 CPU: 실행마다의 계획 준비(`params::instantiate`) 비용 줄이기. 먼저 generic plan 뒤의 프로파일을 다시 쟀다(frame pointer 빌드, scale 1 점 조회 prepared 8 클라이언트, 서버 vCPU 0, pgbench vCPU 1, perf 10초): `instantiate` 10.5%(Bound clone 4.4%, 인덱스 범위 재계산 `bind_index_bounds` 6.3%, 그 안의 `choose_index` 3.7%), `IndexScan::new` 12.7%(B-tree 탐색, `BTree::meta` 3.1%), 할당기(malloc/free 계열) 약 20%, pgwire Bind 해석 5.9%.
+   수정(sql): Plan의 `Scan`/`IndexScan`의 table·index와 Bound(Insert/Update/Delete)·CopyTarget의 table을 `Arc<RelationInfo>`/`Arc<IndexInfo>`로 바꿔, 계획 clone에서 컬럼 정의(이름 String)를 복사하지 않게 했다. `choose_index`는 필터를 clone해 쪼개지 않고 참조로 쪼개며(`conjunct_refs`, `Cond`는 값을 빌림), 고른 IndexInfo 대신 후보 안의 위치를 돌려준다(실행마다의 IndexInfo clone 없음).
+   효과(perf 비중, 같은 조건): `instantiate` 10.5% → 9.1%, Bound clone 4.4% → 3.0%, `bind_index_bounds` 6.3% → 4.5%. 이전·이후 바이너리 교대 3회의 질의당 서버 CPU는 109/106/72 → 98/97/108 us로 VM 변동이 효과보다 크다(3회차는 반대).
+   읽기: clone 몫은 줄었지만 이 방식(실행마다 계획을 복사하고 값을 넣음)으로 남은 몫은 약 9%이고, 실행기도 operator를 만들 때 식을 다시 clone한다. 계획을 아예 복사하지 않으려면 파라미터를 실행 환경으로 넘기고 index 범위를 scan을 열 때 계산하는 구조(PG의 runtime key)가 필요하다: `Expr::eval`의 문맥과 `run_subplans`의 계획 내 결과 저장을 바꾸는 큰 변경이라 효과(최대 약 9%) 대비 뒤로 둔다.
+   다음 추천: 더 싼 몫부터. (a) `BTree::meta`(3.1%): 점 조회마다 meta 페이지를 pin해 root를 읽는다. root를 캐시하고 root가 바뀌면(분할) 다시 읽기(PG는 relcache `rd_amcache`에 metapage 사본). (b) `IndexScan::new`가 범위의 TID를 Vec으로 모두 모은 뒤 heap을 읽는다: 점 조회는 1개라 작지만 할당이 생김. (c) 할당기 약 20%: 큰 몫이지만 여러 곳에 흩어져 있어 호출자별 분해가 먼저.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

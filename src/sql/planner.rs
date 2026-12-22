@@ -9,6 +9,7 @@
 //! 3. Joins with an equality between the two sides become hash joins.
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{BinOp, Expr, SubPlan};
@@ -49,6 +50,17 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
         Expr::And(l, r) => {
             conjuncts(*l, out);
             conjuncts(*r, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Splits an AND tree into references to its conjuncts.
+fn conjunct_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match e {
+        Expr::And(l, r) => {
+            conjunct_refs(l, out);
+            conjunct_refs(r, out);
         }
         other => out.push(other),
     }
@@ -261,7 +273,7 @@ fn boxed(p: Plan, indexes: &mut IndexLookup<'_>) -> Result<Box<Plan>> {
 fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
     Ok(match plan {
         Plan::Scan { table, filter } => {
-            let candidates = match &filter {
+            let mut candidates = match &filter {
                 Some(_) => indexes(&table)?,
                 None => Vec::new(),
             };
@@ -269,9 +281,9 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
                 .as_ref()
                 .and_then(|f| choose_index(&table, &candidates, f))
             {
-                Some((index, lower, upper)) => Plan::IndexScan {
+                Some((pos, lower, upper)) => Plan::IndexScan {
                     table,
-                    index,
+                    index: Arc::new(candidates.swap_remove(pos)),
                     lower,
                     upper,
                     filter,
@@ -413,10 +425,10 @@ fn equi_key(p: &Expr, lw: usize) -> Option<(Expr, Expr)> {
 /// an outer parameter of a correlated subquery, or a parameter of a
 /// prepared statement. The index is chosen with it, and the bounds are set
 /// for each run ([`bind_index_bounds`]).
-struct Cond {
+struct Cond<'a> {
     col: usize,
     op: BinOp,
-    value: Option<Value>,
+    value: Option<&'a Value>,
 }
 
 /// Whether `e` is a value known only when the plan runs: an outer
@@ -430,7 +442,7 @@ fn run_time_value(e: &Expr) -> bool {
     }
 }
 
-fn index_cond(p: &Expr) -> Option<Cond> {
+fn index_cond(p: &Expr) -> Option<Cond<'_>> {
     let Expr::Binary { op, l, r } = p else {
         return None;
     };
@@ -444,12 +456,12 @@ fn index_cond(p: &Expr) -> Option<Cond> {
         (Expr::Column(c), Expr::Const(v)) if !v.is_null() => Some(Cond {
             col: *c,
             op: *op,
-            value: Some(v.clone()),
+            value: Some(v),
         }),
         (Expr::Const(v), Expr::Column(c)) if !v.is_null() => Some(Cond {
             col: *c,
             op: op.commute(),
-            value: Some(v.clone()),
+            value: Some(v),
         }),
         (Expr::Column(c), p) if run_time_value(p) => Some(Cond {
             col: *c,
@@ -524,16 +536,17 @@ fn encode(types: &[DataType], values: &[Value]) -> Option<Vec<u8>> {
     Some(k)
 }
 
-type IndexChoice = (IndexInfo, Bound<Vec<u8>>, Bound<Vec<u8>>);
+/// The position of the chosen index in the candidates, and its key bounds.
+type IndexChoice = (usize, Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 /// Picks the index with the most leading columns fixed by equalities
 /// (then one with a range on the next column) and builds its key bounds.
 fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> Option<IndexChoice> {
     let mut preds = Vec::new();
-    conjuncts(filter.clone(), &mut preds);
-    let conds: Vec<Cond> = preds.iter().filter_map(index_cond).collect();
+    conjunct_refs(filter, &mut preds);
+    let conds: Vec<Cond> = preds.iter().filter_map(|p| index_cond(p)).collect();
     let mut best: Option<((usize, bool), IndexChoice)> = None;
-    for idx in indexes {
+    for (pos, idx) in indexes.iter().enumerate() {
         let cols: Vec<usize> = idx.columns.iter().map(|&c| usize::from(c) - 1).collect();
         let mut types = Vec::new();
         let mut values = Vec::new();
@@ -550,7 +563,7 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
             };
             types.push(key_type(table.columns[c].ty));
             match &eq.value {
-                Some(v) => values.push(v.clone()),
+                Some(v) => values.push((*v).clone()),
                 None => known = false,
             }
         }
@@ -574,7 +587,7 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
             let mut t = types.clone();
             t.push(key_type(table.columns[next].ty));
             for k in conds.iter().filter(|k| k.col == next && k.op != BinOp::Eq) {
-                let (Some(value), true) = (&k.value, known) else {
+                let (Some(value), true) = (k.value, known) else {
                     ranged = true;
                     continue;
                 };
@@ -597,7 +610,7 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
         }
         let score = (eqs, ranged);
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, (idx.clone(), lower, upper)));
+            best = Some((score, (pos, lower, upper)));
         }
     }
     best.map(|(_, c)| c)

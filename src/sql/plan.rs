@@ -5,6 +5,7 @@
 //! the columns of their input row (for joins, left columns then right).
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{Expr, SubPlan};
@@ -59,14 +60,14 @@ pub struct SortKey {
 pub enum Plan {
     /// Sequential scan of a table's visible rows; output = its columns.
     Scan {
-        table: RelationInfo,
+        table: Arc<RelationInfo>,
         filter: Option<Expr>,
     },
     /// Rows found through `index` between the key bounds (encoded key
     /// prefixes); `filter` rechecks the whole predicate.
     IndexScan {
-        table: RelationInfo,
-        index: IndexInfo,
+        table: Arc<RelationInfo>,
+        index: Arc<IndexInfo>,
         lower: Bound<Vec<u8>>,
         upper: Bound<Vec<u8>>,
         filter: Option<Expr>,

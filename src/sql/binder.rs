@@ -5,6 +5,8 @@
 //! have committed while we waited for the lock); under Read Committed the
 //! statement snapshot is retaken after each lock.
 
+use std::sync::Arc;
+
 use sqlparser::ast;
 
 use super::datum::parse_value;
@@ -35,20 +37,20 @@ pub enum Bound {
     },
     /// `source` yields complete rows of `table` (already coerced).
     Insert {
-        table: RelationInfo,
+        table: Arc<RelationInfo>,
         source: Plan,
         rules: Rules,
     },
     /// `scan` is a scan of `table` with the WHERE clause as its filter;
     /// assignments are (column index, expression over the old row).
     Update {
-        table: RelationInfo,
+        table: Arc<RelationInfo>,
         scan: Plan,
         assignments: Vec<(usize, Expr)>,
         rules: Rules,
     },
     Delete {
-        table: RelationInfo,
+        table: Arc<RelationInfo>,
         scan: Plan,
         rules: Rules,
     },
@@ -222,7 +224,7 @@ pub trait CopySource: std::fmt::Debug {
 /// What COPY FROM fills: see [`Binder::copy_target`].
 #[derive(Debug)]
 pub struct CopyTarget {
-    pub table: RelationInfo,
+    pub table: Arc<RelationInfo>,
     /// The input's columns, as indexes into the table's columns.
     pub targets: Vec<usize>,
     /// The DEFAULT of each table column (NULL if none).
@@ -1806,7 +1808,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Looks up, locks, and re-checks table `name`.
-    fn open_table(&mut self, name: &str, mode: LockMode) -> Result<RelationInfo> {
+    fn open_table(&mut self, name: &str, mode: LockMode) -> Result<Arc<RelationInfo>> {
         for _ in 0..16 {
             let Some(info) = self.cat.lookup_relation(self.txn, name)? else {
                 return Err(err(
@@ -1823,7 +1825,7 @@ impl<'a> Binder<'a> {
             self.txn.lock_relation(RelFileId(info.oid), mode)?;
             self.txn.statement_snapshot();
             if self.cat.lookup_relation(self.txn, name)?.as_ref() == Some(&info) {
-                return Ok(info);
+                return Ok(Arc::new(info));
             }
         }
         Err(SqlError::internal(format!(
@@ -1831,7 +1833,7 @@ impl<'a> Binder<'a> {
         )))
     }
 
-    fn open_target(&mut self, name: &ast::ObjectName) -> Result<RelationInfo> {
+    fn open_target(&mut self, name: &ast::ObjectName) -> Result<Arc<RelationInfo>> {
         let name = object_name(name)?;
         let t = self.open_table(&name, LockMode::RowExclusive)?;
         if t.oid < FIRST_USER_OID {

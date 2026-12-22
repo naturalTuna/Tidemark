@@ -19,7 +19,7 @@ use super::{BufferError, Result};
 use crate::stats::wait::{WaitCounter, WaitEventStats};
 use crate::storage::backend::RelFileId;
 use crate::storage::disk::DiskManager;
-use crate::storage::page::{BlockNumber, PAGE_SIZE, page_lsn};
+use crate::storage::page::{BlockNumber, Lsn, PAGE_SIZE, page_lsn};
 use crate::storage::{AlignedBuf, ArenaBuf, PageArena};
 use crate::wal::Wal;
 
@@ -54,6 +54,32 @@ pub struct FlushStats {
     pub written: usize,
     /// Dirty pages that [`FlushControl::may_flush`] refused.
     pub deferred: usize,
+}
+
+/// Most pages a bulk flush writes in one write (128 kB, PostgreSQL's
+/// `io_combine_limit` default).
+pub const MAX_COMBINE: usize = 16;
+
+/// Result of staging a frame for writing.
+enum Staged {
+    /// Copied out and marked clean; `lsn` is the copy's page LSN.
+    Copied {
+        tag: BufferTag,
+        lsn: Lsn,
+    },
+    Clean,
+    Deferred,
+}
+
+/// State of a bulk flush: the run of consecutive pages staged in `buf`
+/// (still pinned) and what was written so far.
+struct BulkFlush {
+    buf: AlignedBuf,
+    run: Vec<(BufferTag, FrameId)>,
+    /// Highest page LSN in the run.
+    lsn: Lsn,
+    stats: FlushStats,
+    rels: HashSet<RelFileId>,
 }
 
 /// How a newly mapped frame gets its contents.
@@ -698,90 +724,150 @@ impl BufferPool {
     }
 
     /// Writes a pinned frame back if it is dirty.
+    fn flush_frame(&self, fid: FrameId) -> Result<FlushOutcome> {
+        let mut copy = AlignedBuf::new(PAGE_SIZE)?;
+        let (tag, lsn) = match self.stage(fid, &mut copy) {
+            Staged::Copied { tag, lsn } => (tag, lsn),
+            Staged::Clean => return Ok(FlushOutcome::Clean),
+            Staged::Deferred => return Ok(FlushOutcome::Deferred),
+        };
+        // WAL before data: the changes in this page must be durable in the
+        // log before the page itself reaches disk.
+        if let Some(wal) = &self.wal {
+            wal.flush_to(lsn);
+        }
+        let fence = self.control.fence_token();
+        if let Err(e) = self.disk.write_page(tag.rel, tag.blk, &mut copy, fence) {
+            self.frame(fid).hdr.lock().dirty = true;
+            return Err(e.into());
+        }
+        Ok(FlushOutcome::Written)
+    }
+
+    /// Copies a pinned dirty frame into `dst` for writing, unless the
+    /// flush constraints defer it.
     ///
     /// The page is copied under the shared content lock and the checksum is
     /// stamped on the copy: hint bits may change under a shared lock, so
     /// checksumming the live page could write a torn checksum (PostgreSQL's
     /// `PageSetChecksumCopy`). `dirty` is cleared before the copy, so any
-    /// change made after it marks the page dirty again.
-    fn flush_frame(&self, fid: FrameId) -> Result<FlushOutcome> {
+    /// change made after it marks the page dirty again; a caller whose
+    /// write fails must set it again.
+    fn stage(&self, fid: FrameId, dst: &mut [u8]) -> Staged {
         let frame = self.frame(fid);
         let page = frame.content.read();
         let tag = {
             let h = frame.hdr.lock();
             match h.tag {
                 Some(t) if h.valid && h.dirty => t,
-                _ => return Ok(FlushOutcome::Clean),
+                _ => return Staged::Clean,
             }
         };
-        if !self.control.may_flush(tag, page_lsn(&page)) {
-            return Ok(FlushOutcome::Deferred);
+        let lsn = page_lsn(&page);
+        if !self.control.may_flush(tag, lsn) {
+            return Staged::Deferred;
         }
         // The flush constraint of shared storage: no page newer than
         // what every attached reader has replayed.
         if let Some(wal) = &self.wal
-            && !wal.readers().may_flush(page_lsn(&page))
+            && !wal.readers().may_flush(lsn)
         {
-            return Ok(FlushOutcome::Deferred);
+            return Staged::Deferred;
         }
-        let mut copy = AlignedBuf::new(PAGE_SIZE)?;
         frame.hdr.lock().dirty = false;
-        copy.copy_from_slice(&page);
-        drop(page);
-
-        // WAL before data: the changes in this page must be durable in the
-        // log before the page itself reaches disk.
-        if let Some(wal) = &self.wal {
-            wal.flush_to(page_lsn(&copy));
-        }
-
-        let fence = self.control.fence_token();
-        if let Err(e) = self.disk.write_page(tag.rel, tag.blk, &mut copy, fence) {
-            frame.hdr.lock().dirty = true;
-            return Err(e.into());
-        }
-        Ok(FlushOutcome::Written)
+        dst.copy_from_slice(&page);
+        Staged::Copied { tag, lsn }
     }
 
     /// Flushes dirty pages matching `pred`. Returns the counts and the
     /// relations written to (which still need a sync).
+    ///
+    /// Pages are written in (relation, block) order, and runs of
+    /// consecutive blocks go out in one write of up to [`MAX_COMBINE`]
+    /// pages (PostgreSQL's checkpointer sorts the same way and leaves the
+    /// combining to the OS page cache, which direct I/O bypasses).
     fn flush_matching(
         &self,
         pred: impl Fn(&BufferTag) -> bool,
     ) -> Result<(FlushStats, HashSet<RelFileId>)> {
-        let mut stats = FlushStats::default();
-        let mut rels = HashSet::new();
-        for i in 0..self.frames.len() {
-            let fid = FrameId(i);
-            let Some(tag) = self.pin_if(fid, &pred) else {
+        let mut dirty: Vec<(BufferTag, FrameId)> = (0..self.frames.len())
+            .filter_map(|i| {
+                let h = self.frame(FrameId(i)).hdr.lock();
+                let tag = h.tag?;
+                (h.valid && h.dirty && pred(&tag)).then_some((tag, FrameId(i)))
+            })
+            .collect();
+        dirty.sort_unstable_by_key(|&(t, _)| (t.rel, t.blk));
+
+        let mut out = BulkFlush {
+            buf: AlignedBuf::new(PAGE_SIZE * MAX_COMBINE.min(dirty.len().max(1)))?,
+            run: Vec::new(),
+            lsn: Lsn::INVALID,
+            stats: FlushStats::default(),
+            rels: HashSet::new(),
+        };
+        for (tag, fid) in dirty {
+            let contiguous = out.run.last().is_some_and(|&(last, _)| {
+                last.rel == tag.rel && last.blk.0.checked_add(1) == Some(tag.blk.0)
+            });
+            if !contiguous || out.run.len() * PAGE_SIZE == out.buf.len() {
+                self.write_run(&mut out)?;
+            }
+            // The frame may hold another page by now.
+            if !self.pin_tagged(fid, tag) {
                 continue;
-            };
-            let res = self.flush_frame(fid);
-            self.unpin(fid);
-            match res? {
-                FlushOutcome::Written => {
-                    stats.written += 1;
-                    rels.insert(tag.rel);
+            }
+            let slot = out.run.len() * PAGE_SIZE;
+            match self.stage(fid, &mut out.buf[slot..slot + PAGE_SIZE]) {
+                Staged::Copied { lsn, .. } => {
+                    out.run.push((tag, fid));
+                    out.lsn = out.lsn.max(lsn);
                 }
-                FlushOutcome::Deferred => stats.deferred += 1,
-                FlushOutcome::Clean => {}
+                Staged::Deferred => {
+                    self.unpin(fid);
+                    out.stats.deferred += 1;
+                }
+                Staged::Clean => self.unpin(fid),
             }
         }
-        Ok((stats, rels))
+        self.write_run(&mut out)?;
+        Ok((out.stats, out.rels))
     }
 
-    /// Pins frame `fid` if it holds a dirty, valid page matching `pred`.
-    ///
-    /// Pinning under the header lock alone is safe: remapping requires the
-    /// remapper's own pin to be the only one (checked under the same lock).
-    fn pin_if(&self, fid: FrameId, pred: impl Fn(&BufferTag) -> bool) -> Option<BufferTag> {
+    /// Writes the staged run of consecutive pages and unpins its frames.
+    fn write_run(&self, out: &mut BulkFlush) -> Result<()> {
+        let Some(&(first, _)) = out.run.first() else {
+            return Ok(());
+        };
+        if let Some(wal) = &self.wal {
+            wal.flush_to(out.lsn);
+        }
+        let n = out.run.len();
+        let fence = self.control.fence_token();
+        let res = self
+            .disk
+            .write_pages(first.rel, first.blk, &mut out.buf[..n * PAGE_SIZE], fence);
+        for (_, fid) in out.run.drain(..) {
+            if res.is_err() {
+                self.frame(fid).hdr.lock().dirty = true;
+            }
+            self.unpin(fid);
+        }
+        out.lsn = Lsn::INVALID;
+        res?;
+        out.stats.written += n;
+        out.rels.insert(first.rel);
+        Ok(())
+    }
+
+    /// Pins frame `fid` if it still holds `tag` as a valid page.
+    fn pin_tagged(&self, fid: FrameId, tag: BufferTag) -> bool {
         let mut h = self.frame(fid).hdr.lock();
-        let tag = h.tag?;
-        if !(h.valid && h.dirty && pred(&tag)) {
-            return None;
+        if !(h.valid && h.tag == Some(tag)) {
+            return false;
         }
         h.pin_count += 1;
-        Some(tag)
+        true
     }
 
     fn with_resident_header<T>(
@@ -816,7 +902,7 @@ mod tests {
     use crate::storage::backend::{FenceSource, FenceToken, FileKey};
     use crate::storage::checksum::verify_checksum;
     use crate::storage::mem::MemBackend;
-    use crate::storage::page::{Lsn, PageKind};
+    use crate::storage::page::PageKind;
     use crate::storage::slotted::{SlotId, SlottedPage};
     use crate::storage::{StorageError, page};
     use std::sync::Barrier;
@@ -1221,6 +1307,74 @@ mod tests {
         );
         g.allow.store(true, Ordering::SeqCst);
         assert_eq!(pool.flush_relation(REL).unwrap().written, 3);
+    }
+
+    /// Defers one block and allows the rest.
+    #[derive(Debug)]
+    struct DeferBlock(u32);
+
+    impl FlushControl for DeferBlock {
+        fn may_flush(&self, tag: BufferTag, _lsn: Lsn) -> bool {
+            tag.blk.0 != self.0
+        }
+    }
+
+    impl FenceSource for DeferBlock {
+        fn fence_token(&self) -> FenceToken {
+            FENCE
+        }
+    }
+
+    #[test]
+    fn bulk_flush_writes_sorted_runs_of_consecutive_blocks() {
+        let nblocks = MAX_COMBINE as u32 + 12;
+        let (mem, disk, pool) = setup_with(nblocks as usize, nblocks, Arc::new(DeferBlock(5)));
+        // Dirtied out of order, so frame order is not block order.
+        let mut blocks: Vec<u32> = (0..nblocks).filter(|&b| b != 7).collect();
+        blocks.reverse();
+        blocks.swap(0, 3);
+        for &b in &blocks {
+            modify(&pool, b, 0xA0 | (b as u8 & 0x0F));
+        }
+        let writes = mem.writes();
+        let stats = pool.flush_all().unwrap();
+        assert_eq!(
+            stats,
+            FlushStats {
+                written: nblocks as usize - 2,
+                deferred: 1
+            }
+        );
+        // Runs: 0-4 (5 deferred), 6 (7 clean), 8..8+MAX_COMBINE, the rest.
+        assert_eq!(mem.writes(), writes + 4);
+        for &b in &blocks {
+            assert_eq!(pool.is_dirty(tag(b)), Some(b == 5), "block {b}");
+            if b != 5 {
+                // Every page of a combined write has its own checksum.
+                let mut buf = AlignedBuf::new(PAGE_SIZE).unwrap();
+                disk.read_page(REL, BlockNumber(b), &mut buf).unwrap();
+                assert_eq!(item(&buf)[0], 0xA0 | (b as u8 & 0x0F), "block {b}");
+            }
+        }
+        for b in 0..nblocks {
+            assert_eq!(pool.pin_count(tag(b)).unwrap_or(0), 0, "block {b} unpinned");
+        }
+    }
+
+    #[test]
+    fn failed_bulk_write_keeps_the_run_dirty_and_unpinned() {
+        let g = gate(true, 1);
+        let (_mem, disk, pool) = setup_with(4, 3, g);
+        for b in 0..3 {
+            modify(&pool, b, 1);
+        }
+        // Removing the file makes the write fail.
+        disk.remove_relation(REL, FENCE).unwrap();
+        assert!(pool.flush_all().is_err());
+        for b in 0..3 {
+            assert_eq!(pool.is_dirty(tag(b)), Some(true), "block {b}");
+            assert_eq!(pool.pin_count(tag(b)), Some(0), "block {b}");
+        }
     }
 
     #[test]

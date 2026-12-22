@@ -96,11 +96,39 @@ impl DiskManager {
         fence: FenceToken,
     ) -> Result<()> {
         page::check_page_len(buf)?;
-        if !is_new_page(buf) {
-            set_checksum(buf, blk)?;
+        self.write_pages(rel, blk, buf, fence)
+    }
+
+    /// Writes consecutive blocks starting at `first` in one write: `buf`
+    /// holds whole pages, each stamped with its own checksum. Fewer, larger
+    /// writes matter with direct I/O, where every write waits for the
+    /// device (PostgreSQL leaves the combining to the OS page cache).
+    ///
+    /// The blocks must already exist. Not durable until
+    /// [`DiskManager::sync_relation`].
+    pub fn write_pages(
+        &self,
+        rel: RelFileId,
+        first: BlockNumber,
+        buf: &mut [u8],
+        fence: FenceToken,
+    ) -> Result<()> {
+        if buf.is_empty() || !buf.len().is_multiple_of(PAGE_SIZE) {
+            return Err(StorageError::InvalidPageLength { len: buf.len() });
+        }
+        for (i, page) in buf.as_chunks_mut::<PAGE_SIZE>().0.iter_mut().enumerate() {
+            if !is_new_page(page) {
+                let blk = u32::try_from(i)
+                    .ok()
+                    .and_then(|i| first.0.checked_add(i))
+                    .ok_or(StorageError::RelationTooLarge {
+                        file: FileKey::Relation(rel),
+                    })?;
+                set_checksum(page, BlockNumber(blk))?;
+            }
         }
         self.backend
-            .write_at(FileKey::Relation(rel), blk.byte_offset(), buf, fence)?;
+            .write_at(FileKey::Relation(rel), first.byte_offset(), buf, fence)?;
         self.pending_sync.lock().insert(rel);
         Ok(())
     }

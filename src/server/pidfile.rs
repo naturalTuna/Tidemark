@@ -50,7 +50,8 @@ fn holder_text(h: &Option<Holder>) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
     pub pid: u32,
-    /// What the process was started as: "writer" or "reader".
+    /// What the process runs as: "server" (`tidemark server`, a writer or
+    /// a standby) or "writer" (a reader promoted on shared storage).
     pub role: String,
     /// The client port, if it has one.
     pub port: Option<u16>,

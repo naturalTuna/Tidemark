@@ -737,7 +737,7 @@ fn binary_initdb_server_and_sigterm() {
     assert!(!again.status.success());
 
     let port = common::free_port();
-    let run = |sql: &[&str]| -> Vec<Vec<String>> {
+    let run = |sql: &[&str], while_running: &dyn Fn()| -> Vec<Vec<String>> {
         let child = Command::new(bin)
             .args(["server", "-D"])
             .arg(&data)
@@ -767,6 +767,7 @@ fn binary_initdb_server_and_sigterm() {
         }
         let mut c = Client::connect(addr);
         let out = sql.iter().map(|q| show(&c.query(q))).collect();
+        while_running();
         let kill = Command::new("kill")
             .args(["-TERM", &child.0.id().to_string()])
             .status()
@@ -779,12 +780,32 @@ fn binary_initdb_server_and_sigterm() {
         assert!(child.0.wait().unwrap().success());
         out
     };
-    let r = run(&[
-        "CREATE TABLE t (a int PRIMARY KEY, b text)",
-        "INSERT INTO t VALUES (1, 'one'), (2, 'two')",
-    ]);
+    // While a server runs, the data directory lock refuses a second one
+    // (on another port) before it touches anything.
+    let refused = || {
+        let other = common::free_port();
+        let second = Command::new(bin)
+            .args(["server", "-D"])
+            .arg(&data)
+            .args(["-c", &format!("port={other}")])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&second.stderr);
+        assert!(!second.status.success(), "{err}");
+        assert!(err.contains("is running on data directory"), "{err}");
+        assert!(err.contains("server"), "{err}");
+    };
+    let r = run(
+        &[
+            "CREATE TABLE t (a int PRIMARY KEY, b text)",
+            "INSERT INTO t VALUES (1, 'one'), (2, 'two')",
+        ],
+        &refused,
+    );
     assert_eq!(r[1], ["C INSERT 0 2", "Z I"]);
-    let r = run(&["SELECT * FROM t ORDER BY a"]);
+    // The lock file stays after the stop and blocks nothing.
+    assert!(data.join("tidemark.pid").exists());
+    let r = run(&["SELECT * FROM t ORDER BY a"], &|| {});
     assert_eq!(r[0][1..3], ["D 1|one", "D 2|two"]);
 }
 

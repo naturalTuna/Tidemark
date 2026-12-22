@@ -921,7 +921,10 @@ fn a_reader_takes_over_the_shared_storage_after_the_writer_is_killed() {
     let log = r.log_text();
     assert!(!log.contains("new timeline"), "{log}");
 
-    // The old writer may not write to the shared storage any more.
+    // The old writer may not write to the shared storage any more. On one
+    // host the promoted reader's data directory lock refuses it before it
+    // asks the witness; on separate hosts the witness would ("the witness
+    // says ... leads epoch", covered above).
     let out = Command::new(BIN)
         .args(["server", "-D", p(&shared), "--config", p(&aconf)])
         .output()
@@ -929,7 +932,7 @@ fn a_reader_takes_over_the_shared_storage_after_the_writer_is_killed() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("the witness says \"r\" leads epoch 2"),
+        err.contains("is running on data directory") && err.contains("writer"),
         "{err}"
     );
     assert_eq!(cw.one("SELECT count(*) FROM t"), "20");

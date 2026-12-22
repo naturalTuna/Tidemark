@@ -59,6 +59,7 @@ use tidemark::replication::sender::{SenderConfig, WalSenders};
 use tidemark::server::access::{ACCESS_FILE, Access, Method};
 use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
+use tidemark::server::pidfile::DataDirLock;
 use tidemark::server::{Server, socket_addrs};
 use tidemark::sql::{Autovacuum, Database, DbOptions};
 use tidemark::storage::backend::{FenceSource, FenceToken, FixedFence, StorageBackend};
@@ -934,6 +935,20 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
             None,
             &format!("reader mode ended, WAL followed up to {at}; starting as the writer"),
         );
+        // Readers hold no lock on the shared directory. The new writer
+        // takes it if it can, but a frozen old writer on this host may
+        // still hold it: the epoch fencing decides, not the lock.
+        let _lock = match DataDirLock::acquire(dir, "writer", Some(writer_cfg.port)) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                log(
+                    "WARNING",
+                    None,
+                    &format!("{e}; starting without the data directory lock"),
+                );
+                None
+            }
+        };
         // The normal start: crash recovery of the shared storage, on the
         // same timeline, with this node's settings.
         let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
@@ -968,6 +983,10 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
 
 fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(config, opts)?;
+    // First of all: a second server on the same directory stops here,
+    // before it reads or writes anything (docs/notes.md "Data directory
+    // lock"). Held until this function returns.
+    let _lock = DataDirLock::acquire(dir, "server", Some(cfg.port)).map_err(|e| e.to_string())?;
     let access = load_access(dir)?;
     // A bad certificate or key stops the start before recovery; each
     // listener loads them again when it binds.

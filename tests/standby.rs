@@ -728,11 +728,13 @@ fn a_planned_switchover_makes_the_old_primary_a_standby() {
     let mut nb = Server::spawn(&b, bport, &bopts);
     nb.wait_log("consistent recovery state reached");
 
-    // Neither a running primary nor a standby can be made a standby.
+    // Neither a running primary nor a running standby can be made a
+    // standby: the data directory lock refuses both (a stopped standby and
+    // a killed primary are refused below by their control files).
     let (ok, err) = make_standby(&a);
-    assert!(!ok && err.contains("was not shut down cleanly"), "{err}");
+    assert!(!ok && err.contains("is running on data directory"), "{err}");
     let (ok, err) = make_standby(&b);
-    assert!(!ok && err.contains("is already a standby"), "{err}");
+    assert!(!ok && err.contains("is running on data directory"), "{err}");
     assert_eq!(control(&a).1.recovery, None);
 
     // Switchover: stop A (which waits for B), promote B.

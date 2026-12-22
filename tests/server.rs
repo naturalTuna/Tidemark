@@ -794,6 +794,22 @@ fn binary_initdb_server_and_sigterm() {
         assert!(!second.status.success(), "{err}");
         assert!(err.contains("is running on data directory"), "{err}");
         assert!(err.contains("server"), "{err}");
+        // The tools that change a stopped directory refuse it too.
+        let tool = |args: &[&str]| {
+            let out = Command::new(bin).args(args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success(), "{args:?}: {err}");
+            assert!(err.contains("is running on"), "{args:?}: {err}");
+        };
+        let d = data.to_str().unwrap();
+        let elsewhere = dir.path().join("nothing");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let e = elsewhere.to_str().unwrap();
+        tool(&["make-standby", "-D", d]);
+        tool(&["rewind", "-D", d, "--source-dir", e, "--dry-run"]);
+        tool(&["rewind", "-D", d, "--source-dir", e]);
+        tool(&["rewind", "-D", e, "--source-dir", d]);
+        tool(&["restore", "-B", e, "-D", d]);
     };
     let r = run(
         &[
@@ -807,6 +823,26 @@ fn binary_initdb_server_and_sigterm() {
     assert!(data.join("tidemark.pid").exists());
     let r = run(&["SELECT * FROM t ORDER BY a"], &|| {});
     assert_eq!(r[0][1..3], ["D 1|one", "D 2|two"]);
+
+    // A standby with no server running: promote fails at once instead of
+    // waiting for a start that removes its promote file.
+    let st = Command::new(bin)
+        .args(["make-standby", "-D"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    let started = std::time::Instant::now();
+    let out = Command::new(bin)
+        .args(["promote", "-D"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("no server is running"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{err}");
+    assert!(!data.join("promote").exists());
 }
 
 /// Connects as `user` with `password` by SCRAM-SHA-256; the messages

@@ -59,7 +59,7 @@ use tidemark::replication::sender::{SenderConfig, WalSenders};
 use tidemark::server::access::{ACCESS_FILE, Access, Method};
 use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
-use tidemark::server::pidfile::DataDirLock;
+use tidemark::server::pidfile::{self, DataDirLock};
 use tidemark::server::{Server, socket_addrs};
 use tidemark::sql::{Autovacuum, Database, DbOptions};
 use tidemark::storage::backend::{FenceSource, FenceToken, FixedFence, StorageBackend};
@@ -277,6 +277,8 @@ fn restore(args: &[String]) -> Result<(), String> {
     } else {
         tidemark::backup::restore::parse_target(lsn.as_deref(), xid.as_deref(), time.as_deref())?
     };
+    // No server may run on the target, during the copy or the recovery.
+    pidfile::ensure_stopped(&dir).map_err(|e| e.to_string())?;
     tidemark::backup::restore::prepare(
         Path::new(&backup),
         &dir,
@@ -300,6 +302,7 @@ fn restore(args: &[String]) -> Result<(), String> {
         None,
         &format!("backup copied into {}, starting recovery", dir.display()),
     );
+    let _lock = DataDirLock::acquire(&dir, "restore", None).map_err(|e| e.to_string())?;
     let cfg = load_config(&dir.join(CONFIG_FILE), &[])?;
     let backend = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
     let engine = Engine::start(
@@ -531,6 +534,15 @@ fn promote(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+    // Without a server the promote file would wait for the next start:
+    // say so now instead of after the wait.
+    if pidfile::running(dir).map_err(|e| e.to_string())?.is_none() {
+        return Err(format!(
+            "cannot promote: no server is running on {} (start it with tidemark server; \
+             a standby's start removes an old promote file)",
+            dir.display()
+        ));
+    }
     let file = dir.join(PROMOTE_FILE);
     std::fs::write(&file, b"").map_err(|e| format!("could not create {}: {e}", file.display()))?;
     let deadline = Instant::now() + WAIT;
@@ -614,6 +626,7 @@ fn make_standby(args: &[String]) -> Result<(), String> {
         );
     }
     let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
+    let _lock = DataDirLock::acquire(&dir, "make-standby", None).map_err(|e| e.to_string())?;
     tidemark::backup::restore::make_standby(&dir, archive.as_deref().map(Path::new))
         .map_err(|e| e.to_string())?;
     println!(
@@ -668,6 +681,15 @@ fn rewind(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
+    // The target's server must be stopped, and stays so while the rewind
+    // writes; a dry run only checks, so it leaves no lock file behind.
+    let _lock = match dry_run {
+        true => {
+            pidfile::ensure_stopped(&dir).map_err(|e| e.to_string())?;
+            None
+        }
+        false => Some(DataDirLock::acquire(&dir, "rewind", None).map_err(|e| e.to_string())?),
+    };
     let target = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
     let cfg = WalConfig::default();
     if secret_file.is_some() && address.is_none() {
@@ -675,6 +697,13 @@ fn rewind(args: &[String]) -> Result<(), String> {
     }
     let mut src: Box<dyn tidemark::backup::rewind::Source> = match (source, address) {
         (Some(source), None) => {
+            if let Some(h) = pidfile::running(Path::new(&source)).map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "a server (pid {}) is running on the source directory {source}: \
+                     stop it, or give its replication port with --source-address",
+                    h.pid
+                ));
+            }
             let backend =
                 Arc::new(LocalDirBackend::open(Path::new(&source)).map_err(|e| e.to_string())?);
             Box::new(

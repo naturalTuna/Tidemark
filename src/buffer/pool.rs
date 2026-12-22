@@ -60,6 +60,15 @@ pub struct FlushStats {
 /// `io_combine_limit` default).
 pub const MAX_COMBINE: usize = 16;
 
+/// Threads a bulk flush writes with once it has [`PARALLEL_MIN_PAGES`]
+/// dirty pages. Scattered 8 kB O_DIRECT writes overlap in the device: on
+/// the dev VM one thread took 1.2 ms a page, four 0.53 ms, eight 0.47 ms
+/// (PostgreSQL 18 leaves this to the kernel's writeback or its
+/// `io_workers`, 3 by default).
+pub const FLUSH_WORKERS: usize = 4;
+/// Fewer dirty pages than this are written by the calling thread alone.
+pub const PARALLEL_MIN_PAGES: usize = 256;
+
 /// Result of staging a frame for writing.
 enum Staged {
     /// Copied out and marked clean; `lsn` is the copy's page LSN.
@@ -798,7 +807,39 @@ impl BufferPool {
             })
             .collect();
         dirty.sort_unstable_by_key(|&(t, _)| (t.rel, t.blk));
+        if dirty.len() < PARALLEL_MIN_PAGES {
+            return self.flush_sorted(&dirty);
+        }
+        let parts = split_at_runs(&dirty, FLUSH_WORKERS);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = parts
+                .iter()
+                .map(|part| s.spawn(move || self.flush_sorted(part)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        });
+        // Each part leaves its failed run dirty; the first error is the
+        // answer once every part has finished.
+        let mut stats = FlushStats::default();
+        let mut rels = HashSet::new();
+        for r in results {
+            let (st, r) = r?;
+            stats.written += st.written;
+            stats.deferred += st.deferred;
+            rels.extend(r);
+        }
+        Ok((stats, rels))
+    }
 
+    /// Writes the dirty pages of `dirty`, sorted by (relation, block), in
+    /// runs of consecutive blocks.
+    fn flush_sorted(
+        &self,
+        dirty: &[(BufferTag, FrameId)],
+    ) -> Result<(FlushStats, HashSet<RelFileId>)> {
         let mut out = BulkFlush {
             buf: AlignedBuf::new(PAGE_SIZE * MAX_COMBINE.min(dirty.len().max(1)))?,
             run: Vec::new(),
@@ -806,10 +847,8 @@ impl BufferPool {
             stats: FlushStats::default(),
             rels: HashSet::new(),
         };
-        for (tag, fid) in dirty {
-            let contiguous = out.run.last().is_some_and(|&(last, _)| {
-                last.rel == tag.rel && last.blk.0.checked_add(1) == Some(tag.blk.0)
-            });
+        for &(tag, fid) in dirty {
+            let contiguous = out.run.last().is_some_and(|&(last, _)| follows(last, tag));
             if !contiguous || out.run.len() * PAGE_SIZE == out.buf.len() {
                 self.write_run(&mut out)?;
             }
@@ -880,6 +919,30 @@ impl BufferPool {
         let h = self.frame(fid).hdr.lock();
         Some(f(&h))
     }
+}
+
+/// Whether `next` is the block right after `last` in the same relation.
+fn follows(last: BufferTag, next: BufferTag) -> bool {
+    last.rel == next.rel && last.blk.0.checked_add(1) == Some(next.blk.0)
+}
+
+/// Splits a sorted dirty list into at most `n` slices of about equal
+/// length, moving each cut forward past consecutive blocks so that no run
+/// is split between two writers.
+fn split_at_runs(dirty: &[(BufferTag, FrameId)], n: usize) -> Vec<&[(BufferTag, FrameId)]> {
+    let target = dirty.len().div_ceil(n.max(1)).max(1);
+    let mut parts = Vec::with_capacity(n);
+    let mut rest = dirty;
+    while !rest.is_empty() {
+        let mut cut = target.min(rest.len());
+        while cut < rest.len() && follows(rest[cut - 1].0, rest[cut].0) {
+            cut += 1;
+        }
+        let (part, tail) = rest.split_at(cut);
+        parts.push(part);
+        rest = tail;
+    }
+    parts
 }
 
 /// Selects the partition `idx` among the (one or two) locked partitions.
@@ -1359,6 +1422,79 @@ mod tests {
         for b in 0..nblocks {
             assert_eq!(pool.pin_count(tag(b)).unwrap_or(0), 0, "block {b} unpinned");
         }
+    }
+
+    #[test]
+    fn a_large_bulk_flush_writes_in_parallel_without_splitting_runs() {
+        let nblocks = (PARALLEL_MIN_PAGES as u32 / 10 + 4) * 10;
+        let (mem, disk, pool) = setup_with(nblocks as usize, nblocks, Arc::new(DeferBlock(5)));
+        // Every tenth block stays clean, so the runs are 1-9, 11-19, ...
+        // (0-4 and 6-9 around the deferred block 5).
+        let blocks: Vec<u32> = (0..nblocks).filter(|b| b % 10 != 0).collect();
+        for &b in blocks.iter().rev() {
+            modify(&pool, b, 0x50 | (b as u8 & 0x0F));
+        }
+        let writes = mem.writes();
+        let stats = pool.flush_all().unwrap();
+        assert_eq!(
+            stats,
+            FlushStats {
+                written: blocks.len() - 1,
+                deferred: 1
+            }
+        );
+        // One write per run: a run cut between two writers would add one.
+        assert_eq!(mem.writes(), writes + nblocks as usize / 10 + 1);
+        for &b in &blocks {
+            assert_eq!(pool.is_dirty(tag(b)), Some(b == 5), "block {b}");
+            assert_eq!(pool.pin_count(tag(b)), Some(0), "block {b}");
+            if b != 5 {
+                let mut buf = AlignedBuf::new(PAGE_SIZE).unwrap();
+                disk.read_page(REL, BlockNumber(b), &mut buf).unwrap();
+                assert_eq!(item(&buf)[0], 0x50 | (b as u8 & 0x0F), "block {b}");
+            }
+        }
+        // A failing write in parallel leaves everything dirty and unpinned.
+        for &b in &blocks {
+            modify(&pool, b, 0x60);
+        }
+        disk.remove_relation(REL, FENCE).unwrap();
+        assert!(pool.flush_all().is_err());
+        for &b in &blocks {
+            assert_eq!(pool.is_dirty(tag(b)), Some(true), "block {b}");
+            assert_eq!(pool.pin_count(tag(b)), Some(0), "block {b}");
+        }
+    }
+
+    #[test]
+    fn split_at_runs_keeps_runs_whole() {
+        let t = |rel: u32, blk: u32| {
+            (
+                BufferTag {
+                    rel: RelFileId(rel),
+                    blk: BlockNumber(blk),
+                },
+                FrameId(0),
+            )
+        };
+        let lens = |v: &[(BufferTag, FrameId)], n| {
+            split_at_runs(v, n)
+                .iter()
+                .map(|p| p.len())
+                .collect::<Vec<_>>()
+        };
+        assert!(split_at_runs(&[], 4).is_empty());
+        // One long run is never cut.
+        let run: Vec<_> = (0..10).map(|b| t(1, b)).collect();
+        assert_eq!(lens(&run, 4), [10]);
+        // Gaps: cuts land on the next run boundary at or after 3, 6, 9.
+        let v: Vec<_> = [0, 1, 2, 3, 5, 6, 8, 20, 21, 22]
+            .iter()
+            .map(|&b| t(1, b))
+            .chain([t(2, 23)])
+            .collect();
+        assert_eq!(lens(&v, 4), [4, 3, 3, 1]);
+        assert_eq!(lens(&v, 1), [11]);
     }
 
     #[test]

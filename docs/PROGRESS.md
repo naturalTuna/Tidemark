@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats)
+마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -196,7 +196,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    - 승격 분해(bench/failover.sh tm-manual, scale 1 TPC-B 4 클라이언트 부하 중 kill -9, vCPU 0,1, 1회씩 여러 번): kill→promote 요청 감지 약 120ms(CLI 기동, 100ms 파일 확인), 마지막 restartpoint(약 330페이지 쓰기+fsync) 305~510ms, 기동 경로에서 같은 WAL 2.5~2.9MB 다시 재생 147~310ms, 같은 페이지 다시 쓰기 287~374ms, 새 timeline(16MB 세그먼트 복사) 124~351ms, 종료 체크포인트 136~200ms, ready→첫 쓰기 약 110ms. 이날 합계 1.6~2.0초(29번 측정 0.92~1.12초보다 길다: 이날 VM 디스크의 동기 쓰기가 약 10ms).
      종료 체크포인트 안을 임시 계측으로 나누니 체크포인트 자체는 7ms이고 나머지는 엔진 버퍼 풀 생성(`BufferPool::new`) 121~164ms였다: 128MB를 프레임마다 정렬 할당하고 0으로 채웠다(Rust `alloc_zeroed`는 4096 정렬이면 할당 뒤 memset). 재생용 풀도 같아 승격 한 번에 두 번, 모든 기동에 한 번 든다.
    - `5b3d4b8` buffer: 프레임을 익명 mmap 하나(`storage::PageArena`)에서 나눠 쓴다(커널이 처음 쓸 때 0 페이지를 줌; PG 공유 메모리와 같음. 메모리가 사용한 만큼만 잡히는 것도 같음). 각 프레임 버퍼(`ArenaBuf`)가 arena의 `Arc`를 들고 있어 안전하다. wal: `fork_segment`가 이전 timeline 세그먼트를 분기 지점까지만 읽는다. 효과: 재생 150~310 → 43ms, 종료 체크포인트(풀 생성 포함) 136~200 → 23~26ms, 승격 1.6~2.0 → 1.43~1.46초(1회 1.89초는 세그먼트 복사가 604ms로 튄 VM 변동). 크래시 복구 A/B(변경 전 e9e7b8e와, scale 10 6,000 트랜잭션): 10.35초 대 10.38초로 회귀 없음.
-     남은 시간(restartpoint와 기동 경로가 같은 페이지를 두 번 쓰고 같은 WAL을 두 번 재생)은 DESIGN r22 승격 절차를 바꿔야 줄어든다: `docs/notes.md` "Decision needed: faster promotion"(A 유지, B 승격 때 restartpoint와 페이지 쓰기 생략 약 -0.4초, C B + fast promotion(재생한 풀을 엔진이 이어받고 종료 체크포인트 대신 end-of-recovery 레코드) 약 -0.4초 더; 추천 B 다음 C). **사용자 결정 대기.**
+     남은 시간(restartpoint와 기동 경로가 같은 페이지를 두 번 쓰고 같은 WAL을 두 번 재생)은 DESIGN r22 승격 절차를 바꿔야 줄어든다: 선택지 A 유지, B 승격 때 restartpoint와 페이지 쓰기 생략, C B + fast promotion. 사용자 지시로 B 다음 C(25번, DESIGN r40).
    - `f2195b8` wal: `tidemark walstats -D <dir> [--start X/Y] [--end X/Y]`(PG `pg_waldump --stats=record`): 종류별 레코드 수, 바이트, full page image 수·바이트(구멍 제외). `bench/recovery.sh`에 `WALSTATS=1`(kill -9 뒤 재기동 전에 그 실행의 WAL을 두 시스템 모두 분해해 `bench/results/walstats-*.txt`), `KEEP=1`.
    - WAL 양 재측정(scale 10, 4 클라이언트 × 5,000 TPC-B, 체크포인트 막음, vCPU 0,1, 1회): Tidemark 81.5MB, PG 75.0MB(pg_waldump 합계; LSN 차이 75.6MB) → **+8.6%**(HOT 전 13~40%). 둘 다 86%가 full page image.
      | | Tidemark | PG |
@@ -208,7 +208,14 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
      읽기: 남은 차이의 대부분은 non-HOT 갱신(accounts)이 더 많아 image를 남기는 페이지와 인덱스 레코드가 더 많은 것이다(PG는 페이지 접근 시 prune이 있고 튜플이 작아 같은 페이지에 들어갈 여지가 더 있음). 나머지는 레코드 헤더 32B(PG 24B)와 64비트 xid 튜플 헤더 35B(PG 23B). 줄일 후보: fillfactor, 페이지 접근 시 prune, wal_compression.
    - 새로 본 것: 크래시 복구가 PG보다 느리다(2만 트랜잭션 13.8초 대 5.4초; 29번에서는 비슷했다). 새 로그로 보면 재생은 0.54초이고 끝의 페이지 쓰기(6,352페이지 9.6초, 한 페이지에 약 1.5ms)가 92%다. Tidemark는 O_DIRECT로 한 페이지씩 동기 쓰기, PG는 OS 캐시에 쓰고 fsync한다. 후보: 끝의 페이지 쓰기를 블록 순서로 정렬해 연속 블록을 묶어 쓰거나 여러 스레드로 쓰기(DESIGN 변경 없이 가능할 것).
    원자료: `bench/results/recovery-hot.csv`, `walstats-hot-*.txt`, `recovery-ab-*.csv`(A/B). 승격 회차 수치는 이 절에만 있다.
-   다음 추천: (1) 승격 결정(notes)을 받으면 B → C. (2) 복구 끝의 페이지 쓰기 묶기(복구 시간, 승격의 페이지 쓰기에도 효과). (3) 점 조회 4 vCPU 재측정.
+   다음 추천: (1) 승격 결정(notes)을 받으면 B → C(25번에서 완료). (2) 복구 끝의 페이지 쓰기 묶기(복구 시간, 승격의 페이지 쓰기에도 효과). (3) 점 조회 4 vCPU 재측정.
+
+25. (완료, 2026-12-22, 사용자 지시로 추천안 B 다음 C, DESIGN r40) 승격을 빠르게. 단위 3개.
+   - `ebd4b4b` wal(B): 승격 때 restartpoint와 재생한 페이지 쓰기를 하지 않는다. restartpoint는 마지막으로 재생한 체크포인트 레코드까지만 control 파일을 옮기므로 기동은 어차피 그 redo부터 다시 재생했다. 이제 재생한 페이지는 버리고(WAL은 로컬에 flush됨) 기동이 control 파일의 체크포인트부터 재생한다. 테스트 `promotion_ends_on_a_new_timeline`에 승격 뒤 control 체크포인트가 그대로인지 단언(예전 코드에서는 실패).
+   - `9c1e69b` wal(C-1): 모든 기동이 재생에 쓴 버퍼 풀을 그대로 엔진의 풀로 쓴다(`BufferPool::with_control`, 그 뒤 WAL을 붙임). 재생 뒤 모든 페이지를 쓰고 같은 크기의 풀을 다시 만들던 것을 없앴다. 아카이브 복구는 넘기기 전에 일관 지점(backup_end)을 재생 끝으로 한 번 옮긴다(예전에는 페이지 쓰기마다 옮김): 종료 체크포인트가 control 파일보다 먼저 페이지를 쓰기 때문.
+   - wal(C-2) fast promotion: 대기 사본의 승격으로 같은 프로세스에서 시작한 아카이브 복구(`StartOptions::promote`, `main`이 승격 뒤 기동에만 줌)는 새 timeline을 만든 뒤 running-xacts와 END_OF_RECOVERY 레코드(Xlog info 5, main = 새·이전 timeline)를 쓰고 flush한 다음 control 파일을 한 번 쓴다(새 timeline, 요청 삭제, backup_end 지움, InProduction; checkpoint/redo는 옛 값). 체크포인트는 `Engine::request_checkpoint`로 checkpointer에 맡긴다(50ms 안에 실행). 그 전에 크래시하면 크래시 복구가 옛 체크포인트부터 history를 따라 재생한다. 재기동의 End 요청, restore, 크래시 복구, reader 승격은 종래대로 종료 체크포인트. walstats에 이름 추가. 테스트 `a_fast_promotion_ends_recovery_without_a_checkpoint`(control 체크포인트 그대로, 새 timeline에 END_OF_RECOVERY 하나, 쓰기 뒤 체크포인트 전 크래시 → 크래시 복구로 380행 모두, 새 체크포인트), `background::tests::checkpoint_on_request`. 전체 `cargo test`(vCPU 0,1, -j 2) 통과(프로세스 승격·rewind·fencing 통합 테스트도 이 경로).
+   효과(bench/failover.sh tm-manual, 24번과 같은 조건, 3회): **1.43~1.46초 → 0.47~0.59초**. 같은 시간대 PG 수동 승격 0.53초, 5.44초(2회째는 29번에서도 본 PG 이상값). 남은 몫: promote 요청 감지와 CLI 확인 주기(각 100ms), 재생 29~78ms, 세그먼트 복사 76~140ms, end-of-recovery 14~23ms, 그 밖에 control·history 열기 약 60ms.
+   다음 추천: (1) 크래시 복구 끝의 페이지 쓰기 묶기(24번에서 발견, 복구 시간의 92%). (2) 점 조회 4 vCPU 재측정. (3) promote 요청을 100ms 파일 확인 대신 즉시 전달(남은 승격 시간의 몫이 이제 큼).
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -222,7 +229,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - `tests/crash.rs`의 `kill9_recovery` "worker made no progress" 1회(2026-12-22, worker의 `tree.insert(..).unwrap()` panic, 메시지 잃음). 재현 안 됨(재개 지점 21번). 이제 실패 메시지에 worker stderr가 들어간다.
 - `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.
 - (해소, 2026-12-18) `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates` 전체 테스트 중 1회 실패(120초 대기 초과, 메시지 미저장): 대기 중 b가 heartbeat를 보내지 않아, 대기 스레드가 idle 끊김(lease×2 = 400ms)보다 늦게 깨면 b도 끊겨 후보가 비게 됨. 승격될 때까지 b가 heartbeat를 보내게 고침(2 vCPU 30회 통과).
-- 수동 승격 약 1초(PG 0.15초): 단계별로 쟀다(재개 지점 24번). 버퍼 풀 mmap 등으로 1.6~2.0 → 1.4~1.5초(그날 VM 기준). 나머지(페이지 두 번 쓰기, WAL 두 번 재생)는 DESIGN r22 변경이 필요해 `docs/notes.md` "Decision needed: faster promotion"(추천 B 다음 C)에서 사용자 결정 대기.
+- (해소, 2026-12-22) 수동 승격 약 1초(PG 0.15초): 단계별로 재고(재개 지점 24번) 버퍼 풀 mmap과 DESIGN r40(승격 때 restartpoint 없음, 재생 풀 이어받기, fast promotion)으로 0.47~0.59초, 같은 시간대 PG 0.53초(재개 지점 25번).
 - (원인 확인, 2026-12-22) WAL 양: HOT 뒤 PG보다 8.6% 많음(예전 13~40%). 둘 다 86%가 full page image. 차이는 non-HOT 갱신이 많아 생기는 image(+5.5MB)와 레코드·튜플 헤더(+1MB). 재개 지점 24번.
 - 크래시 복구가 PG보다 느림(2만 트랜잭션 13.8초 대 5.4초, 2026-12-22): 재생은 0.5초, 끝의 페이지 쓰기(O_DIRECT로 한 페이지씩)가 92%. 재개 지점 24번.
 - (해소, 2026-12-19) 종료 체크포인트 뒤 running-xacts 기록: 서버는 종료 체크포인트를 쓴 뒤에 WAL sender를 멈추므로, 그 사이 붙은 reader 때문에 sender가 체크포인트 뒤에 레코드를 쓰고 flush했다(재현: 종료 뒤 `log_running_xacts`가 성공). 기동은 WAL 끝까지 재생하므로 덮어쓰기는 없었지만, rewind의 로컬 소스는 "정상 종료한 WAL은 종료 체크포인트에서 끝난다"고 가정하고, 종료 뒤 체크포인트(base backup)는 control을 다시 InProduction으로 바꿀 수 있었다. 수정: 종료 체크포인트 레코드를 넣는 것과 같은 잠금(`Engine::closed`, checkpoint_lock과 별개)에서 WAL을 닫고, 그 뒤의 running-xacts와 체크포인트는 `RecoveryError::ShutDown`으로 거절(PG는 종료 뒤 삽입이 PANIC). sender는 이 오류를 조용히 건너뜀. 종료 control 쓰기도 한 번으로 줄임. 테스트 `wal::recovery::tests::nothing_is_logged_after_the_shutdown_checkpoint`. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
@@ -257,7 +264,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 | 3 | 4~8 클라이언트 점 조회가 PG의 57~84% | 30번으로 문장당 고정 비용은 해소 | 프로토콜 처리, 실행기의 행마다 `Vec` 할당 |
 | 4 | 간헐 테스트 실패 (정리함, 2026-12-16: VM 타이머 지연이 원인, 시간 의존 테스트 수정과 테스트 시간 배율. 이후 fencing reader 승격 테스트 "exited with" 1회; 2026-12-17 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`에서 다시 보였고 로그로 원인 확인: 승격한 reader의 replication listener가 "could not bind 127.0.0.1:42215: Address already in use". 테스트의 `free_port()`(bind :0 후 닫기)가 ephemeral 범위(32768~60999)의 포트를 몇 초 먼저 고르고, 그 사이 outbound 연결이 같은 포트를 source port로 가져갈 수 있다. 2026-12-17 수정: 테스트 포트를 ephemeral 범위 아래(20000~ip_local_port_range 하한)에서 프로세스별 시작점과 카운터로 할당, `tests/common/port.rs`를 단위 테스트도 `test_util`에서 같이 씀) | `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates`가 전체 `cargo test` 3회 중 2회 "no promotion" (단독 5회 통과). 12-09의 이름 모를 실패 1회 | 부하 시 witness가 닫힌 연결을 후보에서 빼는 시점이 늦어짐 |
 | 5 | 측정 중 VM이 3시간 멈춤 | 30번 재측정 중. 4번 실패가 그 직후 | 모름 (VM/호스트 쪽일 수 있음) |
-| 6 | 수동 승격 약 1초 (PG 0.15초) | (2026-12-22 분해, 재개 지점 24번) restartpoint 페이지 쓰기, 기동 경로의 같은 WAL 재생·같은 페이지 다시 쓰기, 16MB 세그먼트 복사, 버퍼 풀 할당 | 버퍼 풀 할당·세그먼트 읽기는 고침. 나머지는 DESIGN r22 변경 필요: `docs/notes.md` 결정 대기 |
+| 6 | (해소, 2026-12-22) 수동 승격 약 1초 (PG 0.15초) | 분해(재개 지점 24번): restartpoint, 같은 WAL 다시 재생·같은 페이지 다시 쓰기, 세그먼트 복사, 버퍼 풀 할당 | 버퍼 풀 mmap, DESIGN r40으로 0.47~0.59초(같은 시간대 PG 0.53초), 재개 지점 25번 |
 | 7 | (원인 확인, 2026-12-22) 같은 작업의 WAL이 PG보다 13~40% 많음 | HOT 뒤 재측정: 81.5MB 대 75.0MB(+8.6%) | `tidemark walstats`로 분해: full page image +5.5MB(non-HOT 갱신 10,059 대 6,632), 헤더 +1MB(레코드 32B, 튜플 35B). 재개 지점 24번 |
 
 확인하지 않은 정합성 의심: 없음. (reader CREATE INDEX 건은 2026-12-18, 종료 체크포인트 뒤 running-xacts 기록은 2026-12-19 해소, 보류 목록 참고.)

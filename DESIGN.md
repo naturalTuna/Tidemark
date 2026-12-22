@@ -4,6 +4,8 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r39 (2026-12-22)
+  - [수정] [프로토콜]의 파라미터 항목(r34): prepared 문장은 "항상 custom plan" 대신 바인딩과 최적화를 한 번 하고 그 물리 계획(generic plan)을 캐시한다. 실행마다 파라미터를 값으로 바꾸고 인덱스 key 범위만 그 값으로 정한다 (사용자 지시로 추천안 B, docs/notes.md "결정 필요: prepared 문장의 실행 계획 재사용"에서 이동).
 - r38 (2026-12-18)
   - [추가] [Rewind] (38단계, PG pg_rewind): 분기점과 공통 체크포인트, 대상 WAL을 공통 체크포인트의 redo 지점부터 읽어 바뀐 블록 모으기, 파일 처리(설정 파일은 대상 것 유지), 소스 WAL과 history 복사, control 파일을 마지막에, 크래시한 대상도 복구 없이, 로컬·네트워크 소스. (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동)
   - [수정] [fencing과 자동 전환 세부]의 옛 운영 노드 처리와 [전환과 timeline]의 "pg_rewind 없음"·"범위 밖: pg_rewind"를 [Rewind]로 대체.
@@ -305,11 +307,12 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - extended query: Parse(이름 있는/없는 문장, $n 파라미터, 지정된 타입 OID), Bind(파라미터와 결과 모두 텍스트·바이너리 형식, 타입별 PG 바이너리 표현), Describe(S: ParameterDescription + RowDescription 또는 NoData, P: RowDescription 또는 NoData), Execute(max_rows가 있으면 PortalSuspended로 나눠 보냄), Close, Flush, Sync.
   오류가 나면 Sync까지 메시지를 버린다. 이름 없는 문장/포털은 다음 Parse/Bind가 덮어쓴다.
 - 파라미터(r34로 개정, 30단계): 질의와 DML은 첫 Execute가 $n을 `Expr::Param`으로 둔 채 바인딩하고, 그 결과를 prepared 문장에 캐시한다(바인딩 전에 읽은 카탈로그 세대, 바인딩이 잡은 relation lock 목록과 함께; 포털이 공유). 이후 실행은 그 lock을 다시 잡고 문장 스냅샷을 잡은 뒤 세대를 다시 확인하고, 파라미터를 상수로 바꿔(`params::instantiate`) 최적화한다. 세대가 바뀌었거나 카탈로그를 바꾼 트랜잭션이면 다시 바인딩한다.
+  generic plan(r39로 개정): 캐시하는 것은 `Expr::Param`을 남긴 채 최적화까지 한 계획이다. 규칙 기반 플래너의 선택(술어 push-down, 인덱스, 해시 조인)은 술어의 모양(`col = $1`)으로 정해지고 값을 보지 않는다. 값을 보는 것은 인덱스 key 범위뿐이라, `$n`(과 그 형 변환)은 상관 서브쿼리의 외부 파라미터처럼 "실행 때 아는 값"으로 인덱스 조건이 된다: 인덱스는 최적화 때 고르고, 실행마다 파라미터를 값으로 바꾼 뒤 그 값으로 범위를 정한다(`planner::bind_all_index_bounds`, 서브쿼리 계획 포함). 따라서 문장마다 custom/generic을 판별할 필요가 없다. 값이 NULL이거나 key로 만들 수 없으면 그 인덱스 전체를 읽고 filter가 거른다(결과는 같고, 값을 본 계획이라면 다른 인덱스나 순차 스캔을 골랐을 수 있다). 이후 플래너가 값을 보는 최적화(상수 접기로 술어 제거, LIKE 접두사의 범위 변환 등)를 얻으면 그 문장은 generic plan에서 빼야 한다.
   타입: 지정된 타입은 Execute에서 값을 변환하고, 지정되지 않은 파라미터는 text로 두어 쓰이는 자리에서 변환한다 (예전 리터럴과 같은 의미; 같은 $1을 다른 타입 문맥에 써도 된다. PG는 Parse에서 타입 하나로 정한다). 입력 오류는 Execute에서 난다 (PG는 Bind).
   캐시하지 않는 것(매번 다시 바인딩): 파라미터가 있는 LIMIT/OFFSET, pg_current_wal_lsn(), 시스템 뷰와 SHOW TABLES/DESCRIBE, reader 노드. 유틸리티 문장은 예전처럼 $n을 리터럴로 치환한다(텍스트 값은 unknown 문자열 리터럴, 지정 타입은 CAST, NULL은 NULL).
   now()와 동의어는 prepared 문장에서 `Expr::TxnStart`로 바인딩해 실행마다 트랜잭션 시작 시각으로 바꾼다 (simple query는 바인딩 때 상수로 접는다).
   Describe(문장·포털)는 세대가 유효하면 캐시에서 답한다 (libpq는 PQexecPrepared마다 Describe 포털을 보낸다).
-  비교: PG plancache는 처음 다섯 번 custom plan 뒤 비용이 낫지 않으면 generic plan, relation 단위 sinval 무효화. Oracle은 library cache에서 세션 간 커서 공유(bind peeking, adaptive cursor sharing). Tidemark는 세션별 바인딩 결과 캐시, 항상 custom plan(규칙 기반 플래너가 싸고 값을 볼 수 있음), 세대 단위 전체 무효화.
+  비교: PG plancache는 처음 다섯 번 custom plan 뒤 비용이 낫지 않으면 generic plan, relation 단위 sinval 무효화. Oracle은 library cache에서 세션 간 커서 공유(bind peeking, adaptive cursor sharing). Tidemark는 세션별 계획 캐시, 항상 generic plan(r39; 비용 모델이 없어 PG식 비용 비교의 기준이 없고, 값은 인덱스 범위에만 쓰므로 모양으로 충분), 세대 단위 전체 무효화.
   ParameterDescription은 지정된 타입, 지정되지 않았으면 text(25)로 알린다 (PG는 문맥에서 추론).
   근거: 바인더에 파라미터 타입 추론을 넣지 않고 PG의 unknown 리터럴 규칙을 재사용한다. 29단계 벤치마크에서 Bind마다 다시 바인딩·계획하는 비용이 점 조회 차이의 대부분이어서 30단계에서 재사용을 넣었다.
 - Describe P의 결과 컬럼은 실행 없이 바인딩만 해서 구한다 (블록 안이면 그 트랜잭션, 아니면 버리는 트랜잭션).

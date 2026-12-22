@@ -716,7 +716,7 @@ impl Expr {
     }
 
     /// The direct subexpressions (not those inside a subquery's plan).
-    fn children_mut(&mut self) -> Vec<&mut Expr> {
+    pub(super) fn children_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Expr::Const(_)
             | Expr::Column(_)

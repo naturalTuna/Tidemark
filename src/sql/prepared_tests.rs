@@ -248,3 +248,117 @@ fn explain_shows_each_executions_parameter_values() {
         .unwrap();
     assert_eq!(cols[0].name, "QUERY PLAN");
 }
+
+/// The index scans of `b`'s plan: (index name, whether both bounds are set).
+fn index_scans(b: &super::binder::Bound) -> Vec<(String, bool)> {
+    use super::binder::Bound;
+    use super::plan::Plan;
+    use std::ops::Bound as B;
+    let plan = match b {
+        Bound::Query { plan, .. } => plan,
+        Bound::Update { scan, .. } | Bound::Delete { scan, .. } => scan,
+        _ => panic!("no plan"),
+    };
+    let mut out = Vec::new();
+    plan.walk(&mut |p| {
+        if let Plan::IndexScan {
+            index,
+            lower,
+            upper,
+            ..
+        } = p
+        {
+            let set = !matches!(lower, B::Unbounded) && !matches!(upper, B::Unbounded);
+            out.push((index.name.clone(), set));
+        }
+    });
+    out
+}
+
+#[test]
+fn the_generic_plan_keeps_the_index_and_bounds_it_per_execution() {
+    use super::params::instantiate;
+    use crate::types::Value;
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (a int, b int, c text)");
+    ok(&mut s, "CREATE INDEX t_a_b ON t (a, b)");
+    ok(&mut s, "CREATE INDEX t_c ON t (c)");
+    ok(
+        &mut s,
+        "INSERT INTO t VALUES (1, 1, 'x'), (1, 5, 'y'), (2, 3, 'z'), (3, 9, 'x')",
+    );
+
+    // Equality on the leading column and a range on the next: the cached
+    // plan chose the composite index without knowing the values.
+    let mut sel = prepare(
+        "SELECT c FROM t WHERE a = $1 AND b > $2 ORDER BY c",
+        &[0, 23],
+    );
+    assert_eq!(
+        run(&mut s, &mut sel, &[Some("1"), Some("2")]),
+        rows(&[&["y"]])
+    );
+    let generic = &sel.cache.entry.as_ref().unwrap().bound;
+    assert_eq!(index_scans(generic), vec![("t_a_b".to_owned(), false)]);
+    let one = instantiate(
+        generic.clone(),
+        &[Value::Text("1".into()), Value::Int4(0)],
+        0,
+    )
+    .unwrap();
+    assert_eq!(index_scans(&one), vec![("t_a_b".to_owned(), true)]);
+    assert_eq!(
+        run(&mut s, &mut sel, &[Some("1"), Some("0")]),
+        rows(&[&["x"], &["y"]])
+    );
+    assert_eq!(
+        run(&mut s, &mut sel, &[Some("3"), Some("2")]),
+        rows(&[&["x"]])
+    );
+    // NULL gives no bound: the whole index is read and the filter
+    // rejects every row.
+    assert_eq!(run(&mut s, &mut sel, &[None, Some("0")]), rows(&[]));
+    // A value that cannot be a key of the column's type is an error, as
+    // with a custom plan.
+    let e = exec(&mut s, &mut sel, &[Some("x"), Some("0")]).unwrap_err();
+    assert_eq!(e.code, code::INVALID_TEXT_REPRESENTATION);
+
+    // Text equality, in a subquery and in DML.
+    let mut sub = prepare(
+        "SELECT a FROM t WHERE a IN (SELECT a FROM t WHERE c = $1) ORDER BY a, b",
+        &[0],
+    );
+    assert_eq!(
+        run(&mut s, &mut sub, &[Some("x")]),
+        rows(&[&["1"], &["1"], &["3"]])
+    );
+    assert_eq!(run(&mut s, &mut sub, &[Some("z")]), rows(&[&["2"]]));
+    let mut upd = prepare("UPDATE t SET b = b + 100 WHERE c = $1", &[25]);
+    run(&mut s, &mut upd, &[Some("y")]);
+    let generic = &upd.cache.entry.as_ref().unwrap().bound;
+    assert_eq!(index_scans(generic), vec![("t_c".to_owned(), false)]);
+    run(&mut s, &mut upd, &[Some("z")]);
+    assert_eq!(
+        q(&mut s, "SELECT a, b FROM t ORDER BY a, b"),
+        rows(&[&["1", "1"], &["1", "105"], &["2", "103"], &["3", "9"]])
+    );
+
+    // EXPLAIN shows this execution's values.
+    let mut exp = prepare("EXPLAIN SELECT c FROM t WHERE a = $1 AND b = $2", &[0, 0]);
+    assert_eq!(
+        run(&mut s, &mut exp, &[Some("2"), Some("103")]),
+        rows(&[
+            &["Index Scan using t_a_b on t"],
+            &["  Index Cond: ((a = 2) AND (b = 103))"]
+        ])
+    );
+    assert!(exp.cache.entry.is_some());
+    assert_eq!(
+        run(&mut s, &mut exp, &[Some("1"), Some("1")]),
+        rows(&[
+            &["Index Scan using t_a_b on t"],
+            &["  Index Cond: ((a = 1) AND (b = 1))"]
+        ])
+    );
+}

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소)
+마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan)
 
 ## 진행률
 
@@ -157,6 +157,15 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    효과(점 조회 c=8, 고정 안 함, 이전·이후 바이너리와 PG를 번갈아 3회): 서버 CPU 112~135 → 95~105 us/질의, TPS 8.8k~11.2k → 9.9k~12.3k (같은 시간대 PG 10.3k~19.2k, 61~121 us/질의로 흔들림).
    다음 프로파일 상위: prepared 실행마다의 계획 작업 약 20%(`optimize_bound` 11%, `instantiate` 4.4%, Bound·Plan clone), malloc/free 약 15%, 버퍼 pin 3.5%. 계획 작업은 DESIGN r34("항상 custom plan")를 바꿔야 해서 `docs/notes.md` "결정 필요: prepared 문장의 실행 계획 재사용"으로 올렸다.
    원자료: 이 표와 로그만(스크립트는 세션 임시 디렉터리).
+
+20. (완료, 2026-12-22, 사용자 지시로 추천안 B, DESIGN r39) prepared 문장의 generic plan. 바인딩과 최적화를 한 번 하고 `Expr::Param`이 남은 물리 계획을 캐시한다. 플래너가 값을 보는 곳은 인덱스 key 범위뿐이라, `$n`을 상관 서브쿼리의 외부 파라미터처럼 "실행 때 아는 값"으로 다룬다: 인덱스는 최적화 때 고르고, 실행마다 파라미터를 값으로 바꾼 뒤(`params::instantiate`, 이제 제자리 치환) 범위를 정한다(`planner::bind_all_index_bounds`, 서브쿼리 계획 포함). 문장마다 custom/generic을 판별할 필요가 없어 노트의 판별 위험은 생기지 않았다. 테스트 `sql::prepared_tests::the_generic_plan_keeps_the_index_and_bounds_it_per_execution`.
+   효과(scale 1 점 조회 prepared, 서버·pgbench vCPU 0,1 고정, 2만 질의, 이전·이후 바이너리 교대 3회, 질의당 서버 CPU us):
+   | 클라이언트 | 이전 | 이후 |
+   |---|---|---|
+   | 1 | 108~136 | 109.5~110 |
+   | 8 | 108~118.5 | 103~105 |
+   읽기: 8 클라이언트에서 약 5~10% 감소, 1 클라이언트는 이전 쪽 변동이 커서 차이를 말할 수 없다. 노트의 기대(15~20%)보다 작다: 남은 계획 작업은 캐시된 계획의 clone(Bound·Plan 전체)과 치환·범위 계산이다. 다음 후보: 계획을 clone하지 않고 실행(파라미터 배열을 실행 환경으로 넘겨 `Expr::Param`을 실행 때 평가)하면 clone 몫(perf에서 약 5.7%)이 더 줄 것으로 추정. malloc/free(약 15%)가 다음 큰 몫.
+   같은 날 전체 `cargo test` 1회(-j 2, vCPU 0,1)에서 `tests/crash.rs`의 `kill9_recovery`가 "worker made no progress"(209행)로 실패했다: worker 프로세스가 `tree.insert(..).unwrap()`(104행)에서 panic(메시지는 출력을 걸러서 잃음). 이 경로는 SQL 계층을 타지 않는다. 이후 crash 단독 26회와 전체 1회 통과. 원인 미확인(원인 미확인 표 4번에 추가할 것). 다음에 보이면 전체 출력을 저장한다.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

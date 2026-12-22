@@ -1,10 +1,12 @@
 //! Parameters of the extended query protocol (DESIGN r15).
 //!
-//! A query or DML statement is bound once with `$n` as `Expr::Param` and
-//! the result cached with the prepared statement ([`PlanCache`]); each
-//! execution replaces the parameters by constants ([`instantiate`]) and
-//! plans that, so index choice sees the values (PostgreSQL's custom plan
-//! without the parse and analysis). A value of an unspecified type is text
+//! A query or DML statement is bound and optimized once with `$n` as
+//! `Expr::Param`, and the plan cached with the prepared statement
+//! ([`PlanCache`]): a generic plan, as the rule-based planner chooses
+//! indexes and joins from the shape of the predicates (`col = $1`), not
+//! their values (DESIGN r39). Each execution replaces the parameters by
+//! constants and sets the index bounds from them ([`instantiate`]), as a
+//! correlated subquery does with its outer parameters. A value of an unspecified type is text
 //! converted where it is used, as PostgreSQL's unknown-typed literals are;
 //! one of a declared type is converted to that type.
 //!
@@ -20,6 +22,7 @@ use super::datum::{format_float8, format_timestamp, parse_value};
 use super::error::{Result, SqlError, code};
 use super::expr::{Expr, cast};
 use super::plan::OutCol;
+use super::planner::bind_all_index_bounds;
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
 use crate::types::{DataType, Numeric, TimestampMicros, Value};
@@ -246,8 +249,36 @@ pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Res
     }
 }
 
-/// `bound` (from a binder with parameters) with the parameters replaced by
-/// `values` and the transaction's start by `now`.
+/// Replaces, in place, each parameter in `e` by its value, and a
+/// conversion of a parameter by the converted value (so the index bounds
+/// are built from `column = constant`).
+fn instantiate_mut(e: &mut Expr, values: &[Value], now: TimestampMicros) -> Result<()> {
+    match e {
+        Expr::Param(i) => *e = Expr::Const(value(values, *i)?),
+        Expr::TxnStart => *e = Expr::Const(Value::Timestamp(now)),
+        Expr::Cast { arg, to, mode } if matches!(**arg, Expr::Param(_)) => {
+            let Expr::Param(i) = **arg else {
+                return Err(SqlError::internal("parameter cast"));
+            };
+            *e = Expr::Const(cast(value(values, i)?, *to, *mode)?);
+        }
+        e => {
+            if let Expr::SubPlan(sp) = e {
+                sp.plan
+                    .for_each_expr(&mut |x| instantiate_mut(x, values, now))?;
+            }
+            for c in e.children_mut() {
+                instantiate_mut(c, values, now)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A prepared statement's optimized plan (`bound`, from a binder with
+/// parameters, kept with them) made ready to run: the parameters replaced
+/// by `values`, the transaction's start by `now`, and the bounds of the
+/// index scans set from the values (the generic plan chose the indexes).
 pub fn instantiate(mut bound: Bound, values: &[Value], now: TimestampMicros) -> Result<Bound> {
     if let Bound::Explain {
         inner,
@@ -262,22 +293,30 @@ pub fn instantiate(mut bound: Bound, values: &[Value], now: TimestampMicros) -> 
             columns,
         });
     }
-    let mut f = |e: &mut Expr| -> Result<()> {
-        *e = instantiate_expr(e, values, now)?;
-        Ok(())
-    };
+    let mut f = |e: &mut Expr| instantiate_mut(e, values, now);
     match &mut bound {
-        Bound::Query { plan, .. } => plan.for_each_expr(&mut f)?,
-        Bound::Insert { source, .. } => source.for_each_expr(&mut f)?,
+        Bound::Query { plan, .. } => {
+            plan.for_each_expr(&mut f)?;
+            bind_all_index_bounds(plan)?;
+        }
+        Bound::Insert { source, .. } => {
+            source.for_each_expr(&mut f)?;
+            bind_all_index_bounds(source)?;
+        }
         Bound::Update {
             scan, assignments, ..
         } => {
             scan.for_each_expr(&mut f)?;
+            bind_all_index_bounds(scan)?;
             for (_, e) in assignments {
                 f(e)?;
+                e.for_each_subplan(&mut |sp| bind_all_index_bounds(&mut sp.plan))?;
             }
         }
-        Bound::Delete { scan, .. } => scan.for_each_expr(&mut f)?,
+        Bound::Delete { scan, .. } => {
+            scan.for_each_expr(&mut f)?;
+            bind_all_index_bounds(scan)?;
+        }
         Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
     }
     Ok(bound)
@@ -295,7 +334,8 @@ pub struct PlanCache {
 pub(super) struct CachedPlan {
     /// The catalog cache generation read before binding.
     pub generation: u64,
-    /// Bound with `Expr::Param` for the parameters.
+    /// Bound with `Expr::Param` for the parameters and optimized (the
+    /// generic plan; [`instantiate`] makes it ready for one execution).
     pub bound: Bound,
     /// The relation locks binding took, retaken before each execution.
     pub locks: Vec<(RelFileId, LockMode)>,

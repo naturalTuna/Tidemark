@@ -1583,28 +1583,31 @@ impl Session {
             Kind::Copy(stmt, input) => self.copy(txn, stmt, *input),
             Kind::Plannable(stmt) => {
                 let ctx = self.params.borrow_mut().take();
-                let bound = match ctx {
-                    None => Binder::new(&self.db.catalog, txn)
-                        .with_env(self.env_for_binder())
-                        .bind(stmt)?,
-                    Some(mut ctx) => {
-                        let r = self.bind_prepared(txn, stmt, &mut ctx);
-                        *self.params.borrow_mut() = Some(ctx);
-                        r?
+                match ctx {
+                    None => {
+                        let bound = Binder::new(&self.db.catalog, txn)
+                            .with_env(self.env_for_binder())
+                            .bind(stmt)?;
+                        self.execute_bound(txn, bound)
                     }
-                };
-                self.execute_bound(txn, bound)
+                    Some(mut ctx) => {
+                        let r = self.plan_prepared(txn, stmt, &mut ctx);
+                        *self.params.borrow_mut() = Some(ctx);
+                        self.execute_optimized(txn, r?)
+                    }
+                }
             }
         }
     }
 
-    /// A prepared statement bound for this execution: its cached form if
-    /// the catalogs have not changed since it was bound (checked after
-    /// retaking the locks binding took, as a DDL advances the generation
-    /// before it releases its locks), otherwise bound again (and cached if
-    /// it can be reused). A transaction that has changed the catalogs
-    /// neither uses nor fills the cache.
-    fn bind_prepared(
+    /// A prepared statement's optimized plan for this execution: its
+    /// cached generic plan if the catalogs have not changed since it was
+    /// bound (checked after retaking the locks binding took, as a DDL
+    /// advances the generation before it releases its locks), otherwise
+    /// bound and optimized again (and cached if it can be reused); then
+    /// given this execution's values. A transaction that has changed the
+    /// catalogs neither uses nor fills the cache.
+    fn plan_prepared(
         &self,
         txn: &mut Transaction,
         stmt: &ast::Statement,
@@ -1632,7 +1635,7 @@ impl Session {
         let r = binder.bind(stmt);
         let reusable = binder.reusable();
         let locks = txn.recorded_locks();
-        let bound = r?;
+        let bound = self.optimize_statement(txn, r?)?;
         if reusable && let Some(generation) = generation {
             ctx.cache.entry = Some(CachedPlan {
                 generation,
@@ -2234,13 +2237,35 @@ impl Session {
     }
 
     fn execute_bound(&self, txn: &mut Transaction, bound: Bound) -> Result<QueryResult> {
+        let bound = self.optimize_statement(txn, bound)?;
+        self.execute_optimized(txn, bound)
+    }
+
+    /// `bound` (or the statement an EXPLAIN shows) with its plan optimized.
+    fn optimize_statement(&self, txn: &mut Transaction, bound: Bound) -> Result<Bound> {
+        match bound {
+            Bound::Explain {
+                inner,
+                analyze,
+                columns,
+            } => Ok(Bound::Explain {
+                inner: Box::new(self.optimize_bound(txn, *inner)?),
+                analyze,
+                columns,
+            }),
+            bound => self.optimize_bound(txn, bound),
+        }
+    }
+
+    /// Runs a statement [`Self::optimize_statement`] has optimized.
+    fn execute_optimized(&self, txn: &mut Transaction, bound: Bound) -> Result<QueryResult> {
         if let Bound::Explain {
             inner,
             analyze,
             columns,
         } = bound
         {
-            let mut inner = self.optimize_bound(txn, *inner)?;
+            let mut inner = *inner;
             let analysis = match analyze {
                 false => None,
                 true => {
@@ -2270,7 +2295,7 @@ impl Session {
                 reports: Vec::new(),
             });
         }
-        let mut bound = self.optimize_bound(txn, bound)?;
+        let mut bound = bound;
         let outcome = self.run_optimized(txn, &mut bound, None)?;
         Ok(match (bound, outcome) {
             (Bound::Query { columns, .. }, Outcome::Rows(rows)) => QueryResult {

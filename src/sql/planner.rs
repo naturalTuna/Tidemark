@@ -408,22 +408,24 @@ fn equi_key(p: &Expr, lw: usize) -> Option<(Expr, Expr)> {
     }
 }
 
-/// A condition `column op constant` usable as an index bound. In a
-/// correlated subquery the other side may be an outer parameter, whose
-/// value is known only when the subquery runs (`value` is `None`): the
-/// index is chosen with it, and the bounds are set for each run
-/// ([`bind_index_bounds`]).
+/// A condition `column op constant` usable as an index bound. The other
+/// side may be a value known only when the plan runs (`value` is `None`):
+/// an outer parameter of a correlated subquery, or a parameter of a
+/// prepared statement. The index is chosen with it, and the bounds are set
+/// for each run ([`bind_index_bounds`]).
 struct Cond {
     col: usize,
     op: BinOp,
     value: Option<Value>,
 }
 
-/// Whether `e` is an outer parameter (or a cast of one).
-fn outer_param(e: &Expr) -> bool {
+/// Whether `e` is a value known only when the plan runs: an outer
+/// parameter, or a parameter of a prepared statement (whose plan is kept
+/// and reused with other values), or a cast of one.
+fn run_time_value(e: &Expr) -> bool {
     match e {
-        Expr::OuterParam(_) => true,
-        Expr::Cast { arg, .. } => matches!(**arg, Expr::OuterParam(_)),
+        Expr::OuterParam(_) | Expr::Param(_) => true,
+        Expr::Cast { arg, .. } => matches!(**arg, Expr::OuterParam(_) | Expr::Param(_)),
         _ => false,
     }
 }
@@ -449,12 +451,12 @@ fn index_cond(p: &Expr) -> Option<Cond> {
             op: op.commute(),
             value: Some(v.clone()),
         }),
-        (Expr::Column(c), p) if outer_param(p) => Some(Cond {
+        (Expr::Column(c), p) if run_time_value(p) => Some(Cond {
             col: *c,
             op: *op,
             value: None,
         }),
-        (p, Expr::Column(c)) if outer_param(p) => Some(Cond {
+        (p, Expr::Column(c)) if run_time_value(p) => Some(Cond {
             col: *c,
             op: op.commute(),
             value: None,
@@ -621,6 +623,13 @@ pub fn bind_index_bounds(plan: &mut Plan) {
     for i in plan.inputs_mut() {
         bind_index_bounds(i);
     }
+}
+
+/// [`bind_index_bounds`] in `plan` and in the plans of its subqueries
+/// (once a prepared statement's parameters are replaced by their values).
+pub fn bind_all_index_bounds(plan: &mut Plan) -> Result<()> {
+    bind_index_bounds(plan);
+    plan.for_each_subplan(&mut |sp| bind_all_index_bounds(&mut sp.plan))
 }
 
 /// The smallest key greater than every key starting with `key` (as an

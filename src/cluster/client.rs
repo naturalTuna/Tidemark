@@ -336,7 +336,10 @@ mod tests {
     #[test]
     fn a_closed_connection_drops_the_standby_from_the_candidates() {
         let t = tempfile::tempdir().unwrap();
-        let w = Witness::start(t.path(), &config(200, 0), SECRET.to_vec()).unwrap();
+        // A 1 s lease: silent nodes are disconnected after 2 s. With 200 ms
+        // (400 ms idle) a stalled VM once disconnected both standbys
+        // between their heartbeats and the candidate check below.
+        let w = Witness::start(t.path(), &config(1000, 0), SECRET.to_vec()).unwrap();
         let mut b = client(&w);
         let mut c = client(&w);
         // Both heartbeat before the lease is granted, so that neither can
@@ -363,7 +366,7 @@ mod tests {
         drop(c);
         // b keeps sending heartbeats until it is promoted, which it cannot
         // be while c, ahead of it, is a candidate. A silent b would itself
-        // be disconnected after twice the lease (400 ms): waiting for the
+        // be disconnected after twice the lease: waiting for the
         // candidates to be ["b"] without heartbeats failed once when the
         // waiting thread woke up later than that and saw none.
         let start = Instant::now();

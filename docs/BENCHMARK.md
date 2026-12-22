@@ -57,6 +57,7 @@ INSERT만(`bench/insert.sql`, 갱신이 몰리는 행 없음, scale 10, 15초): 
 | PG 18 | 60~71 MB | 3.3 / 5.9 / 4.2초 | 10~22 MB/s | 3회 모두 커밋 2만 건 그대로, 잔액 일치 |
 
 - 비슷한 수준이다. 같은 작업에 Tidemark의 WAL이 13~40% 많다(추정: 64비트 xid를 담는 35B 튜플 헤더, HOT이 없어 갱신마다 인덱스 레코드도 남음; 양쪽 모두 wal_compression 없음).
+- (2026-12-22 재측정, HOT 뒤, vCPU 0,1, 1회) WAL은 Tidemark 81.5MB 대 PG 75.0MB(+8.6%). 둘 다 86%가 full page image이고, 차이는 non-HOT 갱신이 많아 생기는 image(+5.5MB)와 헤더(+1MB). 같은 날 복구 시간은 13.8초 대 5.4초로 Tidemark가 느렸다: 재생 0.5초, 끝의 O_DIRECT 페이지 쓰기가 92% (PROGRESS 재개 지점 24번).
 - 커밋된 트랜잭션은 모두 남았고 지점·창구·계좌 잔액 합이 이력 합과 같았다(양쪽).
 - PG는 OS 캐시에 데이터 페이지가 남아 있을 수 있다(같은 VM에서 프로세스만 죽였으므로). Tidemark는 O_DIRECT라 해당 없음. 머신 전체 장애에서는 PG도 디스크에서 읽어야 한다.
 
@@ -72,6 +73,7 @@ INSERT만(`bench/insert.sql`, 갱신이 몰리는 행 없음, scale 10, 15초): 
 | Tidemark 자동 (witness 기본값, lease 10초, margin 2초) | 11.89 / 11.93 / 12.47초 | 포함 |
 
 - **수동 승격 자체는 PG가 약 6배 빠르다.** Tidemark의 약 1초는 `promote` 파일을 100ms마다 확인하는 것, 승격 전 받은 WAL을 끝까지 재생하고 restartpoint를 쓰는 것, 새 timeline과 history 파일을 만드는 것에 쓰인다(세부 시간은 재지 않음). PG는 체크포인트 없이 end-of-recovery 레코드만 쓰고 바로 쓰기를 받는다(fast promotion). 개선 후보: promote 신호를 파일 확인 대신 즉시 전달, 승격 시 restartpoint를 뒤로 미루기.
+  (2026-12-22) 단계별로 쟀다: restartpoint와 기동 경로가 같은 페이지를 두 번 쓰고 같은 WAL을 두 번 재생하는 것이 대부분이었다. 버퍼 풀 할당을 mmap으로 바꿔 약 0.3초 줄였고, 나머지는 승격 절차 변경(PG식 fast promotion)이 결정 대기 중이다(PROGRESS 재개 지점 24번).
 - PG 2회째의 5.2초는 이상값이다. 원인은 확인하지 못했다(대기 사본의 재생 지연이나 promote 신호 처리 시점으로 추정).
 - **자동 전환은 Tidemark에만 내장되어 있다.** RTO ≈ lease + margin + 약 0.7~1초(승격). 기다리는 lease는 옛 운영 노드가 아직 쓰고 있을 가능성을 배제하는 값이라(fencing), 줄이면 RTO가 줄고 lease 갱신 실패에 더 민감해진다. PG는 외부 도구가 필요하다(Patroni 기본 ttl 30초, loop_wait 10초; 측정하지 않음).
 - 동기 복제라 커밋을 확인받은 트랜잭션은 잃지 않는다(Tidemark는 18번 통합 테스트에서 확인; 이 측정에서는 쓰기 가능 시점만 쟀다).

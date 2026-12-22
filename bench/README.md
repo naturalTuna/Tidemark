@@ -13,8 +13,8 @@ otherwise idle machine.
 | Script | Measures |
 |---|---|
 | `throughput.sh` | pgbench TPS and latency: TPC-B-like (`tpcb.sql`) and point SELECT (`select.sql`), simple and prepared protocol, 1/4/8 clients, scale 1 (fits in the buffers) and 10 (does not) |
-| `recovery.sh` | crash recovery: the same number of TPC-B transactions after a checkpoint, kill -9, time until the server takes connections; balances checked afterwards |
-| `failover.sh` | failover RTO under load with synchronous replication: kill -9 of the primary until the standby commits a write; manual promote on both, and Tidemark's witness |
+| `recovery.sh` | crash recovery: the same number of TPC-B transactions after a checkpoint, kill -9, time until the server takes connections; balances checked afterwards. `WALSTATS=1` saves the run's WAL by record type (`tidemark walstats`, `pg_waldump --stats=record`), `KEEP=1` keeps the directories and server logs (the "redo done" line splits Tidemark's recovery time) |
+| `failover.sh` | failover RTO under load with synchronous replication: kill -9 of the primary until the standby commits a write; manual promote on both, and Tidemark's witness. `KEEP=1` keeps the last round's directories and logs (the standby's log times each promotion step) |
 
 Common settings (`bench/lib.sh`): shared_buffers 128MB, fsync and
 synchronous commit on, full-page writes, checkpoints every 5min or 256MB of

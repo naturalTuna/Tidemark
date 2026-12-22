@@ -7,7 +7,8 @@
 #   SCALE=10 CLIENTS=4 TXNS=5000 ROUNDS=3 bench/recovery.sh
 # WALSTATS=1 also writes the run's WAL by record type, read before the
 # restart (tidemark walstats, pg_waldump --stats=record), to
-# $RESULTS/walstats-<system>-<round>.txt.
+# $RESULTS/walstats-<system>-<round>.txt. KEEP=1 keeps the data
+# directories and server logs ($WORK/rec-<system>).
 source "$(dirname "$0")/lib.sh"
 
 SCALE=${SCALE:-10}
@@ -56,6 +57,6 @@ for sys in $SYSTEMS; do
         echo "$sys,$round,$((CLIENTS * TXNS)),$wal,$secs,$rate,$check" >>"$CSV"
     done
     stop "$sys" "$dir"
-    rm -rf "$dir"
+    [ -n "${KEEP:-}" ] || rm -rf "$dir"
 done
 log "results in $CSV"

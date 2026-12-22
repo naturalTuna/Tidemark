@@ -123,16 +123,39 @@ struct Waiter {
     granted: Arc<AtomicBool>,
 }
 
+/// Acquisition counts per mode.
+type Counts = [u32; LockMode::COUNT];
+
 #[derive(Debug, Default)]
 struct LockState {
-    /// Granted modes per owner, with acquisition counts.
-    holders: HashMap<TxnId, [u32; LockMode::COUNT]>,
+    /// Granted modes per owner, with acquisition counts. A list: a lock
+    /// usually has one or a few holders, and a map cost a hash per request
+    /// and its own allocation for every lock taken.
+    holders: Vec<(TxnId, Counts)>,
     waiters: VecDeque<Waiter>,
 }
 
 impl LockState {
     fn holds_any(&self, owner: TxnId) -> bool {
-        self.holders.contains_key(&owner)
+        self.holders.iter().any(|(o, _)| *o == owner)
+    }
+
+    fn counts(&self, owner: TxnId) -> Option<&Counts> {
+        self.holders
+            .iter()
+            .find(|(o, _)| *o == owner)
+            .map(|(_, c)| c)
+    }
+
+    /// Removes `owner`'s holds; false if it held nothing.
+    fn remove_holder(&mut self, owner: TxnId) -> bool {
+        match self.holders.iter().position(|(o, _)| *o == owner) {
+            Some(i) => {
+                self.holders.swap_remove(i);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether `mode` conflicts with a mode held by an owner other than
@@ -147,7 +170,14 @@ impl LockState {
     }
 
     fn grant(&mut self, owner: TxnId, mode: LockMode) {
-        self.holders.entry(owner).or_insert([0; LockMode::COUNT])[mode.index()] += 1;
+        match self.holders.iter_mut().find(|(o, _)| *o == owner) {
+            Some((_, counts)) => counts[mode.index()] += 1,
+            None => {
+                let mut counts = [0; LockMode::COUNT];
+                counts[mode.index()] = 1;
+                self.holders.push((owner, counts));
+            }
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -190,10 +220,34 @@ impl Drop for WaitTimer<'_> {
     }
 }
 
+/// The locks, and per owner the tags it holds or waits for, so that the
+/// end of a transaction visits its own locks only (PostgreSQL keeps a
+/// backend-local LOCALLOCK table for this). A tag may be listed for an
+/// owner that no longer holds it (released, or its wait failed); releasing
+/// then finds nothing.
+#[derive(Debug, Default)]
+struct Table {
+    locks: HashMap<LockTag, LockState>,
+    owned: HashMap<TxnId, Vec<LockTag>>,
+}
+
+impl Table {
+    fn forget(&mut self, owner: TxnId, tag: &LockTag) {
+        if let Some(tags) = self.owned.get_mut(&owner) {
+            if let Some(i) = tags.iter().rposition(|t| t == tag) {
+                tags.swap_remove(i);
+            }
+            if tags.is_empty() {
+                self.owned.remove(&owner);
+            }
+        }
+    }
+}
+
 /// The lock manager.
 #[derive(Debug)]
 pub struct LockManager {
-    table: Mutex<HashMap<LockTag, LockState>>,
+    table: Mutex<Table>,
     cv: Condvar,
     /// Key lock entries in `table` (changed under its mutex).
     keys: AtomicUsize,
@@ -227,8 +281,8 @@ impl LockManager {
     pub fn snapshot(&self) -> Vec<LockInfo> {
         let table = self.table.lock();
         let mut out = Vec::new();
-        for (tag, st) in table.iter() {
-            for (&owner, counts) in &st.holders {
+        for (tag, st) in table.locks.iter() {
+            for &(owner, ref counts) in &st.holders {
                 for m in LockMode::ALL {
                     if counts[m.index()] > 0 {
                         out.push(LockInfo {
@@ -255,7 +309,7 @@ impl LockManager {
     /// A lock manager holding at most `max_keys` key locks.
     pub fn with_key_limit(max_keys: usize) -> Self {
         Self {
-            table: Mutex::new(HashMap::new()),
+            table: Mutex::new(Table::default()),
             cv: Condvar::new(),
             keys: AtomicUsize::new(0),
             max_keys,
@@ -314,15 +368,24 @@ impl LockManager {
         interrupt: Option<&Interrupt>,
     ) -> Result<()> {
         let mut table = self.table.lock();
-        if tag.is_key() && !table.contains_key(&tag) {
-            if self.keys.load(Ordering::SeqCst) >= self.max_keys {
-                return Err(LockError::OutOfKeyLocks(self.max_keys));
+        let t = &mut *table;
+        let state = match t.locks.get_mut(&tag) {
+            Some(state) => state,
+            None => {
+                if tag.is_key() {
+                    if self.keys.load(Ordering::SeqCst) >= self.max_keys {
+                        return Err(LockError::OutOfKeyLocks(self.max_keys));
+                    }
+                    self.keys.fetch_add(1, Ordering::SeqCst);
+                }
+                t.locks.entry(tag.clone()).or_default()
             }
-            self.keys.fetch_add(1, Ordering::SeqCst);
+        };
+        let holds = state.holds_any(owner);
+        if !holds {
+            t.owned.entry(owner).or_default().push(tag.clone());
         }
-        let state = table.entry(tag.clone()).or_default();
-        let ahead_conflict =
-            !state.holds_any(owner) && state.waiters.iter().any(|w| mode.conflicts(w.mode));
+        let ahead_conflict = !holds && state.waiters.iter().any(|w| mode.conflicts(w.mode));
         if !ahead_conflict && !state.conflicts_with_holders(owner, mode) {
             state.grant(owner, mode);
             return Ok(());
@@ -354,17 +417,21 @@ impl LockManager {
                 // Checked once, like PostgreSQL: a cycle completed later is
                 // found by the waiter whose wait completes it.
                 deadlock_check = None;
-                Self::in_cycle(&table, owner).then_some(LockError::Deadlock)
+                Self::in_cycle(&table.locks, owner).then_some(LockError::Deadlock)
             } else {
                 None
             };
             if let Some(err) = failure {
-                Self::cancel_wait(&mut table, &tag, &granted);
+                let t = &mut *table;
+                Self::cancel_wait(&mut t.locks, &tag, &granted);
                 // Our departure may unblock waiters queued behind us.
-                if table.get_mut(&tag).is_some_and(LockState::wake) {
+                if t.locks.get_mut(&tag).is_some_and(LockState::wake) {
                     self.cv.notify_all();
                 }
-                self.remove_if_empty(&mut table, &tag);
+                if !t.locks.get(&tag).is_some_and(|s| s.holds_any(owner)) {
+                    t.forget(owner, &tag);
+                }
+                self.remove_if_empty(&mut t.locks, &tag);
                 return if granted.load(Ordering::SeqCst) {
                     Ok(())
                 } else {
@@ -439,18 +506,24 @@ impl LockManager {
     /// Releases one acquisition of `tag` in `mode`.
     pub fn release(&self, owner: TxnId, tag: LockTag, mode: LockMode) {
         let mut table = self.table.lock();
-        let Some(state) = table.get_mut(&tag) else {
+        let t = &mut *table;
+        let Some(state) = t.locks.get_mut(&tag) else {
             return;
         };
-        if let Some(counts) = state.holders.get_mut(&owner) {
+        let mut gone = false;
+        if let Some((_, counts)) = state.holders.iter_mut().find(|(o, _)| *o == owner) {
             let c = &mut counts[mode.index()];
             *c = c.saturating_sub(1);
-            if counts.iter().all(|&c| c == 0) {
-                state.holders.remove(&owner);
-            }
+            gone = counts.iter().all(|&c| c == 0);
+        }
+        if gone {
+            state.remove_holder(owner);
         }
         let woke = state.wake();
-        self.remove_if_empty(&mut table, &tag);
+        if gone {
+            t.forget(owner, &tag);
+        }
+        self.remove_if_empty(&mut t.locks, &tag);
         if woke {
             self.cv.notify_all();
         }
@@ -459,19 +532,18 @@ impl LockManager {
     /// Releases every lock held by `owner` (at transaction end).
     pub fn release_all(&self, owner: TxnId) {
         let mut table = self.table.lock();
+        let Some(tags) = table.owned.remove(&owner) else {
+            return;
+        };
         let mut woke = false;
-        let mut keys_removed = 0;
-        table.retain(|tag, state| {
-            if state.holders.remove(&owner).is_some() {
+        for tag in &tags {
+            if let Some(state) = table.locks.get_mut(tag)
+                && state.remove_holder(owner)
+            {
                 woke |= state.wake();
             }
-            let keep = !state.is_empty();
-            if !keep && tag.is_key() {
-                keys_removed += 1;
-            }
-            keep
-        });
-        self.keys.fetch_sub(keys_removed, Ordering::SeqCst);
+            self.remove_if_empty(&mut table.locks, tag);
+        }
         if woke {
             self.cv.notify_all();
         }
@@ -503,8 +575,9 @@ impl LockManager {
     pub fn held(&self, owner: TxnId, tag: LockTag) -> Vec<LockMode> {
         let table = self.table.lock();
         table
+            .locks
             .get(&tag)
-            .and_then(|s| s.holders.get(&owner))
+            .and_then(|s| s.counts(owner))
             .map(|counts| {
                 LockMode::ALL
                     .iter()

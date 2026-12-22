@@ -188,7 +188,9 @@ fn many_threads_mutual_exclusion() {
             });
         }
     });
-    assert!(lm.table.lock().is_empty(), "entries are cleaned up");
+    let t = lm.table.lock();
+    assert!(t.locks.is_empty(), "entries are cleaned up");
+    assert!(t.owned.is_empty(), "owner lists are cleaned up");
 }
 
 /// Detects deadlocks quickly; the lock timeout only ends a test that
@@ -383,4 +385,51 @@ fn key_lock_deadlocks_are_detected() {
         .filter(|r| **r == Err(LockError::Deadlock))
         .count();
     assert_eq!(deadlocks, 1, "{results:?}");
+}
+
+#[test]
+fn release_all_visits_only_the_owners_locks_and_forgets_failed_waits() {
+    let lm = LockManager::new();
+    let rel2 = LockTag::Relation(RelFileId(101));
+    let key = LockTag::Key {
+        index: RelFileId(102),
+        key: vec![1, 2, 3],
+    };
+    lm.acquire(T1, REL.clone(), LockMode::AccessExclusive, no_wait())
+        .unwrap();
+    lm.acquire(T1, REL.clone(), LockMode::AccessShare, no_wait())
+        .unwrap();
+    lm.acquire(T1, key.clone(), LockMode::Share, no_wait())
+        .unwrap();
+    lm.acquire(T2, rel2.clone(), LockMode::AccessShare, no_wait())
+        .unwrap();
+    lm.acquire(T2, key.clone(), LockMode::Share, no_wait())
+        .unwrap();
+    // A wait that times out leaves T2 holding nothing on REL.
+    assert_eq!(
+        lm.acquire(T2, REL.clone(), LockMode::AccessShare, no_wait()),
+        Err(LockError::Timeout)
+    );
+    // A lock released on its own is gone from T2's list.
+    lm.acquire(T2, LockTag::Transaction(Xid(7)), LockMode::Share, no_wait())
+        .unwrap();
+    lm.release(T2, LockTag::Transaction(Xid(7)), LockMode::Share);
+    assert_eq!(lm.table.lock().owned[&T2], [rel2.clone(), key.clone()]);
+
+    lm.release_all(T1);
+    assert!(lm.held(T1, REL.clone()).is_empty());
+    assert!(lm.held(T1, key.clone()).is_empty());
+    assert_eq!(lm.held(T2, key.clone()), [LockMode::Share]);
+    assert_eq!(lm.held(T2, rel2.clone()), [LockMode::AccessShare]);
+    assert_eq!(lm.key_locks(), 1);
+    // REL is free now.
+    lm.acquire(T3, REL.clone(), LockMode::Exclusive, no_wait())
+        .unwrap();
+
+    lm.release_all(T2);
+    lm.release_all(T3);
+    let t = lm.table.lock();
+    assert!(t.locks.is_empty());
+    assert!(t.owned.is_empty());
+    assert_eq!(lm.keys.load(Ordering::SeqCst), 0);
 }

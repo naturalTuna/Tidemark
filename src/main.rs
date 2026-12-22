@@ -937,7 +937,14 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         // The normal start: crash recovery of the shared storage, on the
         // same timeline, with this node's settings.
         let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
-        return primary(dir, backend, writer_cfg, load_access(dir)?, Some(held));
+        return primary(
+            dir,
+            backend,
+            writer_cfg,
+            load_access(dir)?,
+            Some(held),
+            false,
+        );
     }
     drop(beats);
     log("LOG", None, "shutting down");
@@ -986,9 +993,9 @@ fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         // A promoted standby continues as a primary: its control file
         // now asks for a recovery to the end of the WAL, which the normal
         // start runs (DESIGN r22).
-        return primary(dir, backend, cfg, access, held);
+        return primary(dir, backend, cfg, access, held, true);
     }
-    primary(dir, backend, cfg, access, None)
+    primary(dir, backend, cfg, access, None, false)
 }
 
 /// The TLS configuration of the client port (`None` with ssl = off).
@@ -1176,6 +1183,8 @@ fn primary(
     cfg: Config,
     access: Access,
     held: Option<Held>,
+    // The start ends a standby's promotion (DESIGN r40 fast promotion).
+    promoted: bool,
 ) -> Result<(), String> {
     let Some(Writer {
         backend,
@@ -1205,6 +1214,7 @@ fn primary(
             StartOptions {
                 keep_wal: archive.is_some(),
                 epoch,
+                promote: promoted,
             },
         )
         .map_err(|e| e.to_string())?,
@@ -1215,7 +1225,7 @@ fn primary(
         None,
         &format!(
             "redo done at {}: {} records ({} bytes of WAL from {}) in {} ms, \
-             {} pages to write, timeline switch in {} ms, end-of-recovery in {} ms",
+             {} pages to write, timeline switch in {} ms, end-of-recovery {} in {} ms",
             st.end,
             st.records,
             st.end.0.saturating_sub(st.redo.0),
@@ -1223,6 +1233,11 @@ fn primary(
             st.replay.as_millis(),
             st.pages,
             st.switch.as_millis(),
+            if engine.checkpoint_requested() {
+                "record (checkpoint requested)"
+            } else {
+                "checkpoint"
+            },
             st.checkpoint.as_millis()
         ),
     );

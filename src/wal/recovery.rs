@@ -13,7 +13,7 @@
 //! file.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -176,6 +176,12 @@ pub struct StartOptions {
     /// WAL, and recorded in the control file by the end-of-recovery
     /// checkpoint.
     pub epoch: Option<u64>,
+    /// This start ends a standby's promotion in the same process (DESIGN
+    /// r40 fast promotion): an archive recovery then ends with an
+    /// END_OF_RECOVERY record and one control file write instead of a
+    /// checkpoint, and asks the checkpointer for one
+    /// ([`Engine::checkpoint_requested`]).
+    pub promote: bool,
 }
 
 /// What the startup recovery of a base backup or a requested recovery
@@ -235,6 +241,8 @@ pub struct Engine {
     closed: Mutex<bool>,
     recovered: Option<RecoveryInfo>,
     start_stats: StartStats,
+    /// A checkpoint is due now (after a fast promotion).
+    checkpoint_due: AtomicBool,
 }
 
 impl Engine {
@@ -393,7 +401,13 @@ impl Engine {
         // (DESIGN r40). The checkpoint that writes them comes before the
         // control file ends the recovery, so the consistent point must
         // cover them first, as each write during replay does.
-        replay.reached(end);
+        let fast = archive_recovery && opts.promote;
+        if !fast {
+            // A fast promotion writes no page before the control file
+            // ends the recovery; a crash after that is a crash recovery,
+            // which replays to the end of the WAL.
+            replay.reached(end);
+        }
         let pool = pool.with_control(flush);
         let Ok(replay) = Arc::try_unwrap(replay) else {
             return Err(RecoveryError::Internal("replay pool still referenced"));
@@ -403,6 +417,7 @@ impl Engine {
         let next_xid = data.next_xid.max(max_xid.next());
 
         let mut recovered = None;
+        let prev_timeline = history.current();
         if archive_recovery {
             let archived = match &archive {
                 Some(a) => a.max_timeline().map_err(|source| RecoveryError::Archive {
@@ -470,6 +485,7 @@ impl Engine {
             closed: Mutex::new(false),
             recovered,
             start_stats: stats,
+            checkpoint_due: AtomicBool::new(false),
         };
         if let Some(epoch) = opts.epoch {
             // At every start, so that no crash can leave an epoch that
@@ -477,10 +493,14 @@ impl Engine {
             engine.wal.insert(&epoch_record(epoch))?;
             engine.control.lock().1.epoch = epoch;
         }
-        // End-of-recovery checkpoint: every replayed page is on disk now.
-        // For an archive recovery this also records the new timeline and
-        // clears the request, in one control file write.
-        engine.checkpoint()?;
+        if fast {
+            engine.end_recovery(prev_timeline)?;
+        } else {
+            // End-of-recovery checkpoint: writes the replayed pages. For
+            // an archive recovery this also records the new timeline and
+            // clears the request, in one control file write.
+            engine.checkpoint()?;
+        }
         if recovered.is_some() {
             // Segments of abandoned timelines, and older copies of segments
             // the new history reads from a newer timeline, are no longer
@@ -505,6 +525,42 @@ impl Engine {
     /// Where the time of the start went.
     pub fn start_stats(&self) -> StartStats {
         self.start_stats
+    }
+
+    /// Whether a checkpoint is due now (after a fast promotion, DESIGN
+    /// r40); the checkpointer runs one and this turns false.
+    pub fn checkpoint_requested(&self) -> bool {
+        self.checkpoint_due.load(Ordering::SeqCst)
+    }
+
+    /// Asks the checkpointer for a checkpoint now (PostgreSQL's
+    /// RequestCheckpoint without waiting).
+    pub fn request_checkpoint(&self) {
+        self.checkpoint_due.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends a fast promotion (DESIGN r40, PostgreSQL's end-of-recovery
+    /// record): logs the running transactions and an END_OF_RECOVERY
+    /// record on the new timeline, flushes them, and writes the control
+    /// file once: the new timeline, the request cleared, in production.
+    /// The checkpoint and redo point stay where they were: a crash before
+    /// the next checkpoint replays from there across the timeline switch.
+    fn end_recovery(&self, prev_timeline: u32) -> Result<()> {
+        self.log_running_xacts()?;
+        let timeline = self.wal.config().timeline;
+        let (_, end) = self
+            .wal
+            .insert(&end_of_recovery_record(timeline, prev_timeline))?;
+        self.wal.flush_to(end);
+        let mut ctl = self.control.lock();
+        ctl.1.state = DbState::InProduction;
+        ctl.1.next_xid = self.txn.next_xid();
+        ctl.1.next_oid = self.oids.lock().logged_upto;
+        let data = ctl.1.clone();
+        ctl.0.write(&data);
+        drop(ctl);
+        self.request_checkpoint();
+        Ok(())
     }
 
     pub fn pool(&self) -> &Arc<BufferPool> {
@@ -590,6 +646,7 @@ impl Engine {
     /// would also mark the cluster running again).
     fn checkpoint_as(&self, shutdown: bool) -> Result<ControlData> {
         let _serial = self.checkpoint_lock.lock();
+        self.checkpoint_due.store(false, Ordering::SeqCst);
         if *self.closed.lock() {
             return Err(RecoveryError::ShutDown);
         }
@@ -702,7 +759,11 @@ fn apply(
         RmgrId::Xlog
             if matches!(
                 rec.info,
-                xlog_info::CHECKPOINT | xlog_info::NEXTOID | xlog_info::SWITCH | xlog_info::EPOCH
+                xlog_info::CHECKPOINT
+                    | xlog_info::NEXTOID
+                    | xlog_info::SWITCH
+                    | xlog_info::EPOCH
+                    | xlog_info::END_OF_RECOVERY
             ) =>
         {
             return Ok(());
@@ -872,6 +933,13 @@ pub(crate) fn is_checkpoint(rec: &Record) -> bool {
 pub(crate) fn checkpoint_redo(rec: &Record) -> Option<Lsn> {
     let b: [u8; 8] = rec.main.as_slice().try_into().ok()?;
     Some(Lsn(u64::from_le_bytes(b)))
+}
+
+/// END_OF_RECOVERY: `timeline u32 | previous timeline u32` (LE).
+fn end_of_recovery_record(timeline: u32, prev: u32) -> Record {
+    let mut rec = Record::new(RmgrId::Xlog, xlog_info::END_OF_RECOVERY);
+    rec.main = [timeline.to_le_bytes(), prev.to_le_bytes()].concat();
+    rec
 }
 
 fn epoch_record(epoch: u64) -> Record {

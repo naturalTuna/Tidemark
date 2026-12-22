@@ -48,6 +48,10 @@ pub mod xlog_info {
     /// LE). Nothing to redo: readers on the shared storage learn the
     /// writer's epoch from it.
     pub const EPOCH: u8 = 4;
+    /// A fast promotion ended recovery here (DESIGN r40, PostgreSQL's
+    /// XLOG_END_OF_RECOVERY); main data: the new timeline and the
+    /// previous one (u32 LE each). Nothing to redo.
+    pub const END_OF_RECOVERY: u8 = 5;
 }
 
 /// Where the record after one ending at `end` starts: past a SWITCH

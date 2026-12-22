@@ -126,6 +126,7 @@ pub fn type_name(rmgr: u8, info: u8) -> String {
                 xlog_info::NEXTOID => "NEXTOID",
                 xlog_info::SWITCH => "SWITCH",
                 xlog_info::EPOCH => "EPOCH",
+                xlog_info::END_OF_RECOVERY => "END_OF_RECOVERY",
                 _ => "",
             },
         ),

@@ -535,6 +535,8 @@ mod tests {
     use crate::txn::{CommandId, Xid};
     use crate::types::{DataType, Value};
     use crate::wal::control::RecoveryRequest;
+    use crate::wal::log::xlog_info;
+    use crate::wal::record::RmgrId;
     use crate::wal::{Engine, StartOptions, initdb};
 
     const FENCE: FenceToken = FenceToken::new(1);
@@ -748,6 +750,75 @@ mod tests {
         data.backup_end = Lsn::INVALID;
         cf.write(&data);
         assert_eq!(count(&engine(&sm).unwrap()), 420);
+    }
+
+    /// A fast promotion (DESIGN r40): the start after the promotion ends
+    /// the recovery with an END_OF_RECOVERY record and one control file
+    /// write, without a checkpoint; a crash before the checkpoint replays
+    /// from the old checkpoint across the timeline switch.
+    #[test]
+    fn a_fast_promotion_ends_recovery_without_a_checkpoint() {
+        let pm = Arc::new(MemBackend::default());
+        initdb(pm.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let p = engine(&pm).unwrap();
+        p.create_relation(HEAP).unwrap();
+        insert(&p, 0, 100);
+        let sm = make_standby(&p);
+        let s = standby(&sm);
+        p.wal().hold(99, Some(0));
+        insert(&p, 100, 200);
+        p.checkpoint().unwrap();
+        insert(&p, 300, 50);
+        ship(&p, &s);
+        let end = p.wal().flushed_lsn();
+        assert_eq!(s.promote(None).unwrap(), end);
+        let fence = || -> Arc<dyn FenceSource> { Arc::new(FixedFence(FENCE)) };
+        let before = ControlFile::open(sm.clone(), fence()).unwrap().1;
+
+        let e = Engine::start_with(
+            sm.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            32,
+            StartOptions {
+                promote: true,
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+        let info = e.recovery_info().unwrap();
+        assert_eq!((info.stop, info.timeline), (end, 2));
+        assert_eq!(count(&e), 350);
+        assert!(e.checkpoint_requested());
+        let data = ControlFile::open(sm.clone(), fence()).unwrap().1;
+        assert_eq!((data.timeline, data.recovery.clone()), (2, None));
+        assert_eq!(data.state, DbState::InProduction);
+        assert_eq!(data.backup_end, Lsn::INVALID);
+        assert_eq!(
+            (data.checkpoint, data.redo),
+            (before.checkpoint, before.redo),
+            "no checkpoint"
+        );
+        // The record on the new timeline, after the switch point.
+        let history = crate::wal::timeline::load(sm.as_ref(), fence().as_ref(), None, 2).unwrap();
+        let mut rd = WalReader::new(sm.clone(), cfg(), end, None)
+            .unwrap()
+            .with_history(history);
+        let stats = crate::wal::walstats::collect(&mut rd, end, None).unwrap();
+        let eor = (RmgrId::Xlog as u8, xlog_info::END_OF_RECOVERY);
+        assert_eq!(stats.types.get(&eor).map(|t| t.records), Some(1));
+
+        // Writes, then a crash before any checkpoint.
+        insert(&e, 350, 30);
+        e.wal().flush_all();
+        drop(e);
+        let e = engine(&sm).unwrap();
+        assert_eq!(e.recovery_info(), None, "a crash recovery");
+        assert_eq!(count(&e), 380);
+        assert!(!e.checkpoint_requested());
+        let data = e.control_data();
+        assert_eq!((data.timeline, data.recovery), (2, None));
+        assert!(data.checkpoint > end);
     }
 
     /// Promotion replays what was received, and the next start continues

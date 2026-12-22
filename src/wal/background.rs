@@ -1,8 +1,9 @@
 //! Background threads: the checkpointer and the background writer.
 //!
 //! The checkpointer runs a checkpoint when `checkpoint_timeout` has passed
-//! since the last one, or when the WAL written since the last redo point
-//! exceeds `checkpoint_wal_bytes`. In between it logs the running
+//! since the last one, when the WAL written since the last redo point
+//! exceeds `checkpoint_wal_bytes`, or at once when the engine asks for one
+//! (after a fast promotion). In between it logs the running
 //! transactions every `running_xacts_interval`, if WAL was written since
 //! the last such record (readers build snapshots from them; PostgreSQL's
 //! background writer does this). The background writer periodically
@@ -116,7 +117,10 @@ fn checkpointer(engine: &Engine, signal: &StopSignal, cfg: BackgroundConfig) {
     while !signal.sleep(CHECKPOINTER_POLL) {
         let wal = engine.wal();
         let since_redo = wal.insert_lsn().0.saturating_sub(wal.redo_ptr().0);
-        if last.elapsed() < cfg.checkpoint_timeout && since_redo < cfg.checkpoint_wal_bytes {
+        if last.elapsed() < cfg.checkpoint_timeout
+            && since_redo < cfg.checkpoint_wal_bytes
+            && !engine.checkpoint_requested()
+        {
             if last_running.elapsed() >= cfg.running_xacts_interval {
                 if engine.running_xacts_stale() {
                     // Flushed, as nothing else may write for a while and
@@ -179,6 +183,16 @@ mod tests {
             assert!(Instant::now() < deadline, "condition not reached");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn checkpoint_on_request() {
+        let e = engine();
+        let redo = e.control_data().redo;
+        let bg = Background::start(&e, BackgroundConfig::default()).unwrap();
+        e.request_checkpoint();
+        wait_for(|| e.control_data().redo > redo && !e.checkpoint_requested());
+        bg.stop();
     }
 
     #[test]

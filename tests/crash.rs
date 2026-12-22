@@ -161,6 +161,13 @@ fn random_below(n: u64) -> u64 {
     x % n
 }
 
+/// The last lines of a worker's stderr log.
+fn log_tail(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
 #[test]
 fn kill9_recovery() {
     if std::env::var("TIDEMARK_CRASH_DIR").is_ok() {
@@ -178,15 +185,21 @@ fn kill9_recovery() {
     }
 
     let exe = std::env::current_exe().unwrap();
+    // Worker stderr goes to a file outside the cluster, so a worker that
+    // fails is explained in the assertion message itself (output filtered
+    // by the caller loses inherited stderr).
+    let logs = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut acked: Vec<(i64, i64)> = Vec::new(); // per round: [base, acked)
     for round in 0..ROUNDS {
         let base = (round as i64 + 1) * ROUND_BASE;
+        let log_path = logs.path().join(format!("worker-{round}.log"));
+        let log = std::fs::File::create(&log_path).unwrap();
         let mut child = Command::new(&exe)
             .args(["kill9_worker", "--exact", "--nocapture", "--test-threads=1"])
             .env("TIDEMARK_CRASH_DIR", dir)
             .env("TIDEMARK_START_ID", base.to_string())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::from(log))
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -204,9 +217,18 @@ fn kill9_recovery() {
 
         // Wait for the worker to make progress, then kill it at a random
         // moment (possibly mid-flush or mid-checkpoint).
-        let first = rx
-            .recv_timeout(common::DEADLINE)
-            .expect("worker made no progress");
+        let first = match rx.recv_timeout(common::DEADLINE) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                panic!(
+                    "round {round}: worker made no progress ({e}), {status}\n\
+                     --- worker stderr (tail) ---\n{}",
+                    log_tail(&log_path)
+                );
+            }
+        };
         let mut last = first;
         let kill_at = Instant::now() + Duration::from_millis(50 + random_below(400));
         while Instant::now() < kill_at {

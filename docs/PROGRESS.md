@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan)
+마지막 갱신: 2026-12-22 (원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단)
 
 ## 진행률
 
@@ -167,6 +167,10 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    읽기: 8 클라이언트에서 약 5~10% 감소, 1 클라이언트는 이전 쪽 변동이 커서 차이를 말할 수 없다. 노트의 기대(15~20%)보다 작다: 남은 계획 작업은 캐시된 계획의 clone(Bound·Plan 전체)과 치환·범위 계산이다. 다음 후보: 계획을 clone하지 않고 실행(파라미터 배열을 실행 환경으로 넘겨 `Expr::Param`을 실행 때 평가)하면 clone 몫(perf에서 약 5.7%)이 더 줄 것으로 추정. malloc/free(약 15%)가 다음 큰 몫.
    같은 날 전체 `cargo test` 1회(-j 2, vCPU 0,1)에서 `tests/crash.rs`의 `kill9_recovery`가 "worker made no progress"(209행)로 실패했다: worker 프로세스가 `tree.insert(..).unwrap()`(104행)에서 panic(메시지는 출력을 걸러서 잃음). 이 경로는 SQL 계층을 타지 않는다. 이후 crash 단독 26회와 전체 1회 통과. 원인 미확인(원인 미확인 표 4번에 추가할 것). 다음에 보이면 전체 출력을 저장한다.
 
+21. (완료, 2026-12-22) 20번에서 본 `kill9_recovery` "worker made no progress" 재현 시도. vCPU 0,1에 세 인스턴스 동시 8분 323회, 전체 `cargo test`(-j 2) 3회 모두 통과: 재현 안 됨. 코드 확인: 이 경로(`SingleModeFlush`)는 flush를 미루지 않으므로 `Exhausted`는 32 frame이 연속으로 pin·읽기 중이어야 하고, worker의 동시 pin은 10개 아래라 후보가 약하다. 분할 미완료는 insert가 마무리한다. 디스크 부족도 아님(전체 테스트 중 최소 여유 2.39G). 원인 후보를 못 찾았다.
+   수정(tests): 실패가 스스로 설명되게 했다. worker의 stderr를 파일로 받고, ACK가 없으면 worker를 정리한 뒤 round, 종료 상태, worker stderr 끝 40줄을 실패 메시지에 넣는다(예전에는 inherit라 출력을 거르면 잃었다). 주입한 panic으로 확인.
+   다음 추천: 이 테스트가 다시 실패하면 메시지로 원인을 본다. 그 전까지 남은 원인 미확인 중 다음은 점 조회 질의당 CPU(20번 다음 후보: 계획 clone 없이 실행, malloc/free).
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -176,6 +180,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - (해소, 2026-12-20) scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림: 번갈아 재측정하니 차이 없음(재개 지점 17번). 순서 고정 1회 측정과 VM의 fsync 변동 때문이었다.
 - 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). 남은 큰 몫은 prepared 실행마다의 계획 작업(결정 필요, docs/notes.md).
 - fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
+- `tests/crash.rs`의 `kill9_recovery` "worker made no progress" 1회(2026-12-22, worker의 `tree.insert(..).unwrap()` panic, 메시지 잃음). 재현 안 됨(재개 지점 21번). 이제 실패 메시지에 worker stderr가 들어간다.
 - `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.
 - (해소, 2026-12-18) `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates` 전체 테스트 중 1회 실패(120초 대기 초과, 메시지 미저장): 대기 중 b가 heartbeat를 보내지 않아, 대기 스레드가 idle 끊김(lease×2 = 400ms)보다 늦게 깨면 b도 끊겨 후보가 비게 됨. 승격될 때까지 b가 heartbeat를 보내게 고침(2 vCPU 30회 통과).
 - 수동 승격 약 1초(PG 0.15초), 단계별 시간 미측정.

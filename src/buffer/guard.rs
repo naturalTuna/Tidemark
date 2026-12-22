@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 
 use super::pool::{BufferPool, BufferTag, Frame, FrameId};
-use crate::storage::AlignedBuf;
+use crate::storage::ArenaBuf;
 use crate::storage::page::set_page_lsn;
 
 /// A pinned page. The frame cannot be evicted while this guard lives.
@@ -75,7 +75,7 @@ impl Drop for PinGuard<'_> {
 /// Shared access to page bytes.
 #[derive(Debug)]
 pub struct PageRef<'a> {
-    guard: RwLockReadGuard<'a, AlignedBuf>,
+    guard: RwLockReadGuard<'a, ArenaBuf>,
 }
 
 impl Deref for PageRef<'_> {
@@ -89,7 +89,7 @@ impl Deref for PageRef<'_> {
 /// Exclusive access to page bytes.
 #[derive(Debug)]
 pub struct PageMut<'a> {
-    guard: RwLockWriteGuard<'a, AlignedBuf>,
+    guard: RwLockWriteGuard<'a, ArenaBuf>,
     frame: &'a Frame,
     pool: &'a BufferPool,
     tag: BufferTag,

@@ -11,5 +11,5 @@ pub(crate) mod mem;
 pub mod page;
 pub mod slotted;
 
-pub use aligned::{AlignedBuf, IO_ALIGN};
+pub use aligned::{AlignedBuf, ArenaBuf, IO_ALIGN, PageArena};
 pub use error::{Result, StorageError};

@@ -702,6 +702,8 @@ pub fn fork_segment(
         return Ok(());
     }
     let mut buf = AlignedBuf::new(segment_size as usize)?;
+    // Only the bytes before `end` are kept: the rest stays zero.
+    let keep = (off as u64).next_multiple_of(BLOCK) as usize;
     let mut found = None;
     for (tl, _) in history.timelines_for_segment(segno, segment_size) {
         if tl == history.current() {
@@ -711,7 +713,7 @@ pub fn fork_segment(
             timeline: tl,
             segno,
         };
-        match backend.read_at(from, 0, &mut buf) {
+        match backend.read_at(from, 0, &mut buf[..keep]) {
             Ok(()) => {
                 found = Some(from);
                 break;

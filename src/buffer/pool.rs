@@ -17,10 +17,10 @@ use super::control::FlushControl;
 use super::guard::PinGuard;
 use super::{BufferError, Result};
 use crate::stats::wait::{WaitCounter, WaitEventStats};
-use crate::storage::AlignedBuf;
 use crate::storage::backend::RelFileId;
 use crate::storage::disk::DiskManager;
 use crate::storage::page::{BlockNumber, PAGE_SIZE, page_lsn};
+use crate::storage::{AlignedBuf, ArenaBuf, PageArena};
 use crate::wal::Wal;
 
 /// Number of mapping table partitions (PostgreSQL uses 128).
@@ -87,7 +87,7 @@ pub(super) struct FrameHeader {
 /// One buffer slot.
 #[derive(Debug)]
 pub(super) struct Frame {
-    pub(super) content: RwLock<AlignedBuf>,
+    pub(super) content: RwLock<ArenaBuf>,
     pub(super) hdr: Mutex<FrameHeader>,
     io_done: Condvar,
 }
@@ -135,15 +135,14 @@ impl BufferPool {
         if nframes == 0 {
             return Err(BufferError::InvalidPoolSize);
         }
-        let frames = (0..nframes)
-            .map(|_| {
-                Ok(Frame {
-                    content: RwLock::new(AlignedBuf::new(PAGE_SIZE)?),
-                    hdr: Mutex::new(FrameHeader::default()),
-                    io_done: Condvar::new(),
-                })
+        let frames = PageArena::split(nframes, PAGE_SIZE)?
+            .into_iter()
+            .map(|buf| Frame {
+                content: RwLock::new(buf),
+                hdr: Mutex::new(FrameHeader::default()),
+                io_done: Condvar::new(),
             })
-            .collect::<Result<Box<[Frame]>>>()?;
+            .collect::<Box<[Frame]>>();
         // Pop order: frame 0 first.
         let free_list = (0..nframes).rev().map(FrameId).collect();
         Ok(Self {

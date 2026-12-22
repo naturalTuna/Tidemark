@@ -6,7 +6,7 @@
 //! Latches are always acquired in this order, which rules out deadlocks
 //! among them:
 //!
-//! 1. frame content lock (`RwLock<AlignedBuf>`)
+//! 1. frame content lock (`RwLock<ArenaBuf>`)
 //! 2. mapping table partition locks (ascending partition number)
 //! 3. frame header lock (`Mutex<FrameHeader>`)
 //! 4. free list lock

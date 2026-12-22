@@ -279,7 +279,7 @@ pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
             filter,
         } => {
             let heap = HeapFile::open(table.rel, env.pool.clone())?;
-            let tree = BTree::open(index.rel, env.pool.clone())?;
+            let tree = index.open_tree(&env.pool);
             Ok(TableScan::Index(IndexScan::new(
                 heap,
                 table.desc(),

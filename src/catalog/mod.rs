@@ -17,7 +17,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::access::btree::key::{KeyError, encode_key};
-use crate::access::btree::{BTree, BTreeError, InsertOutcome};
+use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint};
 use crate::access::heap::TmResult;
 use crate::access::heap::{HeapError, HeapFile};
 use crate::access::tuple::{Tid, TupleDesc, TupleError, deform_tuple, form_tuple};
@@ -275,6 +275,16 @@ pub struct IndexInfo {
     pub columns: Vec<u16>,
     pub unique: bool,
     pub primary: bool,
+    /// The index's root block as last seen, shared by every opener of this
+    /// entry (see [`RootHint`]).
+    pub root: Arc<RootHint>,
+}
+
+impl IndexInfo {
+    /// Opens the index with this entry's shared root hint. Reads no page.
+    pub fn open_tree(&self, pool: &Arc<BufferPool>) -> BTree {
+        BTree::open_shared(self.rel, pool.clone(), self.root.clone())
+    }
 }
 
 /// A user as stored in sys_user.
@@ -1186,6 +1196,7 @@ impl Catalog {
             columns: attnums,
             unique,
             primary,
+            root: Arc::default(),
         };
 
         // Index every version some snapshot may still see. A version of a
@@ -1312,7 +1323,7 @@ impl Catalog {
     ) -> Result<()> {
         let heap = HeapFile::open(table.rel, self.pool.clone())?;
         for idx in self.indexes_of(txn, table.oid)? {
-            let tree = BTree::open(idx.rel, self.pool.clone())?;
+            let tree = idx.open_tree(&self.pool);
             self.insert_entry(txn, table, &idx, &tree, &heap, row, tid)?;
         }
         Ok(())
@@ -1325,13 +1336,14 @@ impl Catalog {
         txn: &mut Transaction,
         table: &RelationInfo,
     ) -> Result<Vec<(IndexInfo, BTree)>> {
-        self.indexes_of(txn, table.oid)?
+        Ok(self
+            .indexes_of(txn, table.oid)?
             .into_iter()
             .map(|i| {
-                let tree = BTree::open(i.rel, self.pool.clone())?;
-                Ok((i, tree))
+                let tree = i.open_tree(&self.pool);
+                (i, tree)
             })
-            .collect()
+            .collect())
     }
 
     /// Adds the entry for a row at `tid` to one index of `table`, enforcing
@@ -1744,6 +1756,7 @@ impl Catalog {
                 columns: parse_indkey(&text(&r, 2)?)?,
                 unique: boolean(&r, 3)?,
                 primary: boolean(&r, 4)?,
+                root: Arc::default(),
             });
         }
         out.sort_by_key(|i| i.oid);

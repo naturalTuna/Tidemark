@@ -9,7 +9,7 @@ pub mod key;
 pub mod page;
 mod tree;
 
-pub use tree::{BTree, BTreeScan, InsertOutcome, UniqueCheck, info, redo};
+pub use tree::{BTree, BTreeScan, InsertOutcome, RootHint, UniqueCheck, info, redo};
 
 use crate::buffer::BufferError;
 use crate::storage::StorageError;

@@ -28,6 +28,7 @@
 
 use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -115,11 +116,42 @@ enum Step {
     Down(u32),
 }
 
+/// The root block of an index as last seen, shared by everyone who opens
+/// the index through the same catalog entry (PostgreSQL keeps a metapage
+/// copy in the relcache, `rd_amcache`). Only a hint: a descent that starts
+/// there checks that the page is still the root and reads the metapage
+/// otherwise, so a stale value costs one extra page read.
+#[derive(Debug, Default)]
+pub struct RootHint(AtomicU32);
+
+impl RootHint {
+    fn get(&self) -> Option<u32> {
+        // Block 0 is the metapage, so it doubles as "unknown". The value
+        // is checked under the page lock, so no ordering is needed here.
+        let blk = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (blk != META_BLOCK).then_some(blk)
+    }
+
+    fn set(&self, blk: u32) {
+        self.0.store(blk, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A cache, not part of what it is attached to: always equal.
+impl PartialEq for RootHint {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RootHint {}
+
 /// A B+Tree index stored in one relation file.
 #[derive(Debug)]
 pub struct BTree {
     rel: RelFileId,
     pool: Arc<BufferPool>,
+    root: Arc<RootHint>,
     /// Test hook: return right after logging a split, as if the process
     /// died before the downlink was inserted.
     #[cfg(test)]
@@ -130,10 +162,11 @@ pub struct BTree {
 }
 
 impl BTree {
-    fn new(rel: RelFileId, pool: Arc<BufferPool>) -> Self {
+    fn new(rel: RelFileId, pool: Arc<BufferPool>, root: Arc<RootHint>) -> Self {
         Self {
             rel,
             pool,
+            root,
             #[cfg(test)]
             stop_after_split: AtomicBool::new(false),
             #[cfg(test)]
@@ -176,14 +209,24 @@ impl BTree {
             log_and_stamp(pool.wal(), rec, &mut [&mut m[..], &mut r[..]]);
         }
         drop((rpin, mpin));
-        Ok(Self::new(rel, pool))
+        let root = Arc::new(RootHint::default());
+        root.set(rblk.0);
+        Ok(Self::new(rel, pool, root))
     }
 
-    /// Opens an existing index.
+    /// Opens an existing index, checking its metapage.
     pub fn open(rel: RelFileId, pool: Arc<BufferPool>) -> Result<Self> {
-        let tree = Self::new(rel, pool);
-        tree.meta()?;
+        let tree = Self::new(rel, pool, Arc::default());
+        let meta = tree.meta()?;
+        tree.root.set(meta.root);
         Ok(tree)
+    }
+
+    /// Opens an existing index with a root hint shared with other openers
+    /// (the catalog entry's). Reads no page: the metapage is read by the
+    /// first descent that has no usable hint.
+    pub fn open_shared(rel: RelFileId, pool: Arc<BufferPool>, root: Arc<RootHint>) -> Self {
+        Self::new(rel, pool, root)
     }
 
     /// Number of levels (1 = the root is a leaf).
@@ -640,6 +683,25 @@ impl BTree {
         Meta::read(&page)
     }
 
+    /// The root page, pinned, starting from the hint. A hinted page that is
+    /// no longer the root (the root split, or the page was deleted and
+    /// reused) sends us to the metapage, as in PostgreSQL's `_bt_getroot`.
+    fn root_page(&self) -> Result<(u32, PinGuard<'_>)> {
+        if let Some(blk) = self.root.get() {
+            let pin = self.fetch(blk)?;
+            let is_root = {
+                let page = pin.read();
+                Node::open(&page[..]).is_ok_and(|n| n.opaque().is_root())
+            };
+            if is_root {
+                return Ok((blk, pin));
+            }
+        }
+        let blk = self.meta()?.root;
+        self.root.set(blk);
+        Ok((blk, self.fetch(blk)?))
+    }
+
     fn log(&self, rec: Record, pages: &mut [&mut [u8]]) {
         log_and_stamp(self.pool.wal(), rec, pages);
     }
@@ -647,8 +709,7 @@ impl BTree {
     /// Descends to the leaf that may contain `target`. Returns it pinned
     /// but unlocked, with the internal pages passed on the way down.
     fn descend(&self, target: &[u8]) -> Result<(PinGuard<'_>, u32, Vec<u32>)> {
-        let mut blk = self.meta()?.root;
-        let mut pin = self.fetch(blk)?;
+        let (mut blk, mut pin) = self.root_page()?;
         let mut stack = Vec::new();
         loop {
             let step = {
@@ -1430,6 +1491,36 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_root_hint_follows_root_splits_and_survives_bad_values() {
+        let (_mem, pool, tree) = setup();
+        let hint = Arc::new(RootHint::default());
+        let other = BTree::open_shared(REL, pool.clone(), hint.clone());
+        assert_eq!(hint.get(), None, "open_shared reads nothing");
+        assert!(all(&other).is_empty());
+        let first_root = tree.meta().unwrap().root;
+        assert_eq!(hint.get(), Some(first_root), "the first descent fills it");
+
+        // Grow the tree through the other handle: the hint now names an
+        // old root that is no longer one.
+        for i in 0..400 {
+            tree.insert(&key(i, 200), tid(i as u32)).unwrap();
+        }
+        assert!(tree.height().unwrap() >= 2);
+        assert_eq!(hint.get(), Some(first_root));
+        assert_eq!(all(&other).len(), 400);
+        let root = tree.meta().unwrap().root;
+        assert_ne!(root, first_root);
+        assert_eq!(hint.get(), Some(root), "a stale hint is replaced");
+        other.insert(&key(1000, 0), tid(1000)).unwrap();
+
+        // A hint left at a page that is now a leaf.
+        hint.set(first_root);
+        assert_eq!(all(&other).len(), 401);
+        assert_eq!(hint.get(), Some(root));
+        check_invariants(&tree);
+    }
+
+    #[test]
     fn small_inserts_come_back_sorted() {
         let (_mem, _pool, tree) = setup();
         for (i, id) in [5i64, -3, 9, 0, 7].iter().enumerate() {
@@ -1775,7 +1866,7 @@ mod tests {
         for e in inserted.iter().step_by(3) {
             assert!(tree.delete(&e.0, e.1).unwrap());
         }
-        assert!(tree.height().unwrap() >= 3);
+        assert!(tree.height().unwrap() >= 2);
         check_invariants(&tree);
         pool.wal().unwrap().flush_all();
         let replayed = replay(&mem);

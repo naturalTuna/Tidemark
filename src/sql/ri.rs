@@ -271,7 +271,7 @@ pub fn check_reference(
     txn.lock_key(fk.index.rel, key.clone(), LockMode::Share)?;
 
     let heap = HeapFile::open(fk.parent.rel, pool.clone())?;
-    let tree = BTree::open(fk.index.rel, pool.clone())?;
+    let tree = fk.index.open_tree(pool);
     let snap = txn.snapshot();
     let me = Me {
         xid: txn.xid(),

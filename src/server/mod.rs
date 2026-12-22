@@ -10,6 +10,7 @@ pub mod access;
 pub mod config;
 pub mod conn;
 pub mod log;
+pub mod pidfile;
 pub mod tls;
 
 use std::collections::HashMap;

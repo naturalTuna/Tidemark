@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -187,6 +188,28 @@ pub struct RecoveryInfo {
     pub timeline: u32,
 }
 
+/// Where the time of a start went (PostgreSQL logs "redo done at ...
+/// elapsed" the same way), for the server log and for comparing
+/// promotion times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartStats {
+    /// The redo point replay started from, and where it ended.
+    pub redo: Lsn,
+    pub end: Lsn,
+    /// Records replayed.
+    pub records: u64,
+    /// Replaying the records.
+    pub replay: Duration,
+    /// Writing and syncing the replayed pages, and how many.
+    pub flush: Duration,
+    pub pages: usize,
+    /// The timeline switch of an archive recovery: the new timeline's
+    /// first segment and its history file.
+    pub switch: Duration,
+    /// Opening the WAL and the end-of-recovery checkpoint.
+    pub checkpoint: Duration,
+}
+
 /// A running storage engine: buffer pool with WAL, and the control file.
 ///
 /// Dropping it without [`Engine::shutdown`] flushes nothing, which behaves
@@ -211,6 +234,7 @@ pub struct Engine {
     /// attaching reader must not wait behind it.
     closed: Mutex<bool>,
     recovered: Option<RecoveryInfo>,
+    start_stats: StartStats,
 }
 
 impl Engine {
@@ -307,6 +331,11 @@ impl Engine {
             control: Mutex::new((cf, data)),
             replayed: AtomicU64::new(redo.0),
         });
+        let mut stats = StartStats {
+            redo,
+            ..StartStats::default()
+        };
+        let began = Instant::now();
         let replayed = {
             let pool = BufferPool::new(nframes, disk.clone(), replay.clone())?;
             let mut rd = reader(redo)?;
@@ -330,6 +359,7 @@ impl Engine {
                     &mut max_oid,
                 )?;
                 (end, last) = (rd.end_lsn(), rd.last_start());
+                stats.records += 1;
                 replay.replayed.store(end.0, Ordering::SeqCst);
                 if stops_after(target, &d.record) {
                     reached = true;
@@ -352,9 +382,14 @@ impl Engine {
                     });
                 }
             }
-            pool.flush_all()?;
+            stats.replay = began.elapsed();
+            let flushing = Instant::now();
+            stats.pages = pool.flush_all()?.written;
+            stats.flush = flushing.elapsed();
             (end, last, max_xid)
         };
+        stats.end = replayed.0;
+        let switching = Instant::now();
         let (end, last, max_xid) = replayed;
         let Ok(replay) = Arc::try_unwrap(replay) else {
             return Err(RecoveryError::Internal("replay pool still referenced"));
@@ -397,6 +432,8 @@ impl Engine {
                 timeline,
             });
         }
+        stats.switch = switching.elapsed();
+        let checkpointing = Instant::now();
 
         let wal = Arc::new(Wal::open_on(
             backend.clone(),
@@ -428,6 +465,7 @@ impl Engine {
             running_logged: AtomicU64::new(0),
             closed: Mutex::new(false),
             recovered,
+            start_stats: stats,
         };
         if let Some(epoch) = opts.epoch {
             // At every start, so that no crash can leave an epoch that
@@ -445,6 +483,8 @@ impl Engine {
             // needed (DESIGN r22).
             remove_unused_segments(backend.as_ref(), fence.as_ref(), &history, cfg.segment_size)?;
         }
+        let mut engine = engine;
+        engine.start_stats.checkpoint = checkpointing.elapsed();
         Ok(engine)
     }
 
@@ -456,6 +496,11 @@ impl Engine {
     /// What the startup recovery did, if it was an archive recovery.
     pub fn recovery_info(&self) -> Option<RecoveryInfo> {
         self.recovered
+    }
+
+    /// Where the time of the start went.
+    pub fn start_stats(&self) -> StartStats {
+        self.start_stats
     }
 
     pub fn pool(&self) -> &Arc<BufferPool> {

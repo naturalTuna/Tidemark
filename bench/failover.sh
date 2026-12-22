@@ -9,6 +9,7 @@
 # Detection is not part of the manual cases (an operator or a tool such
 # as Patroni adds it). Writes $RESULTS/failover.csv.
 #   SCENARIOS="tm-manual pg-manual tm-auto" ROUNDS=3 LEASE=2s MARGIN=200ms bench/failover.sh
+# KEEP=1 keeps the last round's data directories and logs ($WORK/fo-tm, $WORK/fo-pg).
 source "$(dirname "$0")/lib.sh"
 
 SCENARIOS=${SCENARIOS:-"tm-manual pg-manual tm-auto"}
@@ -142,5 +143,5 @@ for sc in $SCENARIOS; do
         echo "$sc,$round,$r,$LEASE,$MARGIN" >>"$CSV"
     done
 done
-rm -rf "$WORK/fo-tm" "$WORK/fo-pg"
+[ -n "${KEEP:-}" ] || rm -rf "$WORK/fo-tm" "$WORK/fo-pg"
 log "results in $CSV"

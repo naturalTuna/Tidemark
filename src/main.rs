@@ -1165,6 +1165,25 @@ fn primary(
         )
         .map_err(|e| e.to_string())?,
     );
+    let st = engine.start_stats();
+    log(
+        "LOG",
+        None,
+        &format!(
+            "redo done at {}: {} records ({} bytes of WAL from {}) in {} ms, \
+             {} pages written in {} ms, timeline switch in {} ms, \
+             end-of-recovery checkpoint in {} ms",
+            st.end,
+            st.records,
+            st.end.0.saturating_sub(st.redo.0),
+            st.redo,
+            st.replay.as_millis(),
+            st.pages,
+            st.flush.as_millis(),
+            st.switch.as_millis(),
+            st.checkpoint.as_millis()
+        ),
+    );
     if let Some(info) = engine.recovery_info() {
         log(
             "LOG",

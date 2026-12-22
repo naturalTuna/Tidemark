@@ -139,7 +139,8 @@ impl Replayer {
         };
         // Pages first (each moves the consistent point before it is
         // written), durably, then the control file.
-        self.pool.flush_all()?;
+        let began = Instant::now();
+        let pages = self.pool.flush_all()?.written;
         {
             let mut c = self.replay.control.lock();
             c.1.checkpoint = checkpoint;
@@ -157,7 +158,11 @@ impl Replayer {
         log(
             "LOG",
             None,
-            &format!("restartpoint at {checkpoint} (redo {redo}), {removed} WAL segments removed"),
+            &format!(
+                "restartpoint at {checkpoint} (redo {redo}): {pages} pages written, \
+                 {removed} WAL segments removed, {} ms",
+                began.elapsed().as_millis()
+            ),
         );
         Ok(())
     }
@@ -184,11 +189,21 @@ impl Replayer {
             if shared.finish.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
                 // Promotion: nothing is appended any more (the receiver
                 // has stopped), so this is the whole local WAL.
+                let began = Instant::now();
                 let flushed = wal.flushed_lsn();
                 if flushed > seen {
                     self.rd.refresh(flushed)?;
                 }
-                self.replay_available(shared)?;
+                let n = self.replay_available(shared)?;
+                log(
+                    "LOG",
+                    None,
+                    &format!(
+                        "promotion: replayed the last {n} records up to {} in {} ms",
+                        self.rd.end_lsn(),
+                        began.elapsed().as_millis()
+                    ),
+                );
             }
             Ok(())
         })();

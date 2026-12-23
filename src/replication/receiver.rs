@@ -44,6 +44,15 @@ use crate::wal::{Wal, WalError};
 /// Longest wait for a TCP connection to the primary.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Longest wait for each of its first messages, up to the keepalive that
+/// names its epoch. Until then [`WalReceiver::saw_epoch`] cannot tell that
+/// it is an old primary, and a frozen one accepts connections (its kernel
+/// does) but never answers. Applies without wal_receiver_timeout too.
+#[cfg(not(test))]
+const HELLO_TIMEOUT: Duration = CONNECT_TIMEOUT;
+#[cfg(test)]
+const HELLO_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Settings of the WAL receiver.
 #[derive(Debug, Clone)]
 pub struct ReceiverConfig {
@@ -286,7 +295,10 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
     if shared.stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    s.set_read_timeout((!cfg.timeout.is_zero()).then_some(cfg.timeout))?;
+    let timeout = (!cfg.timeout.is_zero()).then_some(cfg.timeout);
+    s.set_read_timeout(Some(
+        timeout.map_or(HELLO_TIMEOUT, |t| t.min(HELLO_TIMEOUT)),
+    ))?;
     auth::connect(&mut s, &cfg.secret)?;
     let timeline = wal.config().timeline;
     let start = wal.insert_lsn();
@@ -299,6 +311,7 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
         },
     )?;
     let mut announced = false;
+    let mut greeted = false;
     loop {
         let m = read_msg(&mut s)?;
         match m {
@@ -323,6 +336,10 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
                 *shared.writer.lock() = Some((primary.clone(), epoch));
                 if let Some(e) = shared.stale() {
                     return Err(e);
+                }
+                if !greeted {
+                    greeted = true;
+                    s.set_read_timeout(timeout)?;
                 }
                 shared.connected.store(true, Ordering::SeqCst);
             }
@@ -584,6 +601,36 @@ mod tests {
         assert!(rx.connected());
         rx.stop();
         drop((ws_old, ws_new));
+    }
+
+    /// The old primary is frozen (its kernel still accepts connections) and
+    /// the new one does not listen yet when the receiver comes around: it
+    /// must not wait for the frozen one for good, even without
+    /// wal_receiver_timeout.
+    #[test]
+    fn a_frozen_primary_does_not_hold_a_new_connection() {
+        let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let new_port = free_port();
+        let sw = standby_wal();
+        let rx = WalReceiver::start(
+            sw.clone(),
+            ReceiverConfig {
+                primary: format!("{},127.0.0.1:{new_port}", frozen.local_addr().unwrap()),
+                secret: SECRET.to_vec(),
+                name: "s1".into(),
+                retry: Duration::from_millis(50),
+                timeout: Duration::ZERO,
+            },
+            FIRST_LSN,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let p = primary();
+        insert(&p, 5);
+        let _ws = senders(&p, new_port);
+        let end = p.wal().flushed_lsn();
+        wait_until("the new primary's WAL", || sw.flushed_lsn() == end);
+        rx.stop();
     }
 
     #[test]

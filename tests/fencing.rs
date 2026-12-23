@@ -196,8 +196,13 @@ impl Proc {
 }
 
 impl Drop for Proc {
-    /// Does not leave a process behind when an assertion fails.
+    /// Does not leave a process behind when an assertion fails, and shows
+    /// what it logged: the cause is often in another node than the one
+    /// the test was waiting for.
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("---- {}\n{}", self.log.display(), self.log_text());
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

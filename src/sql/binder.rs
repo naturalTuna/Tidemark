@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use sqlparser::ast;
 
+use super::access::{self, GrantStmt, RoleRef};
 use super::datum::parse_value;
 use super::error::{Result, SqlError, code};
 use super::expr::{BinOp, CastMode, Expr, Func, SubKind, SubPlan, cast};
@@ -169,6 +170,14 @@ pub enum Utility {
     },
     DropRole {
         names: Vec<String>,
+        if_exists: bool,
+    },
+    /// GRANT or REVOKE of table privileges.
+    Grant(GrantStmt),
+    /// ALTER TABLE ... OWNER TO.
+    AlterOwner {
+        table: String,
+        owner: RoleRef,
         if_exists: bool,
     },
 }
@@ -343,7 +352,7 @@ pub fn ident(i: &ast::Ident) -> String {
     }
 }
 
-fn object_name(n: &ast::ObjectName) -> Result<String> {
+pub(super) fn object_name(n: &ast::ObjectName) -> Result<String> {
     let parts: Vec<&ast::Ident> = n.0.iter().filter_map(|p| p.as_ident()).collect();
     match parts.as_slice() {
         [i] => Ok(ident(i)),
@@ -841,6 +850,24 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             }
         }
         S::CreateRole(r) => create_role(r)?,
+        S::Grant(g) => Utility::Grant(GrantStmt::grant(g)?),
+        S::Revoke(r) => Utility::Grant(GrantStmt::revoke(r)?),
+        S::AlterTable(ast::AlterTable {
+            name,
+            if_exists,
+            only: false,
+            operations,
+            location: None,
+            on_cluster: None,
+            table_type: None,
+            ..
+        }) if let [ast::AlterTableOperation::OwnerTo { new_owner }] = operations.as_slice() => {
+            Utility::AlterOwner {
+                table: object_name(name)?,
+                owner: access::new_owner(new_owner),
+                if_exists: *if_exists,
+            }
+        }
         S::AlterRole {
             name,
             operation: ast::AlterRoleOperation::WithOptions { options },
@@ -889,8 +916,12 @@ fn create_role(r: &ast::CreateRole) -> Result<Utility> {
     {
         return Err(SqlError::unsupported("role membership"));
     }
+    let name = object_name(name)?;
+    if name == "public" {
+        return Err(err(code::RESERVED_NAME, "role name \"public\" is reserved"));
+    }
     Ok(Utility::CreateRole {
-        name: object_name(name)?,
+        name,
         superuser: r.superuser.unwrap_or(false),
         login: r.login.unwrap_or(false),
         password: r
@@ -1885,7 +1916,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Looks up, locks, and re-checks table `name`.
-    fn open_table(&mut self, name: &str, mode: LockMode) -> Result<Arc<RelationInfo>> {
+    pub(super) fn open_table(&mut self, name: &str, mode: LockMode) -> Result<Arc<RelationInfo>> {
         for _ in 0..16 {
             let Some(info) = self.cat.lookup_relation(self.txn, name)? else {
                 return Err(err(

@@ -6,6 +6,7 @@ pub mod error;
 pub mod expr;
 
 pub use error::{Result, SqlError};
+pub mod access;
 pub mod activity;
 pub mod autovacuum;
 pub mod binder;
@@ -21,6 +22,8 @@ pub mod settings;
 pub mod sysviews;
 pub mod writer;
 
+#[cfg(test)]
+mod access_tests;
 #[cfg(test)]
 mod copy_tests;
 #[cfg(test)]

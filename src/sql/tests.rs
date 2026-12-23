@@ -2112,6 +2112,7 @@ fn pg_stat_activity_and_pg_locks() {
     let mut a = db.session();
     let mut b = db.session();
     let mut w = db.session();
+    ok(&mut a, "CREATE USER alice");
     a.set_identity("alice", "shop");
     ok(&mut a, "SET application_name = 'app'");
     ok(&mut a, "CREATE TABLE t (id int PRIMARY KEY, v int)");

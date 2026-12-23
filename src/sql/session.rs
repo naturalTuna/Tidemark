@@ -21,6 +21,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
+use super::access;
 use super::activity::{Activity, BackendState};
 use super::binder::{
     Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Rules, Signal,
@@ -138,6 +139,9 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::CreateRole { .. } => "CREATE ROLE",
             Utility::AlterRole { .. } => "ALTER ROLE",
             Utility::DropRole { .. } => "DROP ROLE",
+            Utility::Grant(g) if g.revoke => "REVOKE",
+            Utility::Grant(_) => "GRANT",
+            Utility::AlterOwner { .. } => "ALTER TABLE",
         },
     })
 }
@@ -1836,7 +1840,8 @@ impl Session {
                 }
                 check_not_view(name)?;
                 let constraints = self.name_constraints(txn, name, columns, constraints)?;
-                cat.create_table_with(txn, name, columns, &constraints, BOOTSTRAP_USER_OID)?;
+                let owner = access::user_oid(cat, txn, &self.user)?;
+                cat.create_table_with(txn, name, columns, &constraints, owner)?;
                 Ok(QueryResult::tag("CREATE TABLE"))
             }
             Utility::DropTable { names, if_exists } => {
@@ -2040,6 +2045,27 @@ impl Session {
                     cat.drop_user(txn, name)?;
                 }
                 Ok(r)
+            }
+            Utility::Grant(g) => {
+                let notices = access::run_grant(cat, txn, &self.user, g)?;
+                let tag = if g.revoke { "REVOKE" } else { "GRANT" };
+                Ok(notices
+                    .into_iter()
+                    .fold(QueryResult::tag(tag), QueryResult::with_notice))
+            }
+            Utility::AlterOwner {
+                table,
+                owner,
+                if_exists,
+            } => {
+                let r = QueryResult::tag("ALTER TABLE");
+                match access::alter_owner(cat, txn, &self.user, table, owner)? {
+                    Some(()) => Ok(r),
+                    None if *if_exists => Ok(r.with_notice(format!(
+                        "NOTICE: relation \"{table}\" does not exist, skipping"
+                    ))),
+                    None => Err(CatalogError::UndefinedRelation(table.clone()).into()),
+                }
             }
             Utility::Begin(_)
             | Utility::Commit
@@ -2809,6 +2835,8 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
                 | Utility::CreateRole { .. }
                 | Utility::AlterRole { .. }
                 | Utility::DropRole { .. }
+                | Utility::Grant(_)
+                | Utility::AlterOwner { .. }
         ),
     }
 }

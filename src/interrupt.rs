@@ -1,4 +1,5 @@
-//! Statement interrupts: cancel requests and statement_timeout.
+//! Statement interrupts: cancel requests, statement_timeout, and the
+//! termination of a session (pg_terminate_backend).
 //!
 //! Each session owns one [`Interrupt`]. The session marks the span in
 //! which a cancel request applies ([`Interrupt::begin`] .. [`Interrupt::end`],
@@ -14,8 +15,14 @@
 //! polled. A thread blocked on a condition variable is woken by whoever
 //! cancels (the lock manager's waiters by [`crate::lock::LockManager::wake_all`])
 //! or bounds its wait by [`Interrupt::deadline`].
+//!
+//! A termination ([`Interrupt::terminate`]) differs from a cancel: it also
+//! applies to an idle session and is never cleared, so that every later
+//! check fails too and the connection ends (PostgreSQL's ProcDiePending).
+//! A session blocked reading from its client is woken by the waker its
+//! connection installed ([`Interrupt::set_waker`]).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -28,6 +35,8 @@ pub enum Interrupted {
     Cancel,
     #[error("canceling statement due to statement timeout")]
     Timeout,
+    #[error("terminating connection due to administrator command")]
+    Terminate,
 }
 
 /// `state` bits: the span is open, and it was canceled. The rest counts
@@ -36,7 +45,10 @@ const ACTIVE: u64 = 1;
 const CANCELED: u64 = 2;
 const SPAN: u64 = 4;
 
-#[derive(Debug, Default)]
+/// Wakes a session blocked outside the interrupt's own waits.
+type Waker = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
 struct Inner {
     state: AtomicU64,
     /// Nanoseconds after [`base`] plus one; 0: no deadline.
@@ -44,6 +56,18 @@ struct Inner {
     sleep: Mutex<()>,
     cv: Condvar,
     warnings: Mutex<Vec<String>>,
+    terminated: AtomicBool,
+    waker: OnceLock<Waker>,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interrupt")
+            .field("state", &self.state)
+            .field("deadline", &self.deadline)
+            .field("terminated", &self.terminated)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One session's interrupt flag and statement deadline. Clones share it.
@@ -123,11 +147,43 @@ impl Interrupt {
                 Err(v) => cur = v,
             }
         }
+        self.wake_sleep();
+        true
+    }
+
+    fn wake_sleep(&self) {
         // Taking the mutex orders this after a sleeper's check, so the
         // notification cannot fall between its check and its wait.
         drop(self.0.sleep.lock());
         self.0.cv.notify_all();
-        true
+    }
+
+    /// What [`Interrupt::terminate`] calls to wake the session's thread
+    /// from a read on its client's socket. Only the first call counts.
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.waker.set(Box::new(waker));
+        if self.is_terminated() {
+            self.wake_client_read();
+        }
+    }
+
+    fn wake_client_read(&self) {
+        if let Some(w) = self.0.waker.get() {
+            w();
+        }
+    }
+
+    /// Ends the session, idle or not: from now on every check fails.
+    /// The caller wakes waits that do not poll, as for a cancel.
+    pub fn terminate(&self) {
+        self.0.terminated.store(true, Ordering::SeqCst);
+        self.wake_sleep();
+        self.wake_client_read();
+    }
+
+    /// Whether the session is to end.
+    pub fn is_terminated(&self) -> bool {
+        self.0.terminated.load(Ordering::SeqCst)
     }
 
     /// Takes a cancel or timeout as handled without failing the statement
@@ -144,8 +200,12 @@ impl Interrupt {
         std::mem::take(&mut *self.0.warnings.lock())
     }
 
-    /// Fails if the span was canceled or the statement's deadline passed.
+    /// Fails if the session was terminated, the span was canceled, or the
+    /// statement's deadline passed.
     pub fn check(&self) -> Result<(), Interrupted> {
+        if self.is_terminated() {
+            return Err(Interrupted::Terminate);
+        }
         if self.0.state.load(Ordering::SeqCst) & CANCELED != 0 {
             return Err(Interrupted::Cancel);
         }
@@ -195,6 +255,39 @@ mod tests {
         assert_eq!(i.check(), Ok(()));
         i.begin();
         assert_eq!(i.check(), Ok(()), "a new span starts clean");
+    }
+
+    #[test]
+    fn termination_is_sticky_and_wakes_the_session() {
+        let i = Interrupt::new();
+        let woken = Arc::new(AtomicU64::new(0));
+        let w = woken.clone();
+        i.set_waker(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        i.begin();
+        let c = i.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            c.terminate();
+        });
+        assert_eq!(i.sleep(LONG_SLEEP), Err(Interrupted::Terminate));
+        t.join().unwrap();
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        // Neither the span's end nor a handled wait clears it.
+        i.consume("w".into());
+        i.end();
+        i.begin();
+        assert_eq!(i.check(), Err(Interrupted::Terminate));
+
+        // Terminated before its connection installed the waker.
+        let i = Interrupt::new();
+        i.terminate();
+        let w = woken.clone();
+        i.set_waker(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(woken.load(Ordering::SeqCst), 2);
     }
 
     #[test]

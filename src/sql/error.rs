@@ -129,7 +129,12 @@ impl SqlError {
 
 impl From<crate::interrupt::Interrupted> for SqlError {
     fn from(e: crate::interrupt::Interrupted) -> Self {
-        Self::new(code::QUERY_CANCELED, e.to_string())
+        use crate::interrupt::Interrupted;
+        let c = match e {
+            Interrupted::Cancel | Interrupted::Timeout => code::QUERY_CANCELED,
+            Interrupted::Terminate => code::ADMIN_SHUTDOWN,
+        };
+        Self::new(c, e.to_string())
     }
 }
 

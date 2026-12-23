@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -118,6 +118,9 @@ pub fn serve(
     stream: TcpStream,
     peer: SocketAddr,
 ) {
+    // Without it (out of descriptors) a termination waits for the client's
+    // next message.
+    let wake = stream.try_clone().ok();
     let mut c = Conn {
         stream: Stream::Plain(stream),
         tls: tls.cloned(),
@@ -129,6 +132,13 @@ pub fn serve(
         Ok(Some(mut session)) => {
             let pid = session.pid();
             log("LOG", Some(pid), &format!("connection from {peer}"));
+            if let Some(sock) = wake {
+                // Ends a blocked read, as the server's shutdown does; the
+                // write side stays open for the goodbye.
+                session.interrupt().set_waker(move || {
+                    let _ = sock.shutdown(Shutdown::Read);
+                });
+            }
             let r = c.run(&mut session, shared);
             shared.active.fetch_sub(1, Ordering::SeqCst);
             match r {
@@ -631,8 +641,15 @@ impl Conn {
         // ignored.
         let mut skipping = false;
         loop {
-            let Some(m) = self.read()? else {
-                if shared.shutting_down.load(Ordering::SeqCst) {
+            // Checked before each read (a statement ended by it) and after
+            // (an idle session woken by it, or a message that raced it).
+            let m = match session.interrupt().is_terminated() {
+                true => None,
+                false => self.read()?,
+            };
+            let terminated = session.interrupt().is_terminated();
+            let Some(m) = m.filter(|_| !terminated) else {
+                if terminated || shared.shutting_down.load(Ordering::SeqCst) {
                     let _ = self.fatal(
                         code::ADMIN_SHUTDOWN,
                         "terminating connection due to administrator command",
@@ -697,7 +714,9 @@ impl Conn {
                 if session.status() == 'T' {
                     let _ = session.fail_block();
                 }
-                self.error(&e)?;
+                if !session.interrupt().is_terminated() {
+                    self.error(&e)?;
+                }
                 skipping = true;
             }
         }
@@ -719,6 +738,12 @@ impl Conn {
                     let r = session.run_with_input(s, &CopyIn(RefCell::new(&mut *self)));
                     match r {
                         Ok(r) => self.result(&r, Some(&[]), &[])?,
+                        // The FATAL that ends the connection follows
+                        // instead.
+                        Err(_) if session.interrupt().is_terminated() => {
+                            ok = false;
+                            break;
+                        }
                         Err(e) => {
                             self.error(&e)?;
                             ok = false;
@@ -735,6 +760,9 @@ impl Conn {
             }
         }
         session.end_statement();
+        if session.interrupt().is_terminated() {
+            return Ok(());
+        }
         self.ready(session)
     }
 

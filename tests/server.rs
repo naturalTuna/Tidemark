@@ -479,6 +479,101 @@ fn cancel_request() {
     );
 }
 
+/// The pids of the sessions of `user`, from pg_stat_activity.
+fn pids_of(c: &mut Client, user: &str) -> Vec<String> {
+    show(&c.query(&format!(
+        "SELECT pid FROM pg_stat_activity WHERE usename = '{user}'"
+    )))
+    .iter()
+    .filter_map(|m| m.strip_prefix("D ").map(str::to_owned))
+    .collect()
+}
+
+const TERMINATED: &str = "E 57P01 terminating connection due to administrator command";
+
+/// pg_terminate_backend: an idle session in a block (its locks go), one in
+/// a statement, one waiting for a lock, and one over TLS; each client gets
+/// the FATAL and the end of the connection.
+#[test]
+fn terminate_backend() {
+    let srv = start(|c| c.ssl = true);
+    let mut admin = Client::connect(srv.addr);
+    admin.query("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1)");
+    let as_alice = [("user", "alice"), ("database", "db1")];
+    let kill = |admin: &mut Client| {
+        let pids = pids_of(admin, "alice");
+        assert_eq!(pids.len(), 1, "{pids:?}");
+        let r = show(&admin.query(&format!("SELECT pg_terminate_backend({})", pids[0])));
+        assert_eq!(r[1], "D t", "{r:?}");
+    };
+    let gone = |c: &mut Client, admin: &mut Client| {
+        assert_eq!(show(&c.until_ready()), [TERMINATED]);
+        assert!(c.recv().is_none());
+        let start = std::time::Instant::now();
+        while !pids_of(admin, "alice").is_empty() {
+            assert!(start.elapsed() < common::DEADLINE, "session still listed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Idle in a transaction that locks the row.
+    let (mut c, _) = Client::connect_with(srv.addr, &as_alice, 0);
+    c.query("BEGIN; UPDATE t SET a = 2 WHERE a = 1");
+    kill(&mut admin);
+    gone(&mut c, &mut admin);
+    // Rolled back, and its lock released.
+    assert_eq!(
+        show(&admin.query("UPDATE t SET a = 3 WHERE a = 1"))[0],
+        "C UPDATE 1"
+    );
+
+    // In a statement: only the FATAL, no ERROR and no ReadyForQuery.
+    let (mut c, _) = Client::connect_with(srv.addr, &as_alice, 0);
+    c.send(F::Query(Query::new("SELECT pg_sleep(600)".into())));
+    let start = std::time::Instant::now();
+    while !show(&admin.query("SELECT state FROM pg_stat_activity WHERE usename = 'alice'"))
+        .contains(&"D active".to_owned())
+    {
+        assert!(start.elapsed() < common::DEADLINE, "not active");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill(&mut admin);
+    gone(&mut c, &mut admin);
+
+    // Waiting for a row lock.
+    admin.query("BEGIN; UPDATE t SET a = 4 WHERE a = 3");
+    let (mut c, _) = Client::connect_with(srv.addr, &as_alice, 0);
+    c.query("SET lock_timeout = 0");
+    c.send(F::Query(Query::new("DELETE FROM t".into())));
+    let start = std::time::Instant::now();
+    while !show(&admin.query("SELECT granted FROM pg_locks WHERE granted = false"))
+        .contains(&"D f".to_owned())
+    {
+        assert!(start.elapsed() < common::DEADLINE, "not waiting");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill(&mut admin);
+    gone(&mut c, &mut admin);
+    admin.query("COMMIT");
+
+    // Idle over TLS.
+    let ca = srv.ca.clone().unwrap();
+    let mut c = Client::tls(srv.addr, common::tls_client_config(&ca, &[])).unwrap();
+    assert_eq!(startup_as(&mut c, "alice").last().unwrap(), "Z I");
+    kill(&mut admin);
+    gone(&mut c, &mut admin);
+
+    // No such session; and only one's own sessions without superuser.
+    let r = show(&admin.query("SELECT pg_terminate_backend(99999)"));
+    assert!(r.contains(&"D f".to_owned()), "{r:?}");
+    let me = pids_of(&mut admin, "tester");
+    let (mut c, _) = Client::connect_with(srv.addr, &as_alice, 0);
+    assert_eq!(
+        show(&c.query(&format!("SELECT pg_terminate_backend({})", me[0])))[0],
+        "E 42501 permission denied to terminate process"
+    );
+}
+
 #[test]
 fn simple_query_protocol() {
     let srv = start(|_| {});
@@ -993,10 +1088,14 @@ fn access_rules() {
 
 /// Startup as `tester` over `c`; the messages up to ReadyForQuery.
 fn tester_startup(c: &mut Client) -> Vec<String> {
+    startup_as(c, "tester")
+}
+
+fn startup_as(c: &mut Client, user: &str) -> Vec<String> {
     c.send(F::Startup(startup(
         0,
         BTreeMap::from([
-            ("user".into(), "tester".into()),
+            ("user".into(), user.to_owned()),
             ("database".into(), "db1".into()),
         ]),
     )));

@@ -121,9 +121,11 @@ pub enum Utility {
         seconds: f64,
         column: String,
     },
-    /// `SELECT pg_cancel_backend(pid)` with an integer literal.
-    CancelBackend {
+    /// `SELECT pg_cancel_backend(pid)`, or with `terminate`
+    /// `SELECT pg_terminate_backend(pid)`, with an integer literal.
+    SignalBackend {
         pid: i64,
+        terminate: bool,
         column: String,
     },
     /// `SELECT tidemark_base_backup('label')` or `SELECT ... FROM
@@ -1021,20 +1023,21 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
             Some([_]) => Err(SqlError::unsupported("pg_sleep() in FROM")),
             _ => Err(no_func("pg_sleep")),
         },
-        "pg_cancel_backend" => match args {
+        "pg_cancel_backend" | "pg_terminate_backend" => match args {
             Some([arg]) if !in_from => match number_arg(arg) {
                 Some(pid) if pid.fract() == 0.0 && pid.abs() <= 2f64.powi(53) => {
-                    Ok(Some(Utility::CancelBackend {
+                    Ok(Some(Utility::SignalBackend {
                         pid: pid as i64,
+                        terminate: name == "pg_terminate_backend",
                         column: select.unwrap_or(name),
                     }))
                 }
-                _ => Err(SqlError::unsupported(
-                    "pg_cancel_backend() with an argument other than an integer literal",
-                )),
+                _ => Err(SqlError::unsupported(format!(
+                    "{name}() with an argument other than an integer literal"
+                ))),
             },
-            Some([_]) => Err(SqlError::unsupported("pg_cancel_backend() in FROM")),
-            _ => Err(no_func("pg_cancel_backend")),
+            Some([_]) => Err(SqlError::unsupported(format!("{name}() in FROM"))),
+            _ => Err(no_func(&name)),
         },
         "tidemark_base_backup" => match args {
             Some([arg]) => match string_arg(arg) {

@@ -123,7 +123,7 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::DropIndex { .. } => "DROP INDEX",
             Utility::Vacuum { .. } => "VACUUM",
             Utility::SwitchWal { .. } => "pg_switch_wal()",
-            Utility::Sleep { .. } | Utility::CancelBackend { .. } => return None,
+            Utility::Sleep { .. } | Utility::SignalBackend { .. } => return None,
             Utility::BaseBackup { .. } => "tidemark_base_backup()",
             Utility::CreateRole { .. } => "CREATE ROLE",
             Utility::AlterRole { .. } => "ALTER ROLE",
@@ -343,12 +343,29 @@ impl Database {
         if !i.cancel() {
             return false;
         }
-        // Lock and commit waits do not poll: wake them to look at it.
+        self.wake_waits();
+        true
+    }
+
+    /// Ends session `pid` (pg_terminate_backend): its statement fails, an
+    /// open transaction rolls back, and its connection closes. False if
+    /// there is no such session.
+    pub fn terminate_backend(&self, pid: u32) -> bool {
+        let Some(i) = self.activity.interrupt(pid) else {
+            return false;
+        };
+        i.terminate();
+        self.wake_waits();
+        true
+    }
+
+    /// Lock and commit waits do not poll their interrupt: wakes them to
+    /// look at it.
+    fn wake_waits(&self) {
         self.locks.wake_all();
         if let Ok(e) = self.engine() {
             e.wal().sync_rep().wake();
         }
-        true
     }
 
     /// Settings a new session starts with.
@@ -643,6 +660,11 @@ impl Session {
         self.pid
     }
 
+    /// The session's interrupt (its connection installs the waker).
+    pub fn interrupt(&self) -> &Interrupt {
+        &self.interrupt
+    }
+
     /// The key a cancel request for this session must show.
     pub fn cancel_key(&self) -> i32 {
         self.cancel_key
@@ -870,7 +892,7 @@ impl Session {
             Kind::Utility(Utility::Sleep { column, .. }) => {
                 return Ok(Some(text_columns([column])));
             }
-            Kind::Utility(Utility::CancelBackend { column, .. }) => {
+            Kind::Utility(Utility::SignalBackend { column, .. }) => {
                 return Ok(Some(vec![OutCol {
                     name: column,
                     ty: crate::types::DataType::Bool,
@@ -1299,10 +1321,17 @@ impl Session {
                 }
                 r
             }
-            (state, Kind::Utility(Utility::CancelBackend { pid, column })) => {
+            (
+                state,
+                Kind::Utility(Utility::SignalBackend {
+                    pid,
+                    terminate,
+                    column,
+                }),
+            ) => {
                 // Not transactional, like pg_switch_wal().
                 self.state = state;
-                let r = self.cancel_backend(pid, column);
+                let r = self.signal_backend(pid, terminate, column);
                 if r.is_err() {
                     self.fail()?;
                 }
@@ -1432,7 +1461,9 @@ impl Session {
     /// pg_signal_backend; there are no role memberships here). True if
     /// the session exists, also when it is idle and there is nothing to
     /// cancel (as PostgreSQL, which reports that the signal was sent).
-    fn cancel_backend(&self, pid: i64, column: String) -> Result<QueryResult> {
+    /// With `terminate`, pg_terminate_backend(pid): the same rules, and
+    /// the session ends, idle or not.
+    fn signal_backend(&self, pid: i64, terminate: bool, column: String) -> Result<QueryResult> {
         let target = u32::try_from(pid)
             .ok()
             .and_then(|p| Some((p, self.db.activity.user_of(p)?)));
@@ -1451,12 +1482,21 @@ impl Session {
                     if !su? {
                         return Err(SqlError::new(
                             code::INSUFFICIENT_PRIVILEGE,
-                            "permission denied to cancel query",
+                            if terminate {
+                                "permission denied to terminate process"
+                            } else {
+                                "permission denied to cancel query"
+                            },
                         ));
                     }
                 }
-                self.db.cancel_backend(p);
-                true
+                if terminate {
+                    // False if it ended meanwhile.
+                    self.db.terminate_backend(p)
+                } else {
+                    self.db.cancel_backend(p);
+                    true
+                }
             }
         };
         Ok(bool_result(column, done))
@@ -1879,7 +1919,7 @@ impl Session {
             | Utility::Vacuum { .. }
             | Utility::SwitchWal { .. }
             | Utility::Sleep { .. }
-            | Utility::CancelBackend { .. }
+            | Utility::SignalBackend { .. }
             | Utility::BaseBackup { .. }
             | Utility::Set { .. }
             | Utility::Show(_)

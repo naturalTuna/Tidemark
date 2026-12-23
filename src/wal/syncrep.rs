@@ -281,6 +281,7 @@ impl SyncRep {
                 let what = match why {
                     Interrupted::Cancel => "user request",
                     Interrupted::Timeout => "statement timeout",
+                    Interrupted::Terminate => "administrator command",
                 };
                 let msg = format!(
                     "canceling wait for synchronous replication due to {what}; the transaction has already committed locally, but might not have been replicated to the standby"

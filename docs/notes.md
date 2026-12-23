@@ -150,45 +150,6 @@ buffer manager, listed here in case DESIGN should name it.
 - Not done: a spread checkpoint (PG's checkpoint_completion_target). A
   normal checkpoint now writes in a shorter, heavier burst.
 
-### Operating the server: terminate, idle timeout, sd_notify, reload
-
-Decided by recommendation (2026-12-23), to move into DESIGN.md when the
-user says so. It replaces "reload 없음", "sd_notify 없음" and Type=simple in
-[패키징], and adds to [문장 취소와 statement_timeout], [세션 설정] and [TLS].
-
-- `SELECT pg_terminate_backend(pid)` (integer literal; the rules of
-  pg_cancel_backend): the session's interrupt gets a second flag that is
-  never cleared, so every later check fails with 57P01, and a waker that
-  shuts down the read side of its socket ends a blocked read, as the
-  server's shutdown does. The client gets one FATAL, no ERROR before it.
-  PostgreSQL sends SIGTERM to the backend process; Oracle's ALTER SYSTEM
-  KILL SESSION marks the session the same way. Not covered: a session
-  blocked writing to a client that does not read (it ends once the write
-  does), and the timeout argument of PG 14+.
-- `idle_in_transaction_session_timeout` (0: off): FATAL 25P03, counted from
-  ReadyForQuery inside a block, open or failed. It is a socket read
-  timeout, set only for such a wait, so other statements pay no system
-  call. Between extended protocol messages without a Sync it does not run.
-- sd_notify is implemented here (one datagram, no libsystemd): READY after
-  recovery when the port is open (also for a standby, a reader node and
-  the witness), STOPPING at shutdown. The unit is Type=notify with
-  TimeoutStartSec=infinity, since crash recovery has no upper bound.
-- SIGHUP or `SELECT pg_reload_conf()` (superuser) reads tidemark.conf (with
-  the -c options on top) and the TLS files again. An error anywhere changes
-  nothing. Reloadable: the session timeouts, autovacuum*, checkpoint_timeout,
-  max_wal_size, bgwriter_*, archive_timeout, sync_timeout, reader_*, ssl*.
-  The rest is logged and waits for a restart; replication_mode is among
-  them, as changing it under the witness's sync list needs a design of its
-  own. A reader node applies the session timeouts and TLS. A standby keeps
-  the request until it is promoted; the witness ignores it.
-- Open sessions follow a reload at their next statement except for what
-  they have SET (as PostgreSQL); an open transaction keeps its
-  lock_timeout.
-- `tm_settings` (name, setting, boot_val, context, pending_restart) shows
-  the server's values, SHOW the session's. `Config::settings` is the one
-  list behind the log, the view and what a reload takes over. Every user
-  can read it, file paths included (PostgreSQL hides some of them).
-
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

@@ -252,7 +252,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    - 실패: `tests/fencing.rs`에서 `a_primary_writes_only_under_the_witness_lease`(376행), 재실행에서 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`(1049행)가 각각 1회 "connection closed". 첫 실패 무렵 dmesg에 52초 멈춤("Long readout interval"), 재실행 중 10ms sleep이 최대 3.76초 늦음(lease 2초). 이 VM도 타이머가 늦어 lease가 만료된 것으로 추정. 첫 테스트는 단독 3회 통과, `TIDEMARK_TEST_TIME_SCALE=5`로 fencing 7개 모두 통과했지만 그때는 지연도 최대 0.88초로 작아 확정은 아니다.
    - 2026-12-22 17:00에 예약한 4 vCPU 측정은 실행되지 않았다: 이전 VM의 디스크가 가득 차 atd가 출력 파일을 만들지 못했다. 결과 없음. 새 VM에서 2026-12-23 12:30으로 다시 예약(`docs/notes.md` "Unattended 4-vCPU run").
 
-30. (완료, 2026-12-23) 운영 기능 묶음. 단위 5개. `docs/notes.md` "Operating the server"에 추천대로 정한 항목으로 기록(DESIGN 반영 대기: "reload 없음", "sd_notify 없음", Type=simple을 바꾼다).
+30. (완료, 2026-12-23) 운영 기능 묶음. 단위 5개. 추천대로 정한 설계는 사용자 승인으로 DESIGN r41 [운영 기능]에 반영했다.
    - `fdf137d` `pg_terminate_backend(pid)`: idle, 실행 중, 잠금 대기, TLS 세션을 모두 끊는다(FATAL 57P01, 트랜잭션 롤백, 잠금 해제). 권한은 pg_cancel_backend와 같다.
    - `0974657` `idle_in_transaction_session_timeout`(기본 0): 트랜잭션을 연 채 노는 세션을 FATAL 25P03으로 끊는다.
    - `30daacd` sd_notify: 복구가 끝나고 포트가 열린 뒤 READY, 종료 시 STOPPING. unit은 Type=notify.

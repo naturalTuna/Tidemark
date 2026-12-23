@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r41 (2026-12-23)
+  - [추가] [운영 기능] (재개 지점 30번): pg_terminate_backend, idle_in_transaction_session_timeout, sd_notify, SIGHUP·pg_reload_conf()로 설정과 TLS 파일 reload, 뷰 tm_settings. (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동)
+  - [수정] [패키징]의 "Type=simple, reload 없음, sd_notify 없음", [TLS]의 "재적재 없음", [세션 설정]의 고정 목록을 위 항목으로 대체.
 - r40 (2026-12-22)
   - [수정] [전환과 timeline]의 승격 절차(r22): 승격 때 restartpoint와 재생한 페이지 쓰기를 하지 않는다. 기동은 재생에 쓴 버퍼 풀을 그대로 엔진의 풀로 쓰고, 대기 사본의 승격으로 시작한 아카이브 복구는 종료 체크포인트 대신 END_OF_RECOVERY 레코드와 control 파일 쓰기 한 번으로 새 timeline에 들어간 뒤 체크포인트를 checkpointer에 맡긴다 (PG fast promotion). (사용자 지시로 추천안 B 다음 C, docs/notes.md "Decision needed: faster promotion"에서 이동)
 - r39 (2026-12-22)
@@ -274,12 +277,12 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 라이브러리: rustls 0.23 + aws-lc-rs provider. OpenSSL을 링크하지 않는다. TLS 1.2와 1.3, rustls 기본 암호군(AEAD만, CBC·RSA 키 교환 없음). PEM은 rustls-pki-types로 읽는다.
   근거: rustls의 기본 provider이고 cmake 없이 호스트 gcc로 glibc·musl 모두 빌드된다. ring은 0.23.48부터 deprecated(양자 내성 하이브리드 X25519MLKEM768 없음), aws-lc-rs는 이를 먼저 제안한다. 클린 빌드가 약 1분 늘어난다. PG는 OpenSSL에 ssl_ciphers가 허용하는 것을 쓴다.
 - 범위: 클라이언트 포트만. 복제·witness 포트는 평문에 HMAC 챌린지(r16)를 유지한다 (한계).
-- 설정(기동 시 읽음, 재적재 없음): `ssl = off|on`(기본 off), `ssl_cert_file`(기본 `server.crt`), `ssl_key_file`(기본 `server.key`), 데이터 디렉터리 기준 상대 경로, `ssl_min_protocol_version = TLSv1.2|TLSv1.3`(기본 TLSv1.2, PG와 같음). 키 파일에 그룹·기타 권한이 있으면 기동 거부(PG는 root 소유 0640도 허용). ssl = on에서 인증서·키가 없거나 틀리면 기동 실패. 인증서 파일의 체인은 그대로 보낸다.
+- 설정(기동 시와 reload(r41) 때 읽음): `ssl = off|on`(기본 off), `ssl_cert_file`(기본 `server.crt`), `ssl_key_file`(기본 `server.key`), 데이터 디렉터리 기준 상대 경로, `ssl_min_protocol_version = TLSv1.2|TLSv1.3`(기본 TLSv1.2, PG와 같음). 키 파일에 그룹·기타 권한이 있으면 기동 거부(PG는 root 소유 0640도 허용). ssl = on에서 인증서·키가 없거나 틀리면 기동 실패. 인증서 파일의 체인은 그대로 보낸다.
 - 협상: ssl = on이면 SSLRequest에 'S'와 핸드셰이크, off면 'N'. SSLRequest 뒤에 이미 받은 바이트가 있으면 연결을 거절한다(평문이 TLS로 온 것처럼 읽히는 것을 막음, PG의 CVE-2021-23214 검사). TLS 안의 두 번째 SSLRequest는 프로토콜 오류. GSSENCRequest는 'N'. PG 17의 direct TLS(sslnegotiation=direct, ALPN `postgresql`)는 없다. 종료 시 close_notify.
 - 접속 규칙: access.conf의 넷째 열 `ssl`/`nossl`은 그 연결 종류에만 적용되고 맞지 않으면 다음 규칙으로 간다 (PG hostssl/hostnossl). ssl = on이면 거절 메시지 끝에 `, SSL encryption`/`, no encryption`(PG 문구). ssl = off인데 ssl 규칙이 있으면 기동 시 WARNING만 (PG는 hba 적재 오류).
 - 뷰 `pg_stat_ssl`(pid, ssl, version, cipher, bits; 세션마다 한 행, 평문은 ssl = f와 NULL). 암호 이름은 IANA 이름이다 (PG는 OpenSSL 이름이라 TLS 1.2에서 다름). 클라이언트 인증서 열은 없다.
 - 연결은 `Stream`(평문 TcpStream 또는 rustls StreamOwned)으로 읽고 쓴다. 서버 종료는 그 아래 소켓의 읽기 쪽을 닫아 깨운다(r15와 같음).
-- 한계: 인증서 재적재 없음(재시작), 클라이언트 인증서 인증(clientcert, cert 방식) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡는 것은 평문 startup과 같음).
+- 한계: 클라이언트 인증서 인증(clientcert, cert 방식) 없음, 핸드셰이크 시간 제한 없음(인증 전 연결이 스레드를 잡는 것은 평문 startup과 같음).
 
 [서버 실행] (r15)
 - 바이너리 `tidemark`: `tidemark initdb -D <dir> [-U 사용자] [--pwfile 파일] [--auth trust|scram-sha-256]`(클러스터 생성 + 부트스트랩 superuser + 기본 tidemark.conf와 access.conf, r33), `tidemark server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
@@ -297,8 +300,18 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - `make`(= `make native`)는 호스트 glibc로 빌드한다. `make static`은 x86_64-unknown-linux-musl 완전 정적 바이너리(static-pie, 공유 라이브러리 없음, 어느 x86_64 Linux에서나 실행)를 만든다. 빌드의 C는 psm 어셈블리(sqlparser 스택 가드)뿐이라 호스트 gcc로 어셈블하고(`CC_x86_64_unknown_linux_musl=gcc`) `rustup target add`만 있으면 된다. 정적 glibc는 glibc-static이 필요하고 정적 NSS 경고가 있어 제외.
   근거: musl의 malloc이 다중 스레드에서 느려 정적 빌드가 CPU 위주 동시 조회에서 최대 5배 느리다(29단계 측정). 서버는 속도로 평가되므로 기본은 native, 이식성이 필요하면 정적 파일. 별도 할당기(jemalloc/mimalloc)는 musl용 C 툴체인과 의존성이 필요해 넣지 않는다.
 - `make install`(PREFIX, DESTDIR; cargo 없이 사용자로 빌드 후 root로 설치): bin/tidemark(strip), share/tidemark/tidemark.service, share/doc/tidemark/SETUP.md. `make install-static`, `make uninstall`, `make check`(완료 조건 네 가지), `make dist`(같은 배치의 tarball, unit은 /usr/local/bin).
-- systemd unit 예시(`packaging/tidemark.service`): Type=simple, 전용 사용자, 데이터는 /var/lib/tidemark/data, SIGTERM 종료와 60초 제한(체크포인트), stderr 로그는 journald, Restart=on-failure, 기본 hardening. reload 없음(access.conf는 접속마다 다시 읽고 나머지는 재시작). sd_notify 없음.
+- systemd unit 예시(`packaging/tidemark.service`): Type=notify(r41, [운영 기능]), 전용 사용자, 데이터는 /var/lib/tidemark/data, SIGTERM 종료와 60초 제한(체크포인트), stderr 로그는 journald, Restart=on-failure, 기본 hardening. reload는 SIGHUP(r41); access.conf는 접속마다 다시 읽는다.
 - 비교: PG는 배포판 패키지(postgresql-N-server, pg_ctl, 버전별 unit), Oracle은 설치기(OUI)와 dbca, MySQL은 tarball과 배포판 패키지. Tidemark는 CockroachDB·etcd처럼 파일 하나.
+
+[운영 기능] (r41; PG의 시그널 기반 관리와 비교)
+- `SELECT pg_terminate_backend(pid)`: 권한과 인자 규칙은 pg_cancel_backend와 같다. 세션 Interrupt에 지워지지 않는 종료 플래그를 세워 이후의 모든 검사가 57P01로 실패하고, 소켓의 읽기 쪽을 닫아 막힌 읽기를 깨운다(서버 종료와 같은 방법). 클라이언트는 FATAL 하나만 받고, 트랜잭션은 롤백된다. PG는 backend 프로세스에 SIGTERM, Oracle ALTER SYSTEM KILL SESSION은 세션에 표시한다.
+  한계: 읽지 않는 클라이언트에 쓰느라 막힌 세션은 쓰기가 끝나야 끝난다. PG 14+의 timeout 인자는 없다.
+- `idle_in_transaction_session_timeout`(기본 0 = 없음, SET 가능): 블록(실패한 블록 포함) 안의 ReadyForQuery부터 재고 FATAL 25P03. 그런 대기에만 소켓 읽기 제한 시간을 걸어 다른 문장은 시스템 호출을 더 하지 않는다. Sync 없는 extended 메시지 사이에서는 재지 않는다.
+- sd_notify: 직접 구현한다(데이터그램 하나, libsystemd 없음). 복구가 끝나고 포트가 열린 뒤 READY(대기 사본, reader, witness도), 종료 시작에 STOPPING. unit은 Type=notify, TimeoutStartSec=infinity(크래시 복구 시간에 상한이 없음).
+- reload: SIGHUP 또는 `SELECT pg_reload_conf()`(superuser)가 tidemark.conf(그 위에 -c)와 TLS 파일을 다시 읽는다. 오류가 하나라도 있으면 아무것도 바꾸지 않는다. TLS 파일만 틀리면 이전 인증서를 유지한다.
+  바뀌는 것: 세션 timeout들, autovacuum*, checkpoint_timeout, max_wal_size, bgwriter_*, archive_timeout, sync_timeout, reader_*, ssl*. 나머지는 로그로 알리고 재시작을 기다린다. replication_mode는 witness의 sync 목록과 얽혀 있어 재시작으로 남긴다.
+  열린 세션은 다음 문장부터 따르되 SET한 값은 유지하고(PG와 같음), 열린 트랜잭션의 lock_timeout은 그대로다. reader는 세션 timeout과 TLS만 적용하고, 대기 사본은 승격이나 재시작 때 다시 읽으며, witness는 무시한다.
+- 뷰 `tm_settings`(name, setting, boot_val, context = reload|restart, pending_restart): 서버의 값(세션의 값은 SHOW). `Config::settings` 목록 하나가 로그, 뷰, reload가 바꾸는 범위를 정한다. 모든 사용자가 읽을 수 있다(PG는 파일 경로 등 일부를 숨긴다).
 
 [프로토콜] (r15)
 - 프로토콜 3.0. 클라이언트가 3.x(x>0)를 요청하면 NegotiateProtocolVersion으로 3.0을 알린다. SSLRequest에는 ssl = off이면 'N', on이면 'S'와 TLS 핸드셰이크(r36, [TLS]). GSSENCRequest에는 'N'.
@@ -327,7 +340,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 한 메시지로 보낸 문장들의 원자성은 클라이언트가 기대하는 의미이고, 드라이버의 파이프라인(여러 Execute 뒤 Sync 하나)도 이를 전제로 한다. 커밋 결과는 CommandComplete 뒤, ReadyForQuery 전에 정해진다 (PG와 같음; 커밋 실패는 ErrorResponse).
 
 [세션 설정] (r15)
-- SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(r34: 문장마다의 제한 시간, tidemark.conf에서도 설정), transaction_isolation(SHOW).
+- SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(r34: 문장마다의 제한 시간, tidemark.conf에서도 설정), idle_in_transaction_session_timeout(r41, 같음), transaction_isolation(SHOW).
   알 수 없는 이름은 42704. SET은 트랜잭션과 무관하게 즉시 적용된다 (PG는 롤백되면 되돌림). SET LOCAL은 0A000.
 - version()은 'PostgreSQL 18.0 (tidemark 0.1.0)', current_database(), current_user를 지원한다.
 - pg_stat_activity(pid, datname, usename, application_name, client_addr, backend_start, xact_start, state, query)와 pg_locks(locktype, relation, transactionid, mode, granted, pid)는 pg_stat_user_tables처럼 조회 시 계산하는 가상 relation이다.

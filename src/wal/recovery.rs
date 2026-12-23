@@ -13,7 +13,7 @@
 //! file.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -231,6 +231,9 @@ pub struct Engine {
     control: Mutex<(ControlFile, ControlData)>,
     /// Serializes checkpoints.
     checkpoint_lock: Mutex<()>,
+    /// Immediate checkpoints that want the lock: a paced one gives up its
+    /// pauses.
+    checkpoint_waiters: AtomicUsize,
     /// Insert position right after the last running-transactions record.
     running_logged: AtomicU64,
     /// Set together with the shutdown checkpoint record's insert: nothing
@@ -481,6 +484,7 @@ impl Engine {
             }),
             control: Mutex::new((cf, data)),
             checkpoint_lock: Mutex::new(()),
+            checkpoint_waiters: AtomicUsize::new(0),
             running_logged: AtomicU64::new(0),
             closed: Mutex::new(false),
             recovered,
@@ -638,13 +642,37 @@ impl Engine {
     /// Runs a checkpoint and returns the control data it recorded (its
     /// location and redo point; a base backup starts from it).
     pub fn checkpoint_control(&self) -> Result<ControlData> {
-        self.checkpoint_as(false)
+        self.checkpoint_now(false)
+    }
+
+    /// Runs a checkpoint that spreads its page writes: `pace(done, total)`
+    /// is called before each write and may sleep. It should not once
+    /// [`Engine::checkpoint_hurried`]; when it returns false the rest is
+    /// written at full speed.
+    pub fn checkpoint_paced(&self, pace: &mut dyn FnMut(usize, usize) -> bool) -> Result<Lsn> {
+        Ok(self.checkpoint_as(false, Some(pace))?.redo)
+    }
+
+    /// Whether somebody waits for the checkpoint that runs now to end.
+    pub fn checkpoint_hurried(&self) -> bool {
+        self.checkpoint_waiters.load(Ordering::SeqCst) > 0 || self.checkpoint_requested()
+    }
+
+    fn checkpoint_now(&self, shutdown: bool) -> Result<ControlData> {
+        self.checkpoint_waiters.fetch_add(1, Ordering::SeqCst);
+        let r = self.checkpoint_as(shutdown, None);
+        self.checkpoint_waiters.fetch_sub(1, Ordering::SeqCst);
+        r
     }
 
     /// A checkpoint; the shutdown checkpoint closes the WAL for good. After
     /// that every checkpoint fails with [`RecoveryError::ShutDown`] (it
     /// would also mark the cluster running again).
-    fn checkpoint_as(&self, shutdown: bool) -> Result<ControlData> {
+    fn checkpoint_as(
+        &self,
+        shutdown: bool,
+        mut pace: Option<&mut dyn FnMut(usize, usize) -> bool>,
+    ) -> Result<ControlData> {
         let _serial = self.checkpoint_lock.lock();
         self.checkpoint_due.store(false, Ordering::SeqCst);
         if *self.closed.lock() {
@@ -660,7 +688,11 @@ impl Engine {
         // may need another round.
         let mut rounds = 0;
         loop {
-            let stats = self.pool.write_all()?;
+            // Another round has little left to write.
+            let stats = match pace.take() {
+                Some(p) => self.pool.write_all_paced(p)?,
+                None => self.pool.write_all()?,
+            };
             if stats.deferred == 0 {
                 break;
             }
@@ -702,7 +734,7 @@ impl Engine {
     /// Checkpoints and marks the cluster cleanly shut down. Background
     /// threads must be stopped first.
     pub fn shutdown(&self) -> Result<()> {
-        self.checkpoint_as(true).map(|_| ())
+        self.checkpoint_now(true).map(|_| ())
     }
 }
 
@@ -1362,6 +1394,7 @@ mod tests {
                 checkpoint_wal_bytes: 64 * 1024,
                 bgwriter_delay: Duration::from_millis(5),
                 bgwriter_max_pages: 8,
+                checkpoint_completion_target: 0.5,
                 running_xacts_interval: Duration::from_millis(10),
             },
         )

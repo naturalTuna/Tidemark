@@ -83,6 +83,7 @@ fn kill9_worker() {
             checkpoint_wal_bytes: 256 * 1024,
             bgwriter_delay: Duration::from_millis(5),
             bgwriter_max_pages: 16,
+            checkpoint_completion_target: 0.5,
             running_xacts_interval: Duration::from_millis(10),
         },
     )

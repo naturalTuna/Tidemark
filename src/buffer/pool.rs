@@ -340,6 +340,23 @@ impl BufferPool {
         Ok(self.flush_matching(|_| true)?.0)
     }
 
+    /// Writes every dirty page as [`BufferPool::write_all`] does, but one
+    /// run at a time, calling `pace(done, total)` before each: it may
+    /// sleep to spread the writes. Once it returns false the rest is
+    /// written at full speed.
+    pub fn write_all_paced(
+        &self,
+        pace: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<FlushStats> {
+        let dirty = self.dirty_pages(|_| true);
+        let total = dirty.len();
+        let (mut stats, _, done) = self.flush_sorted(&dirty, &mut |i| pace(i, total))?;
+        let (rest, _) = self.flush_list(&dirty[done..])?;
+        stats.written += rest.written;
+        stats.deferred += rest.deferred;
+        Ok(stats)
+    }
+
     /// One background writer round: starting at the clock hand, writes up
     /// to `max` dirty pages that are unpinned and have a usage count of
     /// zero, i.e. the next replacement victims (PostgreSQL's bgwriter LRU
@@ -799,6 +816,11 @@ impl BufferPool {
         &self,
         pred: impl Fn(&BufferTag) -> bool,
     ) -> Result<(FlushStats, HashSet<RelFileId>)> {
+        self.flush_list(&self.dirty_pages(pred))
+    }
+
+    /// The dirty pages matching `pred`, by (relation, block).
+    fn dirty_pages(&self, pred: impl Fn(&BufferTag) -> bool) -> Vec<(BufferTag, FrameId)> {
         let mut dirty: Vec<(BufferTag, FrameId)> = (0..self.frames.len())
             .filter_map(|i| {
                 let h = self.frame(FrameId(i)).hdr.lock();
@@ -807,14 +829,27 @@ impl BufferPool {
             })
             .collect();
         dirty.sort_unstable_by_key(|&(t, _)| (t.rel, t.blk));
+        dirty
+    }
+
+    /// Writes the pages of a sorted dirty list, in parallel if it is long.
+    fn flush_list(
+        &self,
+        dirty: &[(BufferTag, FrameId)],
+    ) -> Result<(FlushStats, HashSet<RelFileId>)> {
+        let whole = |part: &[(BufferTag, FrameId)]| {
+            self.flush_sorted(part, &mut |_| true)
+                .map(|(stats, rels, _)| (stats, rels))
+        };
         if dirty.len() < PARALLEL_MIN_PAGES {
-            return self.flush_sorted(&dirty);
+            return whole(dirty);
         }
-        let parts = split_at_runs(&dirty, FLUSH_WORKERS);
+        let whole = &whole;
+        let parts = split_at_runs(dirty, FLUSH_WORKERS);
         let results: Vec<_> = std::thread::scope(|s| {
             let handles: Vec<_> = parts
                 .iter()
-                .map(|part| s.spawn(move || self.flush_sorted(part)))
+                .map(|part| s.spawn(move || whole(part)))
                 .collect();
             handles
                 .into_iter()
@@ -835,11 +870,14 @@ impl BufferPool {
     }
 
     /// Writes the dirty pages of `dirty`, sorted by (relation, block), in
-    /// runs of consecutive blocks.
+    /// runs of consecutive blocks. Calls `go_on` with the number of pages
+    /// done before each run, with nothing pinned, and stops when it returns
+    /// false; the last result is the number of pages done.
     fn flush_sorted(
         &self,
         dirty: &[(BufferTag, FrameId)],
-    ) -> Result<(FlushStats, HashSet<RelFileId>)> {
+        go_on: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<(FlushStats, HashSet<RelFileId>, usize)> {
         let mut out = BulkFlush {
             buf: AlignedBuf::new(PAGE_SIZE * MAX_COMBINE.min(dirty.len().max(1)))?,
             run: Vec::new(),
@@ -847,10 +885,13 @@ impl BufferPool {
             stats: FlushStats::default(),
             rels: HashSet::new(),
         };
-        for &(tag, fid) in dirty {
+        for (i, &(tag, fid)) in dirty.iter().enumerate() {
             let contiguous = out.run.last().is_some_and(|&(last, _)| follows(last, tag));
             if !contiguous || out.run.len() * PAGE_SIZE == out.buf.len() {
                 self.write_run(&mut out)?;
+                if !go_on(i) {
+                    return Ok((out.stats, out.rels, i));
+                }
             }
             // The frame may hold another page by now.
             if !self.pin_tagged(fid, tag) {
@@ -870,7 +911,7 @@ impl BufferPool {
             }
         }
         self.write_run(&mut out)?;
-        Ok((out.stats, out.rels))
+        Ok((out.stats, out.rels, dirty.len()))
     }
 
     /// Writes the staged run of consecutive pages and unpins its frames.
@@ -1422,6 +1463,39 @@ mod tests {
         for b in 0..nblocks {
             assert_eq!(pool.pin_count(tag(b)).unwrap_or(0), 0, "block {b} unpinned");
         }
+    }
+
+    #[test]
+    fn a_paced_flush_asks_before_each_run_and_can_hurry() {
+        let nblocks = 40;
+        let (mem, _disk, pool) = setup_with(nblocks as usize, nblocks, Arc::new(DeferBlock(99)));
+        // Runs of four pages: 0-3, 5-8, ...
+        let blocks: Vec<u32> = (0..nblocks).filter(|b| b % 5 != 4).collect();
+        let dirty = |v| blocks.iter().for_each(|&b| modify(&pool, b, v));
+        dirty(1);
+        let writes = mem.writes();
+        let mut asked = Vec::new();
+        let stats = pool
+            .write_all_paced(&mut |done, total| {
+                asked.push((done, total, mem.writes() - writes));
+                true
+            })
+            .unwrap();
+        assert_eq!((stats.written, stats.deferred), (32, 0));
+        let want: Vec<_> = (0..8).map(|r| (r * 4, 32, r)).collect();
+        assert_eq!(asked, want, "(pages done, total, writes so far)");
+
+        // Told to hurry after two runs: not asked again, all written.
+        dirty(2);
+        let mut calls = 0;
+        let stats = pool
+            .write_all_paced(&mut |_, _| {
+                calls += 1;
+                calls < 3
+            })
+            .unwrap();
+        assert_eq!((stats.written, calls), (32, 3));
+        assert!(blocks.iter().all(|&b| pool.is_dirty(tag(b)) == Some(false)));
     }
 
     #[test]

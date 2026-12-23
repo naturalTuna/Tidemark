@@ -346,6 +346,11 @@ impl Config {
                 bg.bgwriter_max_pages.to_string(),
                 live,
             ),
+            (
+                "checkpoint_completion_target",
+                bg.checkpoint_completion_target.to_string(),
+                live,
+            ),
             ("checkpoint_timeout", show_time(bg.checkpoint_timeout), live),
             ("cluster_name", opt(&self.cluster_name), fixed),
             ("deadlock_timeout", show_time(self.deadlock_timeout), live),
@@ -461,7 +466,8 @@ pub const DEFAULT_FILE: &str = "\
 #autovacuum = on
 #autovacuum_naptime = 1min
 #checkpoint_timeout = 5min
-#max_wal_size = 256MB
+#max_wal_size = 256MB                  # WAL a crash recovery should at most have to replay
+#checkpoint_completion_target = 0.9   # spreads a checkpoint's writes over this part of the interval (0: at once)
 #archive_mode = off
 #archive_dir = ''
 #archive_timeout = 0
@@ -590,6 +596,13 @@ impl Config {
             "checkpoint_timeout" => {
                 self.background.checkpoint_timeout = time(v, Duration::from_secs(1))
                     .filter(|d| !d.is_zero())
+                    .ok_or_else(bad)?;
+            }
+            "checkpoint_completion_target" => {
+                self.background.checkpoint_completion_target = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| (0.0..=1.0).contains(f))
                     .ok_or_else(bad)?;
             }
             "bgwriter_delay" => {
@@ -862,6 +875,7 @@ mod tests {
             ("backup_directory", "b"),
             ("bgwriter_delay", "1500us"),
             ("bgwriter_lru_maxpages", "3"),
+            ("checkpoint_completion_target", "0.5"),
             ("checkpoint_timeout", "1h"),
             ("cluster_name", "n1"),
             ("deadlock_timeout", "2s"),

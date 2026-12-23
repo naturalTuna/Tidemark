@@ -150,6 +150,43 @@ buffer manager, listed here in case DESIGN should name it.
 - Not done: a spread checkpoint (PG's checkpoint_completion_target). A
   normal checkpoint now writes in a shorter, heavier burst.
 
+### Signals from a query, standby epoch check, spread checkpoints
+
+Decided by recommendation (2026-12-23), to move into DESIGN.md when the
+user says so.
+
+- `pg_cancel_backend(expr)` / `pg_terminate_backend(expr)` as items of the
+  statement's own select list, e.g. `SELECT pg_terminate_backend(pid) FROM
+  pg_stat_activity WHERE ...`: the plan computes the pids, and the session
+  signals once all rows are there. So ORDER BY and LIMIT decide who is
+  signalled, and a query that fails signals nobody (PostgreSQL calls the
+  function per row as it runs). Anywhere else (WHERE, a subquery, inside
+  an expression, ORDER BY or GROUP BY on it, DISTINCT, EXPLAIN ANALYZE):
+  0A000. Replaces "정수 리터럴만" in [문장 취소와 statement_timeout].
+- A standby leaves a primary of a past epoch. It knows the newest epoch
+  from its control file, the EPOCH records it replays, and the witness's
+  answers to its heartbeats, which name a new leader before any WAL does.
+  The sender's first keepalive now precedes any WAL, so nothing is taken
+  from such a primary; a frozen one is left without waiting for
+  wal_receiver_timeout. Replaces "대기 사본은 보지 않는다" in [reader 승격].
+  Replay raises the control file's epoch in an archive recovery too, so
+  that a restored primary does not name an older epoch than its WAL.
+  Left: a cluster restored to an earlier point under a new witness
+  directory may lead a lower epoch than the WAL its old standbys have
+  seen; they refuse it and need a new base backup.
+- `checkpoint_completion_target` (default 0.9, reloadable, 0: as before):
+  a checkpoint by time or WAL volume spreads its page writes, one run of
+  up to 16 pages at a time, over that part of the interval, whichever of
+  time and WAL is further along (PostgreSQL's rule). The shutdown, base
+  backup and post-promotion checkpoints run at full speed and make a
+  spread one under way finish. Oracle and InnoDB spread theirs all the time
+  (incremental/fuzzy checkpoints driven by the redo age).
+- With it max_wal_size is the WAL a recovery should at most replay, as in
+  PostgreSQL: a checkpoint starts at max_wal_size / (1 + target), 135MB of
+  the default 256MB, since recovery starts from the previous redo point
+  until it is complete. DESIGN says "체크포인트 유발 WAL 양". The price is
+  more frequent checkpoints and so more full-page images.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-23 (운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-23 (질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -263,6 +263,16 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    남은 한계: 읽지 않는 클라이언트에 쓰느라 막힌 세션은 쓰기가 끝나야 종료된다. replication_mode, 포트, 메모리 설정은 재시작이 필요하다. 대기 사본은 승격이나 재시작 때 설정을 다시 읽는다.
    다음 추천: (1) 12:30 4 vCPU 측정 결과 검토(29번). (2) 대기 사본이 writer epoch를 보지 않는 한계(38번). (3) GRANT(테이블 권한). (4) 체크포인트 분산 쓰기.
 
+31. (완료, 2026-12-23) 후속 묶음. 단위 4개(DESIGN r41 반영 포함). 설계는 `docs/notes.md` "Signals from a query, standby epoch check, spread checkpoints"(DESIGN 반영 대기).
+   - `232e78f` 30번의 설계를 DESIGN r41 [운영 기능]으로 옮김.
+   - `07c0cfb` `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE ...`: 행을 모두 계산한 뒤 신호를 보내므로 ORDER BY/LIMIT이 대상을 정하고, 질의가 실패하면 아무도 끊기지 않는다.
+   - `d147849` 대기 사본이 지난 epoch의 운영 노드를 떠난다(WAL의 EPOCH 레코드와 witness 응답으로 앎). 얼어 있는 운영 노드도 wal_receiver_timeout을 기다리지 않고 떠난다. 프로세스 테스트: `a_standby_leaves_a_frozen_writer_for_the_promoted_reader`.
+   - `6b0562b` `checkpoint_completion_target`(기본 0.9): 체크포인트의 페이지 쓰기를 간격에 나눠서 한다.
+     측정(TPC-B scale 10, 클라이언트 2, vCPU 2개, max_wal_size=24MB로 체크포인트를 자주 돌림, 30초씩 2회): p99.9 98.5/68.2 → 49.4/46.3 ms, 최대 189.8/109.5 → 66.9/65.0 ms, TPS 169/192 → 183/194(차이 없음으로 본다). 회차가 적어 방향만 참고. 기본값(256MB)의 장시간 측정은 하지 않았다.
+   - `e4cc6c6` 테스트 수정: `a_frozen_reader_left_behind_never_goes_back`가 전체 실행 중 1회 실패했다. reader가 제외된 뒤 sender가 WAL 보존을 놓기까지의 틈을 테스트가 기다리지 않았다(제품 문제 아님, 재현 713회 0번).
+   전체 테스트 672개, clippy, fmt 통과.
+   다음 추천: (1) 12:30 4 vCPU 측정 결과 검토(29번). (2) GRANT(테이블 권한, 설계 필요). (3) 기본 설정에서 PG와 지연 분포(p99, 최대) 비교.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -292,7 +302,7 @@ HA 고도화(사용자 지적, 2026-12-16):
 - 승격 시 reader 세션이 끊김(PolarDB는 유지), 전환 시간 = lease 만료 + 크래시 복구(버퍼 풀 이어 쓰기 없음).
 - 스토리지 레벨 fencing 없음(fence 검사 뒤 멈췄던 옛 writer의 쓰기 하나가 공유 스토리지에 떨어질 수 있음).
 - 새 writer 주소 등록소 없음(primary_address 목록에 없으면 못 찾음), 클라이언트 쪽 전환(target_session_attrs류 안내, 프록시) 없음.
-- (38번에서 해소) pg_rewind. 남은 것: 소스가 분기 세그먼트를 지웠으면 거절(아카이브로 대신하지 않음), 대기 사본이 writer epoch를 보지 않음. (대상 서버 실행 여부 확인은 27번 데이터 디렉터리 잠금으로 해소)
+- (38번에서 해소) pg_rewind. 남은 것: 소스가 분기 세그먼트를 지웠으면 거절(아카이브로 대신하지 않음). (대상 서버 실행 여부 확인은 27번 데이터 디렉터리 잠금으로 해소)
 - witness가 하나(DESIGN 645행: witness가 죽어 있으면 운영 노드는 lease 만료 때 멈춘다 — 단일 장애점, 이중화는 범위 밖으로 둠).
 - 시험 안 한 구성: reader 여럿 + 대기 사본, 승격한 대기 사본 쪽으로 공유 스토리지 노드 되돌리기, 공유 스토리지 고장 프로세스 테스트.
 

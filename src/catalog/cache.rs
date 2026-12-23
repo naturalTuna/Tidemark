@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use super::{ConstraintInfo, IndexInfo, RelationInfo, UserInfo};
+use super::{ConstraintInfo, Grant, IndexInfo, RelationInfo, UserInfo};
 
 /// Entries above this count empty the cache (bounds memory, including
 /// negative entries for names that do not exist).
@@ -38,6 +38,7 @@ pub(super) enum Key {
     Constraints(u32),
     Referencing(u32),
     User(String),
+    Grants(u32),
 }
 
 /// A cached lookup result (`None`: no such object).
@@ -47,6 +48,7 @@ pub(super) enum Entry {
     Indexes(Vec<IndexInfo>),
     Constraints(Vec<ConstraintInfo>),
     User(Option<UserInfo>),
+    Grants(Vec<Grant>),
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +144,7 @@ mod tests {
             kind: super::super::RelKind::Table,
             rel: crate::storage::backend::RelFileId(1),
             columns: Vec::new(),
+            owner: 10,
         }))
     }
 

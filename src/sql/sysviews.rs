@@ -239,6 +239,7 @@ fn locks(env: Option<Env<'_>>) -> ViewRows {
                 // Foreign key locks on a unique index key (no PostgreSQL
                 // counterpart: it uses tuple locks).
                 LockTag::Key { index, .. } => ("key", Value::Int8(i64::from(index.0)), Value::Null),
+                LockTag::Role(_) => ("role", Value::Null, Value::Null),
             };
             let pid = backends
                 .iter()

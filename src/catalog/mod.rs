@@ -9,9 +9,11 @@
 //! snapshot instead, so it sees its own uncommitted DDL.
 
 mod cache;
+mod privilege;
 pub mod schema;
 
 pub use cache::CacheStats;
+pub use privilege::{Grant, PUBLIC_OID, Privileges};
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -107,8 +109,15 @@ pub enum CatalogError {
     #[error("role \"{0}\" does not exist")]
     UndefinedUser(String),
 
+    /// The role was dropped while a statement was about to refer to it.
+    #[error("role with OID {0} was concurrently dropped")]
+    UndefinedUserOid(u32),
+
     #[error("cannot drop role {0} because it is required by the database system")]
     RequiredUser(String),
+
+    #[error("role \"{name}\" cannot be dropped because some objects depend on it: {objects}")]
+    UserHasObjects { name: String, objects: String },
 
     /// Another transaction changed or deleted the catalog row first
     /// (PostgreSQL's wording).
@@ -254,6 +263,8 @@ pub struct RelationInfo {
     pub rel: RelFileId,
     /// Columns in order (empty for indexes).
     pub columns: Vec<Column>,
+    /// The owning role's oid (0 for an index: its table's owner owns it).
+    pub owner: u32,
 }
 
 impl RelationInfo {
@@ -357,7 +368,14 @@ pub fn initdb_with(
     for (rel, name, cols) in sys_tables() {
         cat.insert_row(
             SYS_CLASS,
-            &class_row(rel.0, name, RELKIND_TABLE, rel, cols.len()),
+            &class_row(
+                rel.0,
+                name,
+                RELKIND_TABLE,
+                rel,
+                cols.len(),
+                BOOTSTRAP_USER_OID,
+            ),
             xid,
             cid,
         )?;
@@ -379,6 +397,7 @@ pub fn initdb_with(
                 RELKIND_INDEX,
                 idx.rel,
                 idx.columns.len(),
+                0,
             ),
             xid,
             cid,
@@ -407,13 +426,21 @@ pub fn initdb_with(
     Ok(())
 }
 
-fn class_row(oid: u32, name: &str, kind: &str, rel: RelFileId, natts: usize) -> Vec<Value> {
+fn class_row(
+    oid: u32,
+    name: &str,
+    kind: &str,
+    rel: RelFileId,
+    natts: usize,
+    owner: u32,
+) -> Vec<Value> {
     vec![
         Value::Int8(i64::from(oid)),
         Value::Text(name.to_owned()),
         Value::Text(kind.to_owned()),
         Value::Int8(i64::from(rel.0)),
         Value::Int4(natts as i32),
+        Value::Int8(i64::from(owner)),
     ]
 }
 
@@ -473,6 +500,14 @@ fn user_from_row(r: &[Value]) -> Result<UserInfo> {
     })
 }
 
+fn grant_from_row(r: &[Value]) -> Result<Grant> {
+    Ok(Grant {
+        table: int(r, 0)? as u32,
+        grantee: int(r, 1)? as u32,
+        privileges: Privileges::from_letters(&text(r, 2)?)?,
+    })
+}
+
 fn index_row(
     indexrelid: u32,
     indrelid: u32,
@@ -521,6 +556,7 @@ fn desc_of(table: RelFileId) -> Result<TupleDesc> {
         SYS_INDEX => index_desc(),
         SYS_CONSTRAINT => constraint_desc(),
         SYS_USER => user_desc(),
+        SYS_PRIVILEGE => privilege_desc(),
         _ => return Err(CatalogError::Corrupt("not a system table")),
     })
 }
@@ -537,6 +573,7 @@ pub struct Catalog {
     index: HeapFile,
     constraint: HeapFile,
     user: HeapFile,
+    privilege: HeapFile,
     indexes: Vec<(SysIndex, BTree)>,
     /// `None` on a reader node: replayed catalog changes do not advance a
     /// generation there.
@@ -590,6 +627,7 @@ impl Catalog {
             index: HeapFile::open(SYS_INDEX, pool.clone())?,
             constraint: HeapFile::open(SYS_CONSTRAINT, pool.clone())?,
             user: HeapFile::open(SYS_USER, pool.clone())?,
+            privilege: HeapFile::open(SYS_PRIVILEGE, pool.clone())?,
             indexes,
             cache: engine.as_ref().map(|_| CatalogCache::default()),
             pool,
@@ -621,6 +659,7 @@ impl Catalog {
             SYS_INDEX => &self.index,
             SYS_CONSTRAINT => &self.constraint,
             SYS_USER => &self.user,
+            SYS_PRIVILEGE => &self.privilege,
             _ => return Err(CatalogError::Corrupt("not a system table")),
         })
     }
@@ -750,10 +789,11 @@ impl Catalog {
         name: &str,
         columns: &[Column],
     ) -> Result<RelationInfo> {
-        self.create_table_with(txn, name, columns, &[])
+        self.create_table_with(txn, name, columns, &[], BOOTSTRAP_USER_OID)
     }
 
-    /// Creates table `name` with `constraints`: PRIMARY KEY and UNIQUE get
+    /// Creates table `name`, owned by role `owner`, with `constraints`:
+    /// PRIMARY KEY and UNIQUE get
     /// their unique index (named like the constraint), PRIMARY KEY columns
     /// become NOT NULL, CHECK expressions are stored as given.
     pub fn create_table_with(
@@ -762,7 +802,9 @@ impl Catalog {
         name: &str,
         columns: &[Column],
         constraints: &[NewConstraint],
+        owner: u32,
     ) -> Result<RelationInfo> {
+        self.lock_user(txn, owner, LockMode::AccessShare)?;
         let mut columns = columns.to_vec();
         let attnums = |cols: &[String], columns: &[Column]| -> Result<Vec<u16>> {
             cols.iter()
@@ -809,7 +851,7 @@ impl Catalog {
         self.insert_row_checked(
             txn,
             SYS_CLASS,
-            &class_row(oid, name, RELKIND_TABLE, rel, columns.len()),
+            &class_row(oid, name, RELKIND_TABLE, rel, columns.len(), owner),
             name,
         )?;
         for (i, c) in columns.iter().enumerate() {
@@ -825,6 +867,7 @@ impl Catalog {
             kind: RelKind::Table,
             rel,
             columns: columns.to_vec(),
+            owner,
         };
         for c in constraints {
             let mut con = ConstraintInfo {
@@ -1120,6 +1163,9 @@ impl Catalog {
         for (tid, _) in self.lookup(txn, SYS_CLASS_OID_INDEX, &[DataType::Int8], &[oid])? {
             self.delete_row(txn, SYS_CLASS, tid)?;
         }
+        for (tid, _) in self.grant_rows(&View::of(txn), info.oid)? {
+            self.delete_row(txn, SYS_PRIVILEGE, tid)?;
+        }
         txn.drop_on_commit(info.rel);
         txn.next_command();
         Ok(())
@@ -1176,7 +1222,7 @@ impl Catalog {
         self.insert_row_checked(
             txn,
             SYS_CLASS,
-            &class_row(oid, name, RELKIND_INDEX, rel, attnums.len()),
+            &class_row(oid, name, RELKIND_INDEX, rel, attnums.len(), 0),
             name,
         )?;
         self.insert_row_checked(
@@ -1272,7 +1318,7 @@ impl Catalog {
     }
 
     /// The table an index belongs to.
-    fn index_table(&self, txn: &mut Transaction, index_oid: u32) -> Result<Option<u32>> {
+    pub fn index_table(&self, txn: &mut Transaction, index_oid: u32) -> Result<Option<u32>> {
         let snap = txn.snapshot();
         let me = Me {
             xid: txn.xid(),
@@ -1614,6 +1660,7 @@ impl Catalog {
             kind,
             rel: RelFileId(int(row, 3)? as u32),
             columns,
+            owner: int(row, 5)? as u32,
         })
     }
 
@@ -1711,7 +1758,7 @@ impl Catalog {
     }
 
     /// Drops user `name` within `txn`. The bootstrap user cannot be
-    /// dropped.
+    /// dropped, nor one that owns tables or has been granted privileges.
     pub fn drop_user(&self, txn: &mut Transaction, name: &str) -> Result<()> {
         self.engine()?;
         let (tid, u) = self
@@ -1720,7 +1767,174 @@ impl Catalog {
         if u.oid == BOOTSTRAP_USER_OID {
             return Err(CatalogError::RequiredUser(name.to_owned()));
         }
+        // From here nothing new can come to depend on the role.
+        self.lock_user(txn, u.oid, LockMode::AccessExclusive)?;
+        let objects = self.objects_of_user(txn, u.oid)?;
+        if !objects.is_empty() {
+            const SHOWN: usize = 5;
+            let more = objects.len().saturating_sub(SHOWN);
+            let mut list = objects[..objects.len() - more].join(", ");
+            if more > 0 {
+                list.push_str(&format!(", and {more} more"));
+            }
+            return Err(CatalogError::UserHasObjects {
+                name: name.to_owned(),
+                objects: list,
+            });
+        }
         self.delete_row(txn, SYS_USER, tid)?;
+        txn.next_command();
+        Ok(())
+    }
+
+    /// Locks role `oid` until `txn` ends, so that it is not dropped while
+    /// a new owner or grant comes to name it, and checks that it still
+    /// exists. DROP ROLE takes AccessExclusive, whoever adds a reference
+    /// AccessShare; GRANT and REVOKE take ShareRowExclusive, which keeps
+    /// two of them off one sys_privilege row.
+    fn lock_user(&self, txn: &mut Transaction, oid: u32, mode: LockMode) -> Result<()> {
+        txn.lock_role(oid, mode)?;
+        if oid == PUBLIC_OID || oid == BOOTSTRAP_USER_OID {
+            return Ok(());
+        }
+        for r in self
+            .user
+            .scan_mvcc(self.latest(txn).snap, View::of(txn).me, txn.tm())?
+        {
+            if int(&deform_tuple(&user_desc(), &r?.1)?, 0)? == i64::from(oid) {
+                return Ok(());
+            }
+        }
+        Err(CatalogError::UndefinedUserOid(oid))
+    }
+
+    /// The latest committed state plus the transaction's own changes: for
+    /// checks made after waiting for a lock, which the transaction's
+    /// snapshot may predate.
+    fn latest(&self, txn: &mut Transaction) -> View {
+        // Registers the transaction's snapshot, which keeps what this
+        // newer one reads from vacuum.
+        let mut v = View::of(txn);
+        v.snap = self.tm.snapshot();
+        v
+    }
+
+    /// What role `oid` owns or was granted, described for DROP ROLE.
+    fn objects_of_user(&self, txn: &mut Transaction, oid: u32) -> Result<Vec<String>> {
+        let v = self.latest(txn);
+        let mut out = Vec::new();
+        for r in self.class.scan_mvcc(v.snap.clone(), v.me, txn.tm())? {
+            let r = deform_tuple(&class_desc(), &r?.1)?;
+            if int(&r, 5)? == i64::from(oid) {
+                out.push(format!("owner of table {}", text(&r, 1)?));
+            }
+        }
+        let mut tables = Vec::new();
+        for r in self.privilege.scan_mvcc(v.snap.clone(), v.me, txn.tm())? {
+            let g = grant_from_row(&deform_tuple(&privilege_desc(), &r?.1)?)?;
+            if g.grantee == oid {
+                tables.push(g.table);
+            }
+        }
+        for t in tables {
+            if let Some(t) = self.load_oid(&v, t)? {
+                out.push(format!("privileges for table {}", t.name));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// What was granted on the table with OID `table`, by grantee.
+    pub fn grants_on(&self, txn: &mut Transaction, table: u32) -> Result<Vec<Grant>> {
+        match self.cached(txn, Key::Grants(table), |v| {
+            Ok(Entry::Grants(
+                self.grant_rows(v, table)?
+                    .into_iter()
+                    .map(|(_, g)| g)
+                    .collect(),
+            ))
+        })? {
+            Entry::Grants(g) => Ok(g),
+            _ => Err(CatalogError::Corrupt("catalog cache entry of another kind")),
+        }
+    }
+
+    fn grant_rows(&self, v: &View, table: u32) -> Result<Vec<(Tid, Grant)>> {
+        self.lookup_in(
+            v,
+            SYS_PRIVILEGE_RELID_GRANTEE_INDEX,
+            &[DataType::Int8],
+            &[Value::Int8(i64::from(table))],
+        )?
+        .iter()
+        .map(|(tid, r)| Ok((*tid, grant_from_row(r)?)))
+        .collect()
+    }
+
+    /// Gives `grantee` (a role's oid or [`PUBLIC_OID`]) `add` on the table
+    /// with OID `table` and takes `remove` away, within `txn`. The caller
+    /// holds a lock on the table that keeps it from being dropped.
+    pub fn change_grant(
+        &self,
+        txn: &mut Transaction,
+        table: u32,
+        grantee: u32,
+        add: Privileges,
+        remove: Privileges,
+    ) -> Result<()> {
+        self.engine()?;
+        self.lock_user(txn, grantee, LockMode::ShareRowExclusive)?;
+        let v = self.latest(txn);
+        let old = self
+            .grant_rows(&v, table)?
+            .into_iter()
+            .find(|(_, g)| g.grantee == grantee);
+        let had = old.map_or(Privileges::NONE, |(_, g)| g.privileges);
+        let new = had.union(add).without(remove);
+        if new == had {
+            return Ok(());
+        }
+        if let Some((tid, _)) = old {
+            self.delete_row(txn, SYS_PRIVILEGE, tid)?;
+        }
+        if !new.is_empty() {
+            let row = [
+                Value::Int8(i64::from(table)),
+                Value::Int8(i64::from(grantee)),
+                Value::Text(new.letters()),
+            ];
+            self.insert_row_checked(txn, SYS_PRIVILEGE, &row, "sys_privilege")?;
+        }
+        txn.next_command();
+        Ok(())
+    }
+
+    /// Makes role `owner` the owner of `table`, which the caller has
+    /// locked AccessExclusive. The new owner's own grants go: an owner
+    /// holds every privilege without them.
+    pub fn set_owner(&self, txn: &mut Transaction, table: &RelationInfo, owner: u32) -> Result<()> {
+        self.engine()?;
+        self.lock_user(txn, owner, LockMode::AccessShare)?;
+        let v = self.latest(txn);
+        let rows = self.lookup_in(
+            &v,
+            SYS_CLASS_OID_INDEX,
+            &[DataType::Int8],
+            &[Value::Int8(i64::from(table.oid))],
+        )?;
+        let [(tid, row)] = rows.as_slice() else {
+            return Err(CatalogError::UndefinedRelation(table.name.clone()));
+        };
+        let mut row = row.clone();
+        row[5] = Value::Int8(i64::from(owner));
+        self.delete_row(txn, SYS_CLASS, *tid)?;
+        self.insert_row_checked(txn, SYS_CLASS, &row, &table.name)?;
+        for (tid, g) in self.grant_rows(&v, table.oid)? {
+            if g.grantee == owner {
+                self.delete_row(txn, SYS_PRIVILEGE, tid)?;
+            }
+        }
         txn.next_command();
         Ok(())
     }

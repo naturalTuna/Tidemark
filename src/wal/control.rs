@@ -29,7 +29,9 @@ use crate::storage::{AlignedBuf, IO_ALIGN};
 use crate::txn::Xid;
 
 const MAGIC: u32 = 0x4D59_4442; // "TIDEMARK"
-const VERSION: u32 = 2;
+/// The format of the data directory: this block and the system catalogs.
+/// 3: table owners and sys_privilege (DESIGN r42).
+const VERSION: u32 = 3;
 const CRC_OFF: usize = IO_ALIGN - 4;
 const PATH_OFF: usize = 76;
 /// Longest archive path the control file holds.
@@ -209,6 +211,16 @@ impl ControlData {
     }
 }
 
+/// The version of an intact control block of another format version.
+fn other_version(block: &[u8]) -> Option<u32> {
+    let u32_at =
+        |i: usize| u32::from_le_bytes([block[i], block[i + 1], block[i + 2], block[i + 3]]);
+    (u32_at(0) == MAGIC
+        && u32_at(4) != VERSION
+        && crc32c::crc32c(&block[..CRC_OFF]) == u32_at(CRC_OFF))
+    .then(|| u32_at(4))
+}
+
 /// Handle for updating the control file.
 #[derive(Debug)]
 pub struct ControlFile {
@@ -256,11 +268,20 @@ impl ControlFile {
     fn newest(backend: &dyn StorageBackend) -> Result<(u64, ControlData)> {
         let mut buf = AlignedBuf::new(2 * IO_ALIGN)?;
         backend.read_at(FileKey::Control, 0, &mut buf)?;
-        [&buf[..IO_ALIGN], &buf[IO_ALIGN..]]
+        let blocks = [&buf[..IO_ALIGN], &buf[IO_ALIGN..]];
+        blocks
             .into_iter()
             .filter_map(ControlData::decode)
             .max_by_key(|(seq, _)| *seq)
-            .ok_or(WalError::ControlCorrupt)
+            .ok_or_else(|| {
+                blocks.into_iter().find_map(other_version).map_or(
+                    WalError::ControlCorrupt,
+                    |found| WalError::ControlVersion {
+                        found,
+                        supported: VERSION,
+                    },
+                )
+            })
     }
 
     /// Reads the current contents without a handle to update them (a
@@ -366,6 +387,30 @@ mod tests {
         // Writing again continues after the surviving sequence number.
         cf2.write(&data(3));
         assert_eq!(ControlFile::open(mem.clone(), fence()).unwrap().1, data(3));
+    }
+
+    #[test]
+    fn another_format_version_is_named() {
+        let mem = Arc::new(MemBackend::default());
+        ControlFile::create(mem.clone(), fence(), &data(1)).unwrap();
+        let mut block = AlignedBuf::new(IO_ALIGN).unwrap();
+        data(2).encode(2, &mut block);
+        block[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let crc = crc32c::crc32c(&block[..CRC_OFF]);
+        block[CRC_OFF..].copy_from_slice(&crc.to_le_bytes());
+        for slot in 0..2 {
+            mem.write_at(
+                FileKey::Control,
+                slot * IO_ALIGN as u64,
+                &block,
+                FenceToken::new(1),
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            ControlFile::read(mem.as_ref()),
+            Err(WalError::ControlVersion { found: 2, .. })
+        ));
     }
 
     #[test]

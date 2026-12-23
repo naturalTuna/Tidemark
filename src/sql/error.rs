@@ -297,7 +297,12 @@ impl From<CatalogError> for SqlError {
             }
             CatalogError::ReadOnly => Self::new(code::READ_ONLY_SQL_TRANSACTION, msg),
             CatalogError::DuplicateUser(_) => Self::new(code::DUPLICATE_OBJECT, msg),
-            CatalogError::UndefinedUser(_) => Self::new(code::UNDEFINED_OBJECT, msg),
+            CatalogError::UndefinedUser(_) | CatalogError::UndefinedUserOid(_) => {
+                Self::new(code::UNDEFINED_OBJECT, msg)
+            }
+            CatalogError::UserHasObjects { .. } => {
+                Self::new(code::DEPENDENT_OBJECTS_STILL_EXIST, msg)
+            }
             CatalogError::RequiredUser(_) => Self::new(code::OBJECT_IN_USE, msg),
             CatalogError::ConcurrentUpdate => Self::internal(msg),
             CatalogError::Recovery(_) | CatalogError::Corrupt(_) => Self::internal(msg),

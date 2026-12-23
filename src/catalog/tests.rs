@@ -70,7 +70,14 @@ fn bootstrap_describes_the_catalogs() {
     let names: Vec<&str> = class.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
-        ["oid", "relname", "relkind", "relfilenode", "relnatts"]
+        [
+            "oid",
+            "relname",
+            "relkind",
+            "relfilenode",
+            "relnatts",
+            "relowner"
+        ]
     );
     assert_eq!(class.desc(), class_desc());
 
@@ -523,7 +530,10 @@ fn constraints_are_stored_and_enforced_by_indexes() {
             kind: ConstraintKind::Check("qty > 0".into()),
         },
     ];
-    let info = e.cat.create_table_with(&mut t, "t", &cols, &cons).unwrap();
+    let info = e
+        .cat
+        .create_table_with(&mut t, "t", &cols, &cons, BOOTSTRAP_USER_OID)
+        .unwrap();
     assert!(info.columns[0].not_null, "primary key columns are NOT NULL");
     t.commit().unwrap();
 
@@ -552,17 +562,28 @@ fn constraints_are_stored_and_enforced_by_indexes() {
         kind: ConstraintKind::PrimaryKey(vec![c.into()]),
     };
     assert!(matches!(
-        e.cat
-            .create_table_with(&mut t, "u", &cols, &[pk("id"), pk("code")]),
+        e.cat.create_table_with(
+            &mut t,
+            "u",
+            &cols,
+            &[pk("id"), pk("code")],
+            BOOTSTRAP_USER_OID
+        ),
         Err(CatalogError::MultiplePrimaryKeys(_))
     ));
     assert!(matches!(
-        e.cat.create_table_with(&mut t, "u", &cols, &[pk("nope")]),
+        e.cat
+            .create_table_with(&mut t, "u", &cols, &[pk("nope")], BOOTSTRAP_USER_OID),
         Err(CatalogError::KeyColumnMissing(_))
     ));
     assert!(matches!(
-        e.cat
-            .create_table_with(&mut t, "u", &cols, &[pk("id"), pk("id")]),
+        e.cat.create_table_with(
+            &mut t,
+            "u",
+            &cols,
+            &[pk("id"), pk("id")],
+            BOOTSTRAP_USER_OID
+        ),
         Err(CatalogError::DuplicateConstraint { .. })
     ));
     drop(t);
@@ -599,7 +620,13 @@ fn foreign_keys_resolve_the_referenced_unique_index() {
     };
     let p = e
         .cat
-        .create_table_with(&mut t, "p", &pcols, &[pk, unique("p_ab", &["a", "b"])])
+        .create_table_with(
+            &mut t,
+            "p",
+            &pcols,
+            &[pk, unique("p_ab", &["a", "b"])],
+            BOOTSTRAP_USER_OID,
+        )
         .unwrap();
     let fk = |name: &str, cols: &[&str], pc: Option<&[&str]>| NewConstraint {
         name: name.into(),
@@ -627,6 +654,7 @@ fn foreign_keys_resolve_the_referenced_unique_index() {
                 fk("c_pk_fk", &["y"], None),
                 fk("c_ab_fk", &["x", "z"], Some(&["b", "a"])),
             ],
+            BOOTSTRAP_USER_OID,
         )
         .unwrap();
     let cs = e.cat.constraints_of(&mut t, c.oid).unwrap();
@@ -648,7 +676,7 @@ fn foreign_keys_resolve_the_referenced_unique_index() {
     let bad = |cons: &[NewConstraint]| {
         let mut t = e.begin();
         e.cat
-            .create_table_with(&mut t, "bad", &ccols, cons)
+            .create_table_with(&mut t, "bad", &ccols, cons, BOOTSTRAP_USER_OID)
             .unwrap_err()
     };
     assert!(matches!(
@@ -704,7 +732,7 @@ fn foreign_keys_resolve_the_referenced_unique_index() {
     };
     let s = e
         .cat
-        .create_table_with(&mut t, "s", &cols, &[pk, me])
+        .create_table_with(&mut t, "s", &cols, &[pk, me], BOOTSTRAP_USER_OID)
         .unwrap();
     assert_eq!(e.cat.referencing(&mut t, s.oid).unwrap().len(), 1);
     e.cat.drop_table(&mut t, "s").unwrap();
@@ -972,5 +1000,162 @@ fn a_lock_waiter_reads_the_definition_committed_before_it() {
             waiter.join().unwrap().is_none(),
             "the drop is seen once its lock is granted"
         );
+    });
+}
+
+/// Grants on `table` as (grantee, privileges).
+fn grants(e: &Env, t: &mut Transaction, table: u32) -> Vec<(u32, Privileges)> {
+    e.cat
+        .grants_on(t, table)
+        .unwrap()
+        .iter()
+        .map(|g| (g.grantee, g.privileges))
+        .collect()
+}
+
+#[test]
+fn grants_are_changed_transactionally_and_go_with_the_table() {
+    let e = fresh();
+    let mut t = e.begin();
+    let alice = e.cat.create_user(&mut t, &user("alice")).unwrap();
+    let tab = e.cat.create_table(&mut t, "t", &cols()).unwrap();
+    assert_eq!(tab.owner, BOOTSTRAP_USER_OID);
+    t.commit().unwrap();
+
+    let (none, sel) = (Privileges::NONE, Privileges::SELECT);
+    let sel_ins = sel.union(Privileges::INSERT);
+    let mut t = e.begin();
+    assert_eq!(grants(&e, &mut t, tab.oid), []);
+    let generation = e.cat.cache_generation();
+    e.cat
+        .change_grant(&mut t, tab.oid, alice, sel_ins, none)
+        .unwrap();
+    e.cat
+        .change_grant(&mut t, tab.oid, PUBLIC_OID, sel, none)
+        .unwrap();
+    assert_eq!(
+        grants(&e, &mut t, tab.oid),
+        [(PUBLIC_OID, sel), (alice, sel_ins)]
+    );
+    // Others see it once it commits.
+    let mut o = e.begin();
+    assert_eq!(grants(&e, &mut o, tab.oid), []);
+    t.commit().unwrap();
+    assert_ne!(e.cat.cache_generation(), generation);
+    assert_eq!(grants(&e, &mut o, tab.oid).len(), 2);
+    o.commit().unwrap();
+
+    // Taking everything away removes the row; nothing to change is fine.
+    let mut t = e.begin();
+    for _ in 0..2 {
+        e.cat
+            .change_grant(&mut t, tab.oid, PUBLIC_OID, none, Privileges::ALL)
+            .unwrap();
+    }
+    e.cat
+        .change_grant(&mut t, tab.oid, alice, none, sel)
+        .unwrap();
+    assert_eq!(grants(&e, &mut t, tab.oid), [(alice, Privileges::INSERT)]);
+    t.commit().unwrap();
+
+    let mut t = e.begin();
+    e.cat.drop_table(&mut t, "t").unwrap();
+    assert_eq!(grants(&e, &mut t, tab.oid), []);
+    e.cat.drop_user(&mut t, "alice").unwrap();
+    t.commit().unwrap();
+}
+
+#[test]
+fn a_role_with_objects_is_not_dropped() {
+    let e = fresh();
+    let mut t = e.begin();
+    let alice = e.cat.create_user(&mut t, &user("alice")).unwrap();
+    let bob = e.cat.create_user(&mut t, &user("bob")).unwrap();
+    let tab = e
+        .cat
+        .create_table_with(&mut t, "t", &cols(), &[], alice)
+        .unwrap();
+    e.cat
+        .change_grant(&mut t, tab.oid, bob, Privileges::SELECT, Privileges::NONE)
+        .unwrap();
+    let depends = |r: Result<()>| match r {
+        Err(CatalogError::UserHasObjects { objects, .. }) => objects,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(
+        depends(e.cat.drop_user(&mut t, "alice")),
+        "owner of table t"
+    );
+    assert_eq!(
+        depends(e.cat.drop_user(&mut t, "bob")),
+        "privileges for table t"
+    );
+    // The new owner needs no grant of its own.
+    e.cat.set_owner(&mut t, &tab, bob).unwrap();
+    let now = e.cat.lookup_relation(&mut t, "t").unwrap().unwrap();
+    assert_eq!(now, RelationInfo { owner: bob, ..tab });
+    assert_eq!(grants(&e, &mut t, now.oid), []);
+    e.cat.drop_user(&mut t, "alice").unwrap();
+    assert!(matches!(
+        e.cat.create_table_with(&mut t, "u", &cols(), &[], alice),
+        Err(CatalogError::UndefinedUserOid(o)) if o == alice
+    ));
+}
+
+#[test]
+fn a_grant_and_drop_role_exclude_each_other() {
+    let e = fresh();
+    let mut t = e.begin();
+    let alice = e.cat.create_user(&mut t, &user("alice")).unwrap();
+    let tab = e.cat.create_table(&mut t, "t", &cols()).unwrap();
+    t.commit().unwrap();
+
+    // DROP ROLE waits for the grant and then finds it.
+    let mut g = e.begin();
+    e.cat
+        .change_grant(&mut g, tab.oid, alice, Privileges::SELECT, Privileges::NONE)
+        .unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            let mut d = e.begin();
+            let r = e.cat.drop_user(&mut d, "alice");
+            d.abort().unwrap();
+            r
+        });
+        while !e.locks.snapshot().iter().any(|l| !l.granted) {
+            std::thread::yield_now();
+        }
+        g.commit().unwrap();
+        assert!(matches!(
+            h.join().unwrap(),
+            Err(CatalogError::UserHasObjects { .. })
+        ));
+    });
+
+    // A grant waits for DROP ROLE and then finds no role.
+    let mut t = e.begin();
+    e.cat
+        .change_grant(&mut t, tab.oid, alice, Privileges::NONE, Privileges::ALL)
+        .unwrap();
+    t.commit().unwrap();
+    let mut d = e.begin();
+    e.cat.drop_user(&mut d, "alice").unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            let mut g = e.begin();
+            let r =
+                e.cat
+                    .change_grant(&mut g, tab.oid, alice, Privileges::SELECT, Privileges::NONE);
+            g.abort().unwrap();
+            r
+        });
+        while !e.locks.snapshot().iter().any(|l| !l.granted) {
+            std::thread::yield_now();
+        }
+        d.commit().unwrap();
+        assert!(matches!(
+            h.join().unwrap(),
+            Err(CatalogError::UndefinedUserOid(_))
+        ));
     });
 }

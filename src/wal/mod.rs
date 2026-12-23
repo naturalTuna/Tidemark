@@ -38,6 +38,11 @@ pub enum WalError {
     #[error("invalid WAL configuration: {0}")]
     InvalidConfig(&'static str),
 
+    #[error(
+        "the data directory has format version {found}, but this server reads only version {supported}: create a new one with initdb and reload the data"
+    )]
+    ControlVersion { found: u32, supported: u32 },
+
     #[error("no valid control file block")]
     ControlCorrupt,
 

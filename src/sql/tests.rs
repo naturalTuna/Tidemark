@@ -1371,7 +1371,7 @@ fn catalog_views() {
         rows(&[
             &["c", "f", "4", "0"],
             &["p", "f", "2", "0"],
-            &["sys_class", "t", "5", "0"],
+            &["sys_class", "t", "6", "0"],
         ])
     );
     assert_eq!(
@@ -2079,6 +2079,7 @@ fn tm_wait_events_counts_blocked_waits() {
             &["LWLock", "WALWrite"],
             &["Lock", "key"],
             &["Lock", "relation"],
+            &["Lock", "role"],
             &["Lock", "transactionid"],
         ])
     );

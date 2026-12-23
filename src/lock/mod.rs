@@ -53,6 +53,9 @@ pub enum LockTag {
     /// A key value of a unique index (memcomparable encoding): foreign
     /// keys share-lock the parent key they reference.
     Key { index: RelFileId, key: Vec<u8> },
+    /// A role (its oid), against DROP ROLE while something comes to refer
+    /// to it. 0 stands for PUBLIC.
+    Role(u32),
 }
 
 impl LockTag {
@@ -66,13 +69,15 @@ impl LockTag {
             LockTag::Relation(_) => 0,
             LockTag::Transaction(_) => 1,
             LockTag::Key { .. } => 2,
+            LockTag::Role(_) => 3,
         }
     }
 }
 
 /// Wait event names of the lock tags (PostgreSQL's Lock wait events;
-/// `key` has no counterpart there).
-const WAIT_EVENTS: [&str; 3] = ["relation", "transactionid", "key"];
+/// `key` and `role` have no counterpart there: it counts a role under
+/// `object`).
+const WAIT_EVENTS: [&str; 4] = ["relation", "transactionid", "key", "role"];
 
 /// Default bound on the number of key locks (distinct locked keys).
 pub const DEFAULT_MAX_KEY_LOCKS: usize = 1_000_000;
@@ -253,7 +258,7 @@ pub struct LockManager {
     keys: AtomicUsize,
     max_keys: usize,
     /// Blocked requests per tag kind, however they ended.
-    waits: [WaitCounter; 3],
+    waits: [WaitCounter; WAIT_EVENTS.len()],
 }
 
 impl Default for LockManager {

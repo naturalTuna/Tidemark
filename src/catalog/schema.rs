@@ -21,14 +21,18 @@ pub const SYS_CONSTRAINT: RelFileId = RelFileId(2606);
 pub const SYS_CONSTRAINT_CONRELID_INDEX: RelFileId = RelFileId(2665);
 pub const SYS_USER: RelFileId = RelFileId(1260);
 pub const SYS_USER_NAME_INDEX: RelFileId = RelFileId(2676);
+/// No PostgreSQL counterpart (it keeps ACLs in pg_class).
+pub const SYS_PRIVILEGE: RelFileId = RelFileId(9100);
+pub const SYS_PRIVILEGE_RELID_GRANTEE_INDEX: RelFileId = RelFileId(9101);
 
 /// The system tables (their oids equal their relation ids).
-pub const SYSTEM_TABLES: [RelFileId; 5] = [
+pub const SYSTEM_TABLES: [RelFileId; 6] = [
     SYS_CLASS,
     SYS_ATTRIBUTE,
     SYS_INDEX,
     SYS_CONSTRAINT,
     SYS_USER,
+    SYS_PRIVILEGE,
 ];
 
 /// The user initdb creates (PostgreSQL's BOOTSTRAP_SUPERUSERID).
@@ -44,7 +48,8 @@ pub const CONTYPE_UNIQUE: &str = "u";
 pub const CONTYPE_CHECK: &str = "c";
 pub const CONTYPE_FOREIGN: &str = "f";
 
-/// sys_class: oid, relname, relkind, relfilenode, relnatts.
+/// sys_class: oid, relname, relkind, relfilenode, relnatts, relowner (a
+/// role's oid; 0 for an index, which belongs to its table's owner).
 pub fn class_desc() -> TupleDesc {
     TupleDesc {
         attrs: vec![
@@ -53,6 +58,7 @@ pub fn class_desc() -> TupleDesc {
             DataType::Text,
             DataType::Int8,
             DataType::Int4,
+            DataType::Int8,
         ],
     }
 }
@@ -111,6 +117,14 @@ pub fn user_desc() -> TupleDesc {
     }
 }
 
+/// sys_privilege: relid, grantee (a role's oid, or 0 for PUBLIC),
+/// privileges (PostgreSQL's ACL letters, see `Privileges`).
+pub fn privilege_desc() -> TupleDesc {
+    TupleDesc {
+        attrs: vec![DataType::Int8, DataType::Int8, DataType::Text],
+    }
+}
+
 /// sys_index: indexrelid, indrelid, indkey, indisunique, indisprimary.
 pub fn index_desc() -> TupleDesc {
     TupleDesc {
@@ -135,7 +149,7 @@ pub struct SysIndex {
     pub unique: bool,
 }
 
-pub const SYS_INDEXES: [SysIndex; 6] = [
+pub const SYS_INDEXES: [SysIndex; 7] = [
     SysIndex {
         rel: SYS_CLASS_OID_INDEX,
         name: "sys_class_oid_index",
@@ -178,13 +192,20 @@ pub const SYS_INDEXES: [SysIndex; 6] = [
         columns: &[2],
         unique: true,
     },
+    SysIndex {
+        rel: SYS_PRIVILEGE_RELID_GRANTEE_INDEX,
+        name: "sys_privilege_relid_grantee_index",
+        table: SYS_PRIVILEGE,
+        columns: &[1, 2],
+        unique: true,
+    },
 ];
 
 /// A system table: relation id, name, and (column name, type) pairs.
 pub type SysTable = (RelFileId, &'static str, Vec<(&'static str, DataType)>);
 
 /// The system tables with their column names and types.
-pub fn sys_tables() -> [SysTable; 5] {
+pub fn sys_tables() -> [SysTable; 6] {
     [
         (
             SYS_CLASS,
@@ -195,6 +216,7 @@ pub fn sys_tables() -> [SysTable; 5] {
                 ("relkind", DataType::Text),
                 ("relfilenode", DataType::Int8),
                 ("relnatts", DataType::Int4),
+                ("relowner", DataType::Int8),
             ],
         ),
         (
@@ -247,6 +269,15 @@ pub fn sys_tables() -> [SysTable; 5] {
                 ("usesuper", DataType::Bool),
                 ("usecanlogin", DataType::Bool),
                 ("passwd", DataType::Text),
+            ],
+        ),
+        (
+            SYS_PRIVILEGE,
+            "sys_privilege",
+            vec![
+                ("relid", DataType::Int8),
+                ("grantee", DataType::Int8),
+                ("privileges", DataType::Text),
             ],
         ),
     ]

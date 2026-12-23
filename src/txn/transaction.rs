@@ -312,6 +312,17 @@ impl Transaction {
         Ok(())
     }
 
+    /// Locks a role by its oid until the transaction ends.
+    pub fn lock_role(&self, oid: u32, mode: LockMode) -> Result<()> {
+        Ok(self.locks.acquire_interruptible(
+            self.id,
+            LockTag::Role(oid),
+            mode,
+            self.policy,
+            self.interrupt.as_ref(),
+        )?)
+    }
+
     /// Starts recording the relation locks this transaction takes (a
     /// prepared statement's cached plan retakes them before it runs).
     pub fn record_locks(&self) {

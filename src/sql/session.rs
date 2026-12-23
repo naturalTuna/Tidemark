@@ -1836,7 +1836,7 @@ impl Session {
                 }
                 check_not_view(name)?;
                 let constraints = self.name_constraints(txn, name, columns, constraints)?;
-                cat.create_table_with(txn, name, columns, &constraints)?;
+                cat.create_table_with(txn, name, columns, &constraints, BOOTSTRAP_USER_OID)?;
                 Ok(QueryResult::tag("CREATE TABLE"))
             }
             Utility::DropTable { names, if_exists } => {

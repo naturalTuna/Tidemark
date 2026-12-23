@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-23 (질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-23 (테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -273,6 +273,17 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 672개, clippy, fmt 통과.
    다음 추천: (1) 12:30 4 vCPU 측정 결과 검토(29번). (2) GRANT(테이블 권한, 설계 필요). (3) 기본 설정에서 PG와 지연 분포(p99, 최대) 비교.
 
+32. (완료, 2026-12-23) GRANT(테이블 권한). 단위 5개, 설계는 사용자 승인 뒤 DESIGN r42 [테이블 권한]에 반영.
+   - `2ecf903` catalog: `sys_class.relowner`, 시스템 테이블 `sys_privilege`((테이블, 받은 역할)마다 한 행), 역할 lock. 소유한 테이블이나 받은 권한이 있는 역할은 DROP ROLE이 거절한다(2BP01). **control 파일 버전 3: 이전 데이터 디렉터리는 열리지 않는다(initdb 다시).**
+   - `2ad0c52` sql: GRANT/REVOKE(테이블 목록, ALL TABLES IN SCHEMA public, PUBLIC), `ALTER TABLE ... OWNER TO`. 테이블은 만든 사용자가 소유한다.
+   - `cbc112b` sql: 바인딩 때 권한 검사. superuser가 아닌 사용자는 이제 남의 테이블에 접근하려면 권한이 필요하다. prepared 계획은 GRANT/REVOKE/ALTER ROLE 뒤 다시 바인딩되며 검사된다.
+   - `6ad7b2c` sql: DROP TABLE, CREATE/DROP INDEX는 소유자만, VACUUM은 남의 테이블을 경고와 함께 건너뛴다.
+   - `55c7bcf` sql: 뷰 `tm_privileges`, `tm_tables.owner`.
+   단위마다 전체 테스트(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과. 마지막 단위 683개. 실제 psql(PG 18) 테스트 3개 통과. 이전 바이너리로 만든 디렉터리가 버전 오류로 거절되는 것도 확인했다.
+   권한 검사가 점 조회 성능에 주는 영향은 재지 않았다(prepared는 캐시된 계획이라 추가 비용이 없을 것으로 보고, simple 질의는 문장마다 캐시 조회 1~2번이 늘었다).
+   남은 한계: 컬럼 권한, WITH GRANT OPTION, 역할 멤버십, REASSIGN/DROP OWNED, CREATE TABLE 권한 구분(모든 사용자가 만들 수 있음) 없음. 카탈로그 업그레이드 경로 없음.
+   다음 추천: (1) 12:30 4 vCPU 측정 결과 검토(29번; 측정 바이너리는 GRANT 이전 커밋 `024d4e4`). (2) 기본 설정에서 PG와 지연 분포(p99, 최대) 비교. (3) simple 질의에서 권한 검사 비용 확인.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -293,7 +304,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 기능 한계(SQL·운영):
 - 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, INTERSECT/EXCEPT, 윈도 함수, LATERAL 없음.
 - information_schema/pg_catalog 없음(psql `\d`, GUI 도구, pg_dump 불가).
-- GRANT(테이블 권한), SASLprep, VALID UNTIL, 접속 수 제한 없음. (pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
+- SASLprep, VALID UNTIL, 접속 수 제한 없음. 권한은 테이블 단위만(컬럼 권한, WITH GRANT OPTION, 역할 멤버십 없음). (테이블 권한 GRANT는 재개 지점 32번, pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
 
 빌드·배포(사용자 지적, 2026-12-16):
 - x86_64만(aarch64 타깃 없음), rpm/deb 패키지 없음, musl 정적 빌드는 동시 조회에서 최대 5배 느림(할당기 교체 후보), 컨테이너 이미지 없음, CI 없음.

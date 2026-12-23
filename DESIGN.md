@@ -4,6 +4,10 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r42 (2026-12-23)
+  - [추가] [테이블 권한] (재개 지점 32번): 테이블 소유자, 시스템 테이블 sys_privilege, GRANT/REVOKE, ALTER TABLE ... OWNER TO, 문장별 권한 검사와 소유자 검사, 뷰 tm_privileges. (사용자 승인)
+  - [수정] [인증과 접속]의 "GRANT/객체 권한은 없다"를 위 항목으로 대체. [카탈로그 조회 뷰]에 tm_privileges와 tm_tables.owner 추가.
+  - [수정] control 파일 버전 3: 이전 데이터 디렉터리는 기동을 거부한다 (initdb 다시).
 - r41 (2026-12-23)
   - [추가] [운영 기능] (재개 지점 30번): pg_terminate_backend, idle_in_transaction_session_timeout, sd_notify, SIGHUP·pg_reload_conf()로 설정과 TLS 파일 reload, 뷰 tm_settings. (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동)
   - [수정] [패키징]의 "Type=simple, reload 없음, sd_notify 없음", [TLS]의 "재적재 없음", [세션 설정]의 고정 목록을 위 항목으로 대체.
@@ -262,7 +266,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 사용자 카탈로그 `sys_user`(rel 1260, PG pg_authid의 OID): oid, usename, usesuper, usecanlogin, passwd(NULL = 비밀번호 없음), usename unique 인덱스(2676). initdb가 부트스트랩 superuser(oid 10, PG와 같음)를 `--username`(기본 $USER, 없으면 `tidemark`)으로 만들고 비밀번호는 `--pwfile`의 첫 줄. 부트스트랩 사용자는 삭제할 수 없다.
   기존 데이터 디렉터리에는 sys_user가 없다: initdb를 다시 한다 (카탈로그 업그레이드 경로 없음).
 - SQL: CREATE ROLE/USER(USER는 LOGIN 포함), ALTER ROLE/USER(PASSWORD, SUPERUSER, LOGIN), DROP ROLE/USER [IF EXISTS]. 역할 관리는 superuser만(42501), 일반 사용자는 자기 비밀번호만 바꿀 수 있다. 현재 사용자 DROP은 거절(PG 문구). tidemark_base_backup()과 pg_switch_wal()은 superuser만.
-  GRANT/객체 권한은 없다: 로그인한 역할은 모든 DML/DDL을 할 수 있다 (비교점: PG는 객체별 ACL). superuser 여부는 캐시 없이 문장의 트랜잭션에서 조회한다.
+  객체 권한은 [테이블 권한](r42). superuser 여부는 문장마다 카탈로그(공유 캐시, r34)에서 조회하므로 ALTER ROLE은 열린 세션의 다음 문장부터 적용된다.
 - 접속 규칙 파일 `<dir>/access.conf`: 한 줄에 `<user|all> <address|all|loopback> <trust|scram-sha-256|reject> [ssl|nossl]`(넷째 열은 r36, [TLS]), 위에서부터 첫 일치, 일치 없음은 FATAL 28000. mtime이 바뀌면 다음 접속 때 다시 읽는다 (reload 신호 없음); 틀린 새 버전은 로그를 남기고 이전 규칙을 유지한다. 기동 시 파일이 없거나 틀리면 기동 오류.
   initdb는 `all loopback trust`, `all all scram-sha-256`을 쓰고, `initdb --auth scram-sha-256`(--pwfile 필요)이면 loopback도 scram이다. 베이스 백업은 access.conf도 복사한다. reader는 writer와 같은 디렉터리의 규칙을 쓴다.
 - 접속 처리: trust에서는 사용자가 있고 LOGIN이어야 한다 (28000 `role "x" does not exist` / `role "x" is not permitted to log in`). scram에서 없는 사용자나 비밀번호 없는 사용자는 mock 교환(프로세스별 비밀에서 만든 salt)을 거쳐 틀린 비밀번호와 같은 28P01 `password authentication failed for user "x"`로 끝난다 (사용자 이름이 드러나지 않음). 이유는 서버 로그에만 남긴다. is_superuser와 session_authorization은 실제 역할을 보고한다.
@@ -471,8 +475,21 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - SAVEPOINT x: 명시적 블록 밖(묵시적 트랜잭션 포함)이면 25P01 "SAVEPOINT can only be used in transaction blocks". 같은 이름은 새 것이 가린다.
   - RELEASE [SAVEPOINT] x, ROLLBACK TO [SAVEPOINT] x: 블록 밖이면 25P01 ("RELEASE SAVEPOINT can only be used in transaction blocks", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"), 없는 이름은 3B001 savepoint "x" does not exist. ROLLBACK TO는 savepoint를 남기고 실패 상태를 해제한다. FailedInBlock에서 RELEASE는 25P02.
 
+[테이블 권한] (r42; PG의 ACL, Oracle의 객체 권한과 비교)
+- 저장: `sys_class.relowner`(역할 oid; 인덱스는 0이고 테이블 소유자를 따른다)와 시스템 테이블 `sys_privilege`(rel 9100: relid, grantee, privileges; (relid, grantee) unique 인덱스 9101). 테이블과 받은 역할마다 한 행이고 grantee 0은 PUBLIC, privileges는 PG의 ACL 글자(r a w d x).
+  근거: 배열 타입이 없고, 역할별 검색(DROP ROLE)이 쉽다. Oracle OBJAUTH$와 비슷하다. PG는 pg_class.relacl 배열에 넣어 조회가 한 번 적다.
+- 규칙: superuser는 모든 것을, 소유자는 자기 테이블의 모든 것을 할 수 있고 행으로 저장하지 않는다(소유자에게서 REVOKE하면 WARNING만). 나머지는 자기 또는 PUBLIC이 받은 권한이 있어야 한다. 역할이 삭제된 세션에는 PUBLIC의 권한만 남는다.
+- `GRANT|REVOKE {SELECT|INSERT|UPDATE|DELETE|REFERENCES [, ...] | ALL [PRIVILEGES]} ON {[TABLE] t [, ...] | ALL TABLES IN SCHEMA public} TO|FROM {역할 | PUBLIC | CURRENT_USER} [, ...]`: 소유자와 superuser만. 컬럼 권한, WITH GRANT OPTION, 역할 멤버십, TRUNCATE·TRIGGER 권한은 0A000. 역할 이름 public은 예약(42939). 시스템 테이블에는 GRANT할 수 없다.
+- `ALTER TABLE [IF EXISTS] t OWNER TO 역할`: 다른 역할에 넘기는 것은 superuser만(PG는 새 역할의 멤버). 새 소유자가 받아 둔 권한 행은 지운다.
+- 검사는 바인딩할 때 테이블 lock을 잡은 뒤 한다(42501 `permission denied for table t`). GRANT/REVOKE와 역할 변경은 카탈로그 세대를 올리므로 캐시된 prepared 계획도 다시 바인딩되며 검사된다: 실행마다 드는 비용이 없다. PG는 실행기 시작 때마다 검사한다.
+  - SELECT와 COPY TO는 읽는 모든 테이블(서브쿼리, CTE 포함)에 SELECT, INSERT와 COPY FROM은 INSERT, UPDATE/DELETE는 그 권한에 더해 대상 테이블의 컬럼을 읽으면(WHERE, SET의 오른쪽) SELECT가 필요하다(PG와 같음). EXPLAIN도 같다. FK 생성은 부모 테이블의 REFERENCES가 필요하고, FK 검사 자체는 사용자 권한을 보지 않는다.
+  - DROP TABLE, CREATE/DROP INDEX, ALTER ... OWNER는 소유자만(42501 `must be owner of table t`): lock 전에 한 번, lock을 잡은 뒤 다시 검사한다. VACUUM은 남의 테이블을 WARNING과 함께 건너뛴다(PG와 같음).
+  - 시스템 테이블(sys_user 제외)과 뷰, SHOW TABLES/DESCRIBE는 누구나 읽는다. CREATE TABLE은 모든 사용자가 할 수 있다(스키마가 없다; PG 15+는 public 스키마 CREATE를 기본으로 막음).
+- DROP ROLE은 소유한 테이블이나 받은 권한이 있으면 2BP01로 거절하고 대상을 메시지에 적는다(다섯 개까지). 먼저 OWNER TO와 `REVOKE ALL ON ALL TABLES IN SCHEMA public`을 한다(DROP OWNED, REASSIGN OWNED 없음).
+- 역할 lock(LockTag::Role, pg_locks의 locktype과 대기 이벤트 `role`): 테이블 생성과 소유자 변경은 AccessShare, GRANT/REVOKE는 ShareRowExclusive(같은 행을 동시에 고치지 않음), DROP ROLE은 AccessExclusive. 기다린 뒤에는 최신 스냅샷으로 다시 확인해 없는 역할을 가리키는 행이 남지 않는다.
+
 [카탈로그 조회 뷰] (r34, 26단계)
-- 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password).
+- 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes, owner(r42)), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password), tm_privileges(table_name, grantee, privilege; r42).
   sys_*는 저장 구조, tm_*는 사용자 인터페이스다 (Oracle의 obj$/col$ 대 DBA_/USER_ 뷰, PG의 pg_class + information_schema, MySQL의 information_schema). sys_tables 같은 이름은 sys_constraint/sys_index와 한 글자 차이라 피했다.
 - tm_users는 모두 읽을 수 있고 verifier가 없다 (sys_user는 superuser만; PG의 pg_roles 대 pg_authid).
 - 뷰는 문장의 MVCC 스냅샷으로 읽어 자기 트랜잭션의 미커밋 DDL이 보인다 (PG와 같음). size_bytes는 파일의 블록 수 × 8192 (읽지 못하면 NULL; 빈 공간은 계산하지 않음).

@@ -80,7 +80,8 @@ pub enum CastMode {
     Assignment,
 }
 
-/// Built-in scalar functions.
+/// Built-in scalar functions; those after `Upper` are evaluated in
+/// [`super::funcs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Func {
     Abs,
@@ -95,6 +96,45 @@ pub enum Func {
     Length,
     Lower,
     Upper,
+    /// The largest (smallest) argument that is not NULL.
+    Greatest,
+    Least,
+    /// The arguments' text forms joined, NULLs skipped.
+    Concat,
+    /// The same with the first argument between them.
+    ConcatWs,
+    Replace,
+    Left,
+    Right,
+    Substring,
+    Strpos,
+    Btrim,
+    Ltrim,
+    Rtrim,
+    Lpad,
+    Rpad,
+    Repeat,
+    Reverse,
+    SplitPart,
+    Initcap,
+    StartsWith,
+    Ascii,
+    Chr,
+    OctetLength,
+    Floor,
+    Ceil,
+    Sign,
+    Mod,
+    Sqrt,
+    Power,
+    Exp,
+    Ln,
+    Log10,
+    DateTrunc,
+    /// date_part(): float8.
+    DatePart,
+    /// extract(): numeric.
+    Extract,
 }
 
 /// A bound expression evaluated against one input row.
@@ -267,7 +307,7 @@ pub fn compare_nulls_last(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn float_result(r: f64, a: f64, b: f64, zero_ok: bool) -> Result<Value> {
+pub(super) fn float_result(r: f64, a: f64, b: f64, zero_ok: bool) -> Result<Value> {
     if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
         return Err(SqlError::new(
             code::NUMERIC_VALUE_OUT_OF_RANGE,
@@ -283,7 +323,7 @@ fn float_result(r: f64, a: f64, b: f64, zero_ok: bool) -> Result<Value> {
     Ok(Value::Float8(r))
 }
 
-fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+pub(super) fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     Ok(match (a, b) {
         (Value::Int4(x), Value::Int4(y)) => Value::Int4(
             match op {
@@ -625,7 +665,7 @@ impl Expr {
                     .iter()
                     .map(|a| a.eval(row))
                     .collect::<Result<Vec<_>>>()?;
-                if vals.iter().any(Value::is_null) {
+                if func.strict() && vals.iter().any(Value::is_null) {
                     return Ok(Value::Null);
                 }
                 match (func, vals.as_slice()) {
@@ -650,7 +690,7 @@ impl Expr {
                     (Func::Length, [Value::Text(s)]) => Value::Int4(s.chars().count() as i32),
                     (Func::Lower, [Value::Text(s)]) => Value::Text(s.to_ascii_lowercase()),
                     (Func::Upper, [Value::Text(s)]) => Value::Text(s.to_ascii_uppercase()),
-                    _ => return Err(SqlError::internal("bad function arguments")),
+                    _ => super::funcs::call(*func, &vals)?,
                 }
             }
         })

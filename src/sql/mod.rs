@@ -13,6 +13,7 @@ pub mod binder;
 pub mod copy;
 pub mod exec;
 pub mod explain;
+pub mod funcs;
 pub mod params;
 pub mod plan;
 pub mod planner;
@@ -28,6 +29,8 @@ mod access_tests;
 mod copy_tests;
 #[cfg(test)]
 mod explain_tests;
+#[cfg(test)]
+mod func_tests;
 #[cfg(test)]
 mod hot_tests;
 #[cfg(test)]

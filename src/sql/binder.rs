@@ -3668,6 +3668,61 @@ impl<'a> Binder<'a> {
                 clause,
             )?,
             E::Function(f) => self.bind_function(f, scope, clause)?,
+            E::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                special: _,
+                shorthand: _,
+            } => {
+                let mut args = vec![self.bind_expr(expr, scope, clause)?];
+                match substring_from {
+                    Some(f) => args.push(self.bind_expr(f, scope, clause)?),
+                    None => args.push(BExpr::known(Expr::Const(Value::Int4(1)), DataType::Int4)),
+                }
+                if let Some(n) = substring_for {
+                    args.push(self.bind_expr(n, scope, clause)?);
+                }
+                builtin("substring", args)?
+            }
+            E::Trim {
+                trim_where,
+                trim_what,
+                expr,
+                trim_characters,
+            } => {
+                let mut args = vec![self.bind_expr(expr, scope, clause)?];
+                match (trim_what, trim_characters.as_deref()) {
+                    (None, None) => {}
+                    (Some(c), None) => args.push(self.bind_expr(c, scope, clause)?),
+                    // trim(s, chars)
+                    (None, Some([c])) => args.push(self.bind_expr(c, scope, clause)?),
+                    _ => return Err(SqlError::unsupported(format!("expression {e}"))),
+                }
+                builtin(trim_name(trim_where.as_ref()), args)?
+            }
+            E::Position { expr, r#in } => {
+                let sub = self.bind_expr(expr, scope, clause)?;
+                let s = self.bind_expr(r#in, scope, clause)?;
+                builtin("strpos", vec![s, sub])?
+            }
+            E::Floor {
+                expr,
+                field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime),
+            } => builtin("floor", vec![self.bind_expr(expr, scope, clause)?])?,
+            E::Ceil {
+                expr,
+                field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime),
+            } => builtin("ceil", vec![self.bind_expr(expr, scope, clause)?])?,
+            E::Extract { field, expr, .. } => {
+                let field = BExpr {
+                    expr: Expr::Const(Value::Text(
+                        field.to_string().trim_matches('\'').to_ascii_lowercase(),
+                    )),
+                    ty: Ty::Unknown,
+                };
+                builtin("extract", vec![field, self.bind_expr(expr, scope, clause)?])?
+            }
             E::In { .. } => return Err(SqlError::unsupported(format!("expression {e}"))),
             other => return Err(SqlError::unsupported(format!("expression {other}"))),
         })
@@ -3914,7 +3969,23 @@ impl<'a> Binder<'a> {
                     ty,
                 )
             }
-            _ => return Err(no_func(&args)),
+            ("greatest" | "least", n) if n > 0 => {
+                let (func, what) = match name.as_str() {
+                    "greatest" => (Func::Greatest, "GREATEST"),
+                    _ => (Func::Least, "LEAST"),
+                };
+                let tys: Vec<&Ty> = args.iter().map(|a| &a.ty).collect();
+                let ty = known(&common_type(&tys, what)?)?;
+                let args = args
+                    .into_iter()
+                    .map(|a| coerce(a, ty, Coercion::Implicit))
+                    .collect::<Result<Vec<_>>>()?;
+                BExpr::known(Expr::Func { func, args }, ty)
+            }
+            // Any types: each argument's own text form is used.
+            ("concat", n) if n > 0 => concat(Func::Concat, args)?,
+            ("concat_ws", n) if n > 1 => concat(Func::ConcatWs, args)?,
+            _ => builtin(&name, args)?,
         })
     }
 
@@ -4191,6 +4262,72 @@ fn merge_scopes(mut a: Scope, b: Scope) -> Result<Scope> {
     Ok(a)
 }
 
+/// The function trim() stands for.
+fn trim_name(w: Option<&ast::TrimWhereField>) -> &'static str {
+    match w {
+        None | Some(ast::TrimWhereField::Both) => "btrim",
+        Some(ast::TrimWhereField::Leading) => "ltrim",
+        Some(ast::TrimWhereField::Trailing) => "rtrim",
+    }
+}
+
+/// A call of concat() or concat_ws(), whose separator is text.
+fn concat(func: Func, args: Vec<BExpr>) -> Result<BExpr> {
+    let args = args
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| match a.ty {
+            Ty::Known(t) if is_text(t) || i > 0 || func == Func::Concat => Ok(a.expr),
+            Ty::Known(t) => Err(err(
+                code::UNDEFINED_FUNCTION,
+                format!("function concat_ws({t}, ...) does not exist"),
+            )),
+            Ty::Unknown => coerce(a, DataType::Text, Coercion::Implicit),
+        })
+        .collect::<Result<_>>()?;
+    Ok(BExpr::known(Expr::Func { func, args }, DataType::Text))
+}
+
+/// A call of a function with a fixed signature ([`super::funcs`]).
+fn builtin(name: &str, args: Vec<BExpr>) -> Result<BExpr> {
+    let tys: Vec<Option<DataType>> = args
+        .iter()
+        .map(|a| match a.ty {
+            Ty::Known(t) => Some(t),
+            Ty::Unknown => None,
+        })
+        .collect();
+    let Some(sig) = super::funcs::resolve(name, &tys) else {
+        let tys: Vec<String> = args.iter().map(|a| a.ty.name()).collect();
+        return Err(err(
+            code::UNDEFINED_FUNCTION,
+            format!("function {name}({}) does not exist", tys.join(", ")),
+        ));
+    };
+    // PostgreSQL has numeric versions of these, with exact results.
+    if matches!(
+        sig.func,
+        Func::Sqrt | Func::Power | Func::Exp | Func::Ln | Func::Log10
+    ) && tys.iter().any(|t| matches!(t, Some(DataType::Numeric(_))))
+    {
+        return Err(SqlError::unsupported(format!(
+            "{name}(numeric) (cast the argument to double precision)"
+        )));
+    }
+    let args = args
+        .into_iter()
+        .zip(sig.args)
+        .map(|(a, t)| coerce(a, *t, Coercion::Implicit))
+        .collect::<Result<_>>()?;
+    Ok(BExpr::known(
+        Expr::Func {
+            func: sig.func,
+            args,
+        },
+        sig.ret,
+    ))
+}
+
 /// The name PostgreSQL gives an unaliased output column (FigureColname).
 fn column_name(e: &ast::Expr) -> String {
     use ast::Expr as E;
@@ -4218,6 +4355,12 @@ fn column_name(e: &ast::Expr) -> String {
             .unwrap_or("?column?")
             .to_owned(),
         E::Case { .. } => "case".to_owned(),
+        E::Substring { .. } => "substring".to_owned(),
+        E::Position { .. } => "position".to_owned(),
+        E::Trim { trim_where, .. } => trim_name(trim_where.as_ref()).to_owned(),
+        E::Floor { .. } => "floor".to_owned(),
+        E::Ceil { .. } => "ceil".to_owned(),
+        E::Extract { .. } => "extract".to_owned(),
         _ => "?column?".to_owned(),
     }
 }

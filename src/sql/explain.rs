@@ -19,7 +19,7 @@ use std::time::Duration;
 use super::binder::Bound;
 use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
-use super::expr::{Expr, Func, SubKind, SubPlan, SubResult};
+use super::expr::{Expr, SubKind, SubPlan, SubResult};
 use super::plan::{AggCall, AggFunc, JoinKind, Plan};
 use super::planner;
 use crate::types::Value;
@@ -609,16 +609,8 @@ fn expr(e: &Expr, l: &[String]) -> String {
             format!("COALESCE({})", items.join(", "))
         }
         Expr::Func { func, args } => {
-            let name = match func {
-                Func::Abs => "abs",
-                Func::RoundFloat | Func::Round => "round",
-                Func::TruncFloat | Func::Trunc => "trunc",
-                Func::Length => "length",
-                Func::Lower => "lower",
-                Func::Upper => "upper",
-            };
             let items: Vec<String> = args.iter().map(x).collect();
-            format!("{name}({})", items.join(", "))
+            format!("{}({})", func.name(), items.join(", "))
         }
         Expr::SubPlan(sp) => {
             let n = format!("{} {}", sub_label(sp), init_plan_number(sp));

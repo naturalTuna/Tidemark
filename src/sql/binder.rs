@@ -34,6 +34,7 @@ pub enum Bound {
     Query {
         plan: Plan,
         columns: Vec<OutCol>,
+        signals: Vec<Signal>,
     },
     /// `source` yields complete rows of `table` (already coerced).
     Insert {
@@ -61,6 +62,17 @@ pub enum Bound {
         analyze: bool,
         columns: Vec<OutCol>,
     },
+}
+
+/// A `pg_cancel_backend(pid)` or `pg_terminate_backend(pid)` item of a
+/// statement's select list: the plan computes the pid in output column
+/// `column`, and once all rows are there the session signals each one and
+/// puts the answer in its place. So ORDER BY and LIMIT decide who is
+/// signalled, and a query that fails signals nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signal {
+    pub column: usize,
+    pub terminate: bool,
 }
 
 /// Statements that need no binding against the catalog.
@@ -1043,9 +1055,8 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
                         column: select.unwrap_or(name),
                     }))
                 }
-                _ => Err(SqlError::unsupported(format!(
-                    "{name}() with an argument other than an integer literal"
-                ))),
+                // Bound as a query (Binder::signal_item).
+                _ => Ok(None),
             },
             Some([_]) => Err(SqlError::unsupported(format!("{name}() in FROM"))),
             _ => Err(no_func(&name)),
@@ -1114,6 +1125,26 @@ fn from_columns(items: &[ast::SelectItem], all: &[&str]) -> Result<Vec<(usize, S
         }
     }
     Ok(out)
+}
+
+/// `pg_cancel_backend(arg)` / `pg_terminate_backend(arg)`: whether it
+/// terminates, and `arg`.
+fn signal_call(e: &ast::Expr) -> Option<(bool, &ast::Expr)> {
+    let ast::Expr::Function(f) = e else {
+        return None;
+    };
+    let terminate = match object_name(&f.name).ok()?.as_str() {
+        "pg_cancel_backend" => false,
+        "pg_terminate_backend" => true,
+        _ => return None,
+    };
+    if f.filter.is_some() || f.over.is_some() || !f.within_group.is_empty() {
+        return None;
+    }
+    match function_args(&f.args)? {
+        [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(a))] => Some((terminate, a)),
+        _ => None,
+    }
 }
 
 fn function_args(a: &ast::FunctionArguments) -> Option<&[ast::FunctionArg]> {
@@ -1189,6 +1220,7 @@ fn constant_query(columns: &[(&str, DataType)], rows: Vec<Vec<Value>>) -> Bound 
                 .collect(),
             width: columns.len(),
         },
+        signals: Vec::new(),
         columns: columns
             .iter()
             .map(|&(name, ty)| OutCol {
@@ -1463,6 +1495,17 @@ struct Item {
     name: String,
     /// The AST, for GROUP BY ordinal/alias references.
     ast: Option<ast::Expr>,
+    /// A signalling function: `expr` is its pid argument (see [`Signal`]).
+    signal: bool,
+}
+
+/// A signalling function where its answer would be needed before the
+/// query's rows are complete.
+fn signal_place() -> SqlError {
+    SqlError::unsupported(
+        "pg_cancel_backend() or pg_terminate_backend() other than as an item of the \
+         statement's select list",
+    )
 }
 
 pub struct Binder<'a> {
@@ -1486,6 +1529,10 @@ pub struct Binder<'a> {
     outer: Vec<OuterQuery>,
     /// Work tables numbered so far (recursive CTEs).
     work_tables: usize,
+    /// The next query bound is the statement itself: its select list may
+    /// signal sessions.
+    top: bool,
+    signals: Vec<Signal>,
 }
 
 /// A query enclosing a subquery being bound.
@@ -1662,6 +1709,8 @@ impl<'a> Binder<'a> {
             ctes: Vec::new(),
             outer: Vec::new(),
             work_tables: 0,
+            top: false,
+            signals: Vec::new(),
         }
     }
 
@@ -1688,8 +1737,13 @@ impl<'a> Binder<'a> {
         use ast::Statement as S;
         match stmt {
             S::Query(q) => {
+                self.top = true;
                 let (plan, columns) = self.bind_query(q)?;
-                Ok(Bound::Query { plan, columns })
+                Ok(Bound::Query {
+                    plan,
+                    columns,
+                    signals: std::mem::take(&mut self.signals),
+                })
             }
             S::Insert(i) => self.bind_insert(i),
             S::Update(u) => self.bind_update(u),
@@ -1709,6 +1763,13 @@ impl<'a> Binder<'a> {
             ) =>
             {
                 let inner = Box::new(self.bind(statement)?);
+                if *analyze
+                    && matches!(&*inner, Bound::Query { signals, .. } if !signals.is_empty())
+                {
+                    return Err(SqlError::unsupported(
+                        "EXPLAIN ANALYZE of a query that signals sessions",
+                    ));
+                }
                 Ok(Bound::Explain {
                     inner,
                     analyze: *analyze,
@@ -2161,7 +2222,7 @@ impl<'a> Binder<'a> {
     /// Binds one side of a set operation (no ORDER BY of its own).
     fn bind_set_expr(&mut self, e: &ast::SetExpr) -> Result<(Plan, Vec<OutCol>)> {
         match e {
-            ast::SetExpr::Select(s) => self.bind_select(s, &[]),
+            ast::SetExpr::Select(s) => self.bind_select(s, &[], false),
             ast::SetExpr::Values(v) => self.bind_values(v),
             ast::SetExpr::Query(q) => self.bind_query(q),
             ast::SetExpr::SetOperation {
@@ -2271,6 +2332,8 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_query_body(&mut self, q: &ast::Query) -> Result<(Plan, Vec<OutCol>)> {
+        // Only for this query's own select list, not for its CTEs.
+        let top = std::mem::take(&mut self.top);
         if q.fetch.is_some()
             || !q.locks.is_empty()
             || q.for_clause.is_some()
@@ -2291,7 +2354,7 @@ impl<'a> Binder<'a> {
         };
         let (limit, offset) = self.bind_limit(q.limit_clause.as_ref())?;
         let (mut plan, columns) = match q.body.as_ref() {
-            ast::SetExpr::Select(s) => self.bind_select(s, order)?,
+            ast::SetExpr::Select(s) => self.bind_select(s, order, top)?,
             ast::SetExpr::Values(v) => {
                 if !order.is_empty() {
                     return Err(SqlError::unsupported("ORDER BY on VALUES"));
@@ -2387,24 +2450,47 @@ impl<'a> Binder<'a> {
         Ok((Plan::Values { rows: out, width }, columns))
     }
 
-    fn expand_items(&mut self, s: &ast::Select, scope: &Scope) -> Result<Vec<Item>> {
+    fn expand_items(&mut self, s: &ast::Select, scope: &Scope, top: bool) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         let col_item = |i: usize, c: &ScopeCol| Item {
             expr: BExpr::known(Expr::Column(i), c.ty),
             name: c.name.clone(),
             ast: None,
+            signal: false,
         };
         for p in &s.projection {
+            if top {
+                let (e, name) = match p {
+                    ast::SelectItem::UnnamedExpr(e) => (Some(e), column_name(e)),
+                    ast::SelectItem::ExprWithAlias { expr, alias } => (Some(expr), ident(alias)),
+                    _ => (None, String::new()),
+                };
+                if let Some((terminate, arg)) = e.and_then(signal_call) {
+                    self.signals.push(Signal {
+                        column: items.len(),
+                        terminate,
+                    });
+                    items.push(Item {
+                        expr: self.bind_pid(arg, scope)?,
+                        name,
+                        ast: None,
+                        signal: true,
+                    });
+                    continue;
+                }
+            }
             match p {
                 ast::SelectItem::UnnamedExpr(e) => items.push(Item {
                     expr: self.bind_expr(e, scope, Clause::Select)?,
                     name: column_name(e),
                     ast: Some(e.clone()),
+                    signal: false,
                 }),
                 ast::SelectItem::ExprWithAlias { expr, alias } => items.push(Item {
                     expr: self.bind_expr(expr, scope, Clause::Select)?,
                     name: ident(alias),
                     ast: Some(expr.clone()),
+                    signal: false,
                 }),
                 ast::SelectItem::Wildcard(o) if wildcard_plain(o) => {
                     if scope.cols.is_empty() {
@@ -2442,10 +2528,32 @@ impl<'a> Binder<'a> {
         Ok(items)
     }
 
+    /// The argument of a signalling function, as bigint.
+    fn bind_pid(&mut self, arg: &ast::Expr, scope: &Scope) -> Result<BExpr> {
+        let b = self.bind_expr(arg, scope, Clause::Select)?;
+        if !matches!(
+            b.ty,
+            Ty::Unknown | Ty::Known(DataType::Int4 | DataType::Int8)
+        ) {
+            return Err(err(
+                code::UNDEFINED_FUNCTION,
+                format!(
+                    "pg_cancel_backend() and pg_terminate_backend() take an integer, not {}",
+                    b.ty.name()
+                ),
+            ));
+        }
+        Ok(BExpr::known(
+            coerce(b, DataType::Int8, Coercion::Implicit)?,
+            DataType::Int8,
+        ))
+    }
+
     fn bind_select(
         &mut self,
         s: &ast::Select,
         order: &[ast::OrderByExpr],
+        top: bool,
     ) -> Result<(Plan, Vec<OutCol>)> {
         if s.top.is_some()
             || s.into.is_some()
@@ -2475,7 +2583,12 @@ impl<'a> Binder<'a> {
         }
 
         self.aggs.clear();
-        let items = self.expand_items(s, &scope)?;
+        let items = self.expand_items(s, &scope, top)?;
+        if distinct && items.iter().any(|it| it.signal) {
+            return Err(SqlError::unsupported(
+                "SELECT DISTINCT with a function that signals sessions",
+            ));
+        }
 
         // GROUP BY: input columns first, then output names and ordinals.
         let group_asts: &[ast::Expr] = match &s.group_by {
@@ -2485,6 +2598,7 @@ impl<'a> Binder<'a> {
         let mut groups: Vec<Expr> = Vec::new();
         for g in group_asts {
             let e = match self.output_ref(g, &items, &scope)? {
+                Some(i) if items[i].signal => return Err(signal_place()),
                 Some(i) => {
                     let ast = items[i].ast.clone().ok_or_else(|| {
                         SqlError::internal("GROUP BY reference to a wildcard column")
@@ -2525,6 +2639,7 @@ impl<'a> Binder<'a> {
             };
             let nulls_first = o.options.nulls_first.unwrap_or(desc);
             let key = match self.order_ref(&o.expr, &items)? {
+                Some(i) if items[i].signal => return Err(signal_place()),
                 Some(i) => Key::Out(i),
                 None => {
                     let b = self.bind_expr(&o.expr, &scope, Clause::Select)?;
@@ -2556,7 +2671,7 @@ impl<'a> Binder<'a> {
             exprs.push(e);
             columns.push(OutCol {
                 name: it.name.clone(),
-                ty,
+                ty: if it.signal { DataType::Bool } else { ty },
             });
         }
         let visible = exprs.len();
@@ -3579,6 +3694,9 @@ impl<'a> Binder<'a> {
         }
         if f.filter.is_some() || f.over.is_some() || !f.within_group.is_empty() {
             return Err(SqlError::unsupported(format!("function call {f}")));
+        }
+        if name == "pg_cancel_backend" || name == "pg_terminate_backend" {
+            return Err(signal_place());
         }
         let ast::FunctionArguments::List(list) = &f.args else {
             return Err(SqlError::unsupported(format!("function call {f}")));

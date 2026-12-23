@@ -1884,7 +1884,7 @@ fn pg_cancel_backend_function() {
     assert_eq!(q(&mut bob, "SELECT 1"), rows(&[&["1"]]), "idle: no effect");
     assert_eq!(
         fails(&mut admin, "SELECT pg_cancel_backend(1.5)").code,
-        code::FEATURE_NOT_SUPPORTED
+        code::UNDEFINED_FUNCTION
     );
 
     // A running statement.
@@ -1900,6 +1900,101 @@ fn pg_cancel_backend_function() {
         std::thread::sleep(Duration::from_millis(10));
     }
     t.join().unwrap();
+}
+
+/// The pids come from a query: ORDER BY and LIMIT decide who is
+/// signalled, and nothing is before all rows are computed.
+#[test]
+fn signals_from_a_query() {
+    let db = db();
+    let mut admin = db.session();
+    ok(&mut admin, "CREATE USER bob; CREATE USER carol");
+    let user = |name: &str| {
+        let mut s = db.session();
+        s.set_identity(name, "tidemark");
+        s
+    };
+    let (b1, b2, mut carol) = (user("bob"), user("bob"), user("carol"));
+    let ended = |s: &Session| s.interrupt().is_terminated();
+
+    // Another user's sessions: refused.
+    assert_eq!(
+        fails(
+            &mut carol,
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'bob'"
+        )
+        .code,
+        code::INSUFFICIENT_PRIVILEGE
+    );
+    // A row that fails: nobody is signalled.
+    assert_eq!(
+        fails(
+            &mut admin,
+            "SELECT pg_terminate_backend(pid), 1 / (pid - pid) FROM pg_stat_activity \
+             WHERE usename = 'bob'"
+        )
+        .code,
+        code::DIVISION_BY_ZERO
+    );
+    // EXPLAIN runs nothing; ANALYZE would.
+    ok(
+        &mut admin,
+        "EXPLAIN SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'bob'",
+    );
+    for sql in [
+        "EXPLAIN ANALYZE SELECT pg_terminate_backend(pid) FROM pg_stat_activity",
+        "SELECT DISTINCT pg_terminate_backend(pid) FROM pg_stat_activity",
+        "SELECT pg_terminate_backend(pid) AS t FROM pg_stat_activity ORDER BY t",
+        "SELECT pid FROM pg_stat_activity WHERE pg_terminate_backend(pid)",
+        "SELECT * FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity) s",
+        "SELECT NOT pg_terminate_backend(pid) FROM pg_stat_activity",
+    ] {
+        assert_eq!(
+            fails(&mut admin, sql).code,
+            code::FEATURE_NOT_SUPPORTED,
+            "{sql}"
+        );
+    }
+    assert!(!ended(&b1) && !ended(&b2));
+
+    // One of the two, by ORDER BY and LIMIT, with its answer in place.
+    let first = b1.pid().to_string();
+    assert_eq!(
+        q(
+            &mut admin,
+            "SELECT usename, pg_terminate_backend(pid) AS t, pid FROM pg_stat_activity \
+             WHERE usename = 'bob' ORDER BY pid LIMIT 1"
+        ),
+        rows(&[&["bob", "t", &first]])
+    );
+    assert!(ended(&b1) && !ended(&b2));
+    drop(b1);
+
+    // Everybody else, one's own session kept; no pid gives NULL and an
+    // unknown one a warning.
+    assert_eq!(
+        q(
+            &mut admin,
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE pid <> pg_backend_pid()"
+        ),
+        rows(&[&["t"], &["t"]])
+    );
+    assert!(ended(&b2) && ended(&carol) && !ended(&admin));
+    let r = admin
+        .execute("SELECT pg_cancel_backend(n) FROM (VALUES (NULL::int), (99999)) v(n)")
+        .unwrap();
+    assert_eq!(
+        r[0].rows,
+        [
+            [crate::types::Value::Null],
+            [crate::types::Value::Bool(false)]
+        ]
+    );
+    assert_eq!(
+        r[0].notices,
+        ["WARNING: PID 99999 is not a PostgreSQL backend process"]
+    );
 }
 
 #[test]

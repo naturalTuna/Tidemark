@@ -23,8 +23,8 @@ use sqlparser::tokenizer::Token;
 
 use super::activity::{Activity, BackendState};
 use super::binder::{
-    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Rules, Utility,
-    classify, parse_expr,
+    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Rules, Signal,
+    Utility, classify, parse_expr,
 };
 use super::copy;
 use super::datum::{format_value, parse_value};
@@ -1534,42 +1534,89 @@ impl Session {
     /// With `terminate`, pg_terminate_backend(pid): the same rules, and
     /// the session ends, idle or not.
     fn signal_backend(&self, pid: i64, terminate: bool, column: String) -> Result<QueryResult> {
-        let target = u32::try_from(pid)
-            .ok()
-            .and_then(|p| Some((p, self.db.activity.user_of(p)?)));
-        let done = match target {
-            None => {
-                return Ok(bool_result(column, false).with_notice(format!(
-                    "WARNING: PID {pid} is not a PostgreSQL backend process"
-                )));
-            }
-            Some((p, user)) => {
-                if user != self.user {
-                    let mut t = self.begin(None);
-                    t.statement_snapshot();
-                    let su = self.is_superuser(&mut t);
-                    t.abort()?;
-                    if !su? {
-                        return Err(SqlError::new(
-                            code::INSUFFICIENT_PRIVILEGE,
-                            if terminate {
-                                "permission denied to terminate process"
-                            } else {
-                                "permission denied to cancel query"
-                            },
-                        ));
+        let (done, notice) = self.signal(pid, terminate, &mut || {
+            let mut t = self.begin(None);
+            t.statement_snapshot();
+            let su = self.is_superuser(&mut t);
+            t.abort()?;
+            su
+        })?;
+        let r = bool_result(column, done);
+        Ok(match notice {
+            Some(n) => r.with_notice(n),
+            None => r,
+        })
+    }
+
+    /// The signals of a query's select list (see [`Signal`]): replaces
+    /// the pids in `rows` by the answers and returns the warnings.
+    fn signal_rows(
+        &self,
+        txn: &mut Transaction,
+        signals: &[Signal],
+        rows: &mut [Vec<Value>],
+    ) -> Result<Vec<String>> {
+        let mut notices = Vec::new();
+        if signals.is_empty() {
+            return Ok(notices);
+        }
+        for row in rows {
+            for s in signals {
+                let v = row
+                    .get_mut(s.column)
+                    .ok_or_else(|| SqlError::internal("no pid column"))?;
+                *v = match v {
+                    Value::Null => Value::Null,
+                    Value::Int8(pid) => {
+                        let (done, notice) =
+                            self.signal(*pid, s.terminate, &mut || self.is_superuser(txn))?;
+                        notices.extend(notice);
+                        Value::Bool(done)
                     }
-                }
-                if terminate {
-                    // False if it ended meanwhile.
-                    self.db.terminate_backend(p)
-                } else {
-                    self.db.cancel_backend(p);
-                    true
-                }
+                    _ => return Err(SqlError::internal("pid type")),
+                };
             }
+        }
+        Ok(notices)
+    }
+
+    /// Cancels or terminates session `pid`: the answer, and a warning if
+    /// there is no such session.
+    fn signal(
+        &self,
+        pid: i64,
+        terminate: bool,
+        superuser: &mut dyn FnMut() -> Result<bool>,
+    ) -> Result<(bool, Option<String>)> {
+        let Some((p, user)) = u32::try_from(pid)
+            .ok()
+            .and_then(|p| Some((p, self.db.activity.user_of(p)?)))
+        else {
+            return Ok((
+                false,
+                Some(format!(
+                    "WARNING: PID {pid} is not a PostgreSQL backend process"
+                )),
+            ));
         };
-        Ok(bool_result(column, done))
+        if user != self.user && !superuser()? {
+            return Err(SqlError::new(
+                code::INSUFFICIENT_PRIVILEGE,
+                if terminate {
+                    "permission denied to terminate process"
+                } else {
+                    "permission denied to cancel query"
+                },
+            ));
+        }
+        let done = if terminate {
+            // False if it ended meanwhile.
+            self.db.terminate_backend(p)
+        } else {
+            self.db.cancel_backend(p);
+            true
+        };
+        Ok((done, None))
     }
 
     /// pg_reload_conf(): asks the server to read its configuration files
@@ -2424,12 +2471,17 @@ impl Session {
         let mut bound = bound;
         let outcome = self.run_optimized(txn, &mut bound, None)?;
         Ok(match (bound, outcome) {
-            (Bound::Query { columns, .. }, Outcome::Rows(rows)) => QueryResult {
+            (
+                Bound::Query {
+                    columns, signals, ..
+                },
+                Outcome::Rows(mut rows),
+            ) => QueryResult {
                 copy_out: None,
+                notices: self.signal_rows(txn, &signals, &mut rows)?,
                 tag: format!("SELECT {}", rows.len()),
                 columns,
                 rows,
-                notices: Vec::new(),
                 reports: Vec::new(),
             },
             (Bound::Insert { .. }, Outcome::Count(n)) => QueryResult::tag(format!("INSERT 0 {n}")),
@@ -2504,9 +2556,14 @@ impl Session {
     /// `bound` with its plan optimized as executing it would.
     fn optimize_bound(&self, txn: &mut Transaction, bound: Bound) -> Result<Bound> {
         Ok(match bound {
-            Bound::Query { plan, columns } => Bound::Query {
+            Bound::Query {
+                plan,
+                columns,
+                signals,
+            } => Bound::Query {
                 plan: self.optimize(txn, plan)?,
                 columns,
+                signals,
             },
             Bound::Insert {
                 table,

@@ -764,7 +764,12 @@ mod tests {
             insert(e, 150);
             e.checkpoint().unwrap();
         }
-        assert!(segments(mem).first() > Some(&0), "{:?}", segments(mem));
+        // The writer's sender lets go of the reader's WAL a moment after
+        // the reader has stopped counting.
+        wait_until("a checkpoint to remove the WAL", || {
+            e.checkpoint().unwrap();
+            segments(mem).first() > Some(&0)
+        });
     }
 
     /// Scans the reader's heap again and again through its small pool

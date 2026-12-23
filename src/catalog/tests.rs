@@ -5,6 +5,7 @@ use crate::storage::backend::FenceToken;
 use crate::storage::mem::MemBackend;
 use crate::txn::Isolation;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const FENCE: FenceToken = FenceToken::new(1);
 
@@ -946,16 +947,26 @@ fn a_lock_waiter_reads_the_definition_committed_before_it() {
 
     let mut ddl = e.begin();
     e.cat.drop_table(&mut ddl, "w").unwrap();
+    let looked = AtomicBool::new(false);
     std::thread::scope(|s| {
         let waiter = s.spawn(|| {
             let mut r = e.begin();
             assert!(e.cat.lookup_relation(&mut r, "w").unwrap().is_some());
+            looked.store(true, Ordering::SeqCst);
             r.lock_relation(RelFileId(info.oid), LockMode::AccessShare)
                 .unwrap();
             r.statement_snapshot();
             e.cat.lookup_relation(&mut r, "w").unwrap()
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Not before the waiter has read the old definition and waits for
+        // the lock (a fixed sleep failed on a stalled machine).
+        let start = std::time::Instant::now();
+        while !waiter.is_finished()
+            && !(looked.load(Ordering::SeqCst) && e.locks.snapshot().iter().any(|l| !l.granted))
+        {
+            assert!(start.elapsed() < crate::test_util::DEADLINE);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         ddl.commit().unwrap();
         assert!(
             waiter.join().unwrap().is_none(),

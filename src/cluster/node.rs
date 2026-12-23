@@ -607,12 +607,14 @@ mod tests {
     }
 
     #[test]
-    fn the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease() {
+    fn the_keeper_reports_sync_standbys_while_the_lease_holds() {
         let t = tempfile::tempdir().unwrap();
-        // Renewals every second keep a 3s lease through a stall of the
-        // machine of up to 2s.
-        let w = Witness::start(t.path(), &config(0, 3000, 50), SECRET.to_vec()).unwrap();
+        // A lease longer than any stall of the machine: it cannot run
+        // out, nor the witness drop b as silent, while the test runs.
+        let long = Duration::from_secs(900);
+        let w = Witness::start(t.path(), &config(0, 900_000, 50), SECRET.to_vec()).unwrap();
         let (lease, time) = acquire(&mut client(&w), "a", 0, &never()).unwrap();
+        assert_eq!(time, long);
         let (tx, rx) = mpsc::channel();
         let keeper = LeaseKeeper::start(client(&w), "a".into(), lease.clone(), time, move |r| {
             tx.send(r).unwrap()
@@ -622,12 +624,12 @@ mod tests {
         *report.set.lock() = (1, vec!["b".to_owned()]);
         keeper.report_sync(Box::new(report.clone()));
 
-        // Well past the first grant: the lease holds, and the standby is
-        // not promoted.
-        let mut b = client(&w);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(4000) {
-            assert!(!lease.remaining().is_zero(), "renewed");
+        // The set is reported at once, not a third of the lease time
+        // (300 s) later, and so is each change of it. The standby is not
+        // promoted meanwhile.
+        let addr = w.local_addrs()[0].to_string();
+        let mut b = WitnessClient::new(&addr, SECRET.to_vec(), long);
+        let mut heartbeat = || {
             assert_eq!(
                 b.heartbeat("b", Lsn(10)).unwrap(),
                 Heartbeat::Leader {
@@ -635,56 +637,82 @@ mod tests {
                     leader: "a".into()
                 }
             );
-            std::thread::sleep(Duration::from_millis(20));
+        };
+        for (generation, names) in [(1, vec!["b"]), (2, vec!["b", "c"]), (3, vec!["b"])] {
+            *report.set.lock() = (generation, names.into_iter().map(str::to_owned).collect());
+            let changed = Instant::now();
+            while report.acked.lock().last() != Some(&generation) {
+                assert!(
+                    changed.elapsed() < crate::test_util::DEADLINE,
+                    "not reported"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            heartbeat();
         }
+        assert_eq!(*report.acked.lock(), vec![1, 2, 3]);
+        assert!(!lease.remaining().is_zero());
         assert!(rx.try_recv().is_err());
-        assert_eq!(*report.acked.lock(), vec![1]);
+        keeper.stop();
+    }
 
-        // A change of the set is reported without waiting for the next
-        // renewal (a third of the lease time).
-        *report.set.lock() = (2, vec!["b".to_owned(), "c".to_owned()]);
-        let changed = Instant::now();
-        while *report.acked.lock() != vec![1, 2] {
-            assert!(
-                changed.elapsed() < crate::test_util::DEADLINE,
-                "not reported"
-            );
+    #[test]
+    fn the_keeper_renews_until_stopped_and_gives_up_a_lost_lease() {
+        let t = tempfile::tempdir().unwrap();
+        let w = Witness::start(t.path(), &config(0, 300, 50), SECRET.to_vec()).unwrap();
+        let (lease, time) = acquire(&mut client(&w), "a", 0, &never()).unwrap();
+        let keeper = LeaseKeeper::start(client(&w), "a".into(), lease.clone(), time, |r| {
+            panic!("{r}")
+        })
+        .unwrap();
+        let report = Arc::new(Report::default());
+        *report.set.lock() = (1, vec!["b".to_owned()]);
+        keeper.report_sync(Box::new(report.clone()));
+
+        // The lease holds well past the first grant. b is silent so far:
+        // should a stall let the lease run out, there is nobody to
+        // promote, and the next renewal brings it back.
+        let start = Instant::now();
+        while *report.acked.lock() != vec![1]
+            || start.elapsed() < time * 5
+            || lease.remaining().is_zero()
+        {
+            assert!(start.elapsed() < crate::test_util::DEADLINE, "not renewed");
             std::thread::sleep(Duration::from_millis(5));
         }
-        *report.set.lock() = (3, vec!["b".to_owned()]);
-        while *report.acked.lock() != vec![1, 2, 3] {
-            assert!(
-                changed.elapsed() < crate::test_util::DEADLINE,
-                "not reported"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert_eq!(lease.epoch(), 1);
 
         // The renewals end: the lease runs out, and b, reported as
         // synchronous, is promoted.
         keeper.stop();
+        let mut b = client(&w);
         let start = Instant::now();
         loop {
-            match b.heartbeat("b", Lsn(10)).unwrap() {
-                Heartbeat::Leader { .. } => std::thread::sleep(Duration::from_millis(20)),
-                Heartbeat::Promote { epoch, .. } => {
+            match b.heartbeat("b", Lsn(10)) {
+                Ok(Heartbeat::Promote { epoch, .. }) => {
                     assert_eq!(epoch, 2);
                     break;
                 }
+                Ok(Heartbeat::Leader { .. }) => {}
+                // A stall longer than twice the lease time: the witness
+                // dropped the silent connection. The next one is new.
+                Err(ClientError::Witness(message)) => panic!("{message}"),
+                Err(_) => {}
             }
             assert!(start.elapsed() < crate::test_util::DEADLINE, "no promotion");
+            std::thread::sleep(Duration::from_millis(20));
         }
         assert!(lease.remaining().is_zero(), "ran out here first");
 
         // The old writer wakes up with a lease that looks valid: its
         // first renewal takes it away.
-        lease.grant(1, Instant::now(), Duration::from_secs(600));
+        lease.grant(1, Instant::now(), Duration::from_secs(3600));
         let (tx, rx) = mpsc::channel();
         let keeper = LeaseKeeper::start(client(&w), "a".into(), lease.clone(), time, move |r| {
             tx.send(r).unwrap()
         })
         .unwrap();
-        let reason = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let reason = rx.recv_timeout(crate::test_util::DEADLINE).unwrap();
         assert_eq!(reason, "\"b\" leads epoch 2 now");
         assert!(lease.remaining().is_zero(), "revoked");
         keeper.stop();

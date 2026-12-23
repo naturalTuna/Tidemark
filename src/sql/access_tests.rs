@@ -326,3 +326,32 @@ fn a_waiting_drop_sees_the_new_owner() {
         assert_eq!(h.join().unwrap(), "must be owner of table t");
     });
 }
+
+#[test]
+fn views_show_owners_and_grants() {
+    let (mut s, mut alice, mut bob) = shop();
+    ok(&mut alice, "CREATE TABLE mine (a int)");
+    ok(&mut alice, "GRANT SELECT, DELETE ON mine TO bob");
+    ok(&mut s, "GRANT SELECT ON t TO PUBLIC");
+    assert_eq!(
+        q(&mut bob, "SELECT * FROM tm_privileges ORDER BY 1, 2, 3"),
+        rows(&[
+            &["mine", "bob", "DELETE"],
+            &["mine", "bob", "SELECT"],
+            &["t", "PUBLIC", "SELECT"],
+        ])
+    );
+    assert_eq!(
+        q(
+            &mut bob,
+            "SELECT table_name, owner FROM tm_tables \
+             WHERE NOT system OR table_name = 'sys_privilege' ORDER BY 1"
+        ),
+        rows(&[
+            &["mine", "alice"],
+            &["sys_privilege", "tidemark"],
+            &["t", "tidemark"],
+            &["u", "tidemark"],
+        ])
+    );
+}

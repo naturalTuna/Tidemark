@@ -23,6 +23,7 @@ SELECT owner FROM acct WHERE id = $1 \parse q1
 \bind_named q1 2 \g
 SELECT current_user, current_database();
 CREATE USER bob PASSWORD 'b0b-secret';
+GRANT SELECT ON acct TO bob;
 SHOW TABLES;
 DESCRIBE acct;
 SELECT constraint_name, definition FROM tm_constraints ORDER BY 1 \bind \g
@@ -218,6 +219,7 @@ fn psql_session() {
             "lee",
             "alice|shop",
             "CREATE ROLE",
+            "GRANT",
             "acct",
             "id|integer|t|",
             "owner|text|t|",

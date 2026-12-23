@@ -3,13 +3,15 @@
 //! pg_stat_activity and pg_locks (r15), pg_stat_replication (r21),
 //! pg_stat_ssl (step 36); and
 //! the catalog views under Tidemark's own names (step 26): tm_tables,
-//! tm_columns, tm_indexes, tm_constraints, tm_users. The sys_* tables are
+//! tm_columns, tm_indexes, tm_constraints, tm_users, tm_privileges. The sys_* tables are
 //! the storage layout; the tm_* views are what users and tools read.
 //! Without a session environment the views are empty.
 
+use std::collections::HashMap;
+
 use super::binder::Env;
 use super::error::Result;
-use crate::catalog::{Catalog, ConstraintInfo, FkAction, RelationInfo};
+use crate::catalog::{Catalog, ConstraintInfo, FkAction, PUBLIC_OID, RelationInfo};
 use crate::lock::LockTag;
 use crate::stats::StatsCollector;
 use crate::storage::page::PAGE_SIZE;
@@ -46,6 +48,7 @@ pub fn view(
         "tm_indexes" => tm_indexes(cat, txn)?,
         "tm_constraints" => tm_constraints(cat, txn)?,
         "tm_users" => tm_users(cat, txn)?,
+        "tm_privileges" => tm_privileges(cat, txn)?,
         _ => return Ok(None),
     };
     if env.is_none() {
@@ -55,7 +58,7 @@ pub fn view(
 }
 
 /// Names of the system views, which no table or index may take.
-pub const VIEW_NAMES: [&str; 12] = [
+pub const VIEW_NAMES: [&str; 13] = [
     "pg_stat_user_tables",
     "pg_stat_activity",
     "pg_stat_ssl",
@@ -66,6 +69,7 @@ pub const VIEW_NAMES: [&str; 12] = [
     "tm_indexes",
     "tm_constraints",
     "tm_users",
+    "tm_privileges",
     "tm_wait_events",
     "tm_settings",
 ];
@@ -383,7 +387,9 @@ fn tm_tables(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
         ("system", Bool),
         ("column_count", Int4),
         ("size_bytes", Int8),
+        ("owner", Text),
     ];
+    let names = RoleNames::read(cat, txn)?;
     let rows = cat
         .tables(txn)?
         .into_iter()
@@ -394,9 +400,55 @@ fn tm_tables(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
                 Value::Bool(t.oid < FIRST_OID),
                 Value::Int4(i32::try_from(t.columns.len()).unwrap_or(i32::MAX)),
                 size_bytes(cat, t.rel),
+                names.name(t.owner),
             ]
         })
         .collect();
+    Ok(ViewRows { columns, rows })
+}
+
+/// The names of all roles, by oid.
+struct RoleNames(HashMap<u32, String>);
+
+impl RoleNames {
+    fn read(cat: &Catalog, txn: &mut Transaction) -> Result<Self> {
+        Ok(Self(
+            cat.users(txn)?
+                .into_iter()
+                .map(|u| (u.oid, u.name))
+                .collect(),
+        ))
+    }
+
+    fn name(&self, oid: u32) -> Value {
+        self.0
+            .get(&oid)
+            .map_or_else(|| Value::Text(format!("<oid {oid}>")), |n| text(n))
+    }
+}
+
+/// tm_privileges: one row per table, grantee and granted privilege
+/// (information_schema.table_privileges in PostgreSQL). Owners and
+/// superusers hold every privilege without a row (tm_tables.owner,
+/// tm_users.superuser).
+fn tm_privileges(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
+    use DataType::Text;
+    let columns = vec![("table_name", Text), ("grantee", Text), ("privilege", Text)];
+    let names = RoleNames::read(cat, txn)?;
+    let mut rows = Vec::new();
+    for t in cat.tables(txn)? {
+        for g in cat.grants_on(txn, t.oid)? {
+            let grantee = match g.grantee {
+                PUBLIC_OID => text("PUBLIC"),
+                oid => names.name(oid),
+            };
+            rows.extend(
+                g.privileges
+                    .names()
+                    .map(|p| vec![text(&t.name), grantee.clone(), text(p)]),
+            );
+        }
+    }
     Ok(ViewRows { columns, rows })
 }
 

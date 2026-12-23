@@ -27,6 +27,9 @@ pub struct Settings {
     pub deadlock_timeout: Duration,
     /// `None`: no timeout.
     pub statement_timeout: Option<Duration>,
+    /// How long the session may sit idle in an open transaction before
+    /// its connection is closed (`None`: forever).
+    pub idle_in_transaction_session_timeout: Option<Duration>,
     pub default_isolation: Isolation,
     pub extra_float_digits: i32,
     pub search_path: String,
@@ -41,6 +44,7 @@ impl Settings {
             lock_timeout,
             deadlock_timeout,
             statement_timeout: None,
+            idle_in_transaction_session_timeout: None,
             default_isolation: Isolation::ReadCommitted,
             extra_float_digits: 1,
             search_path: "\"$user\", public".to_owned(),
@@ -68,6 +72,7 @@ pub fn canonical_name(name: &str) -> Result<&'static str> {
         "deadlock_timeout",
         "default_transaction_isolation",
         "extra_float_digits",
+        "idle_in_transaction_session_timeout",
         "integer_datetimes",
         "IntervalStyle",
         "is_superuser",
@@ -181,6 +186,10 @@ impl Settings {
                 "search_path" => self.search_path = defaults.search_path.clone(),
                 "DateStyle" => self.date_order = defaults.date_order.clone(),
                 "statement_timeout" => self.statement_timeout = defaults.statement_timeout,
+                "idle_in_transaction_session_timeout" => {
+                    self.idle_in_transaction_session_timeout =
+                        defaults.idle_in_transaction_session_timeout;
+                }
                 "client_encoding" | "TimeZone" | "IntervalStyle" => {}
                 _ => return Err(cannot_change(name)),
             }
@@ -195,6 +204,10 @@ impl Settings {
             "statement_timeout" => {
                 let d = parse_ms(name, v)?;
                 self.statement_timeout = (!d.is_zero()).then_some(d);
+            }
+            "idle_in_transaction_session_timeout" => {
+                let d = parse_ms(name, v)?;
+                self.idle_in_transaction_session_timeout = (!d.is_zero()).then_some(d);
             }
             "default_transaction_isolation" => {
                 self.default_isolation = parse_isolation(v).ok_or_else(|| invalid(name, v))?;
@@ -271,6 +284,9 @@ impl Settings {
             "search_path" => self.search_path.clone(),
             "server_version" => SERVER_VERSION.to_owned(),
             "statement_timeout" => format_ms(self.statement_timeout),
+            "idle_in_transaction_session_timeout" => {
+                format_ms(self.idle_in_transaction_session_timeout)
+            }
             "TimeZone" => "UTC".to_owned(),
             "transaction_isolation" => {
                 isolation_name(current_isolation.unwrap_or(self.default_isolation)).to_owned()

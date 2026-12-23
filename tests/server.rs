@@ -99,6 +99,7 @@ fn start_with(tweak: impl FnOnce(&mut Config), rules: Option<&str>) -> TestServe
                 deadlock_timeout: Duration::from_millis(100),
             },
             statement_timeout: None,
+            idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
             max_connections: cfg.max_connections,
             max_key_locks: 1000,
             backup_directory: None,
@@ -572,6 +573,73 @@ fn terminate_backend() {
         show(&c.query(&format!("SELECT pg_terminate_backend({})", me[0])))[0],
         "E 42501 permission denied to terminate process"
     );
+}
+
+/// idle_in_transaction_session_timeout: from the configuration and SET,
+/// in an open and in a failed block, plaintext and TLS; not while idle
+/// outside a block, running a statement, or between extended protocol
+/// messages.
+#[test]
+fn idle_in_transaction_timeout() {
+    const FATAL: &str = "E 25P03 terminating connection due to idle-in-transaction timeout";
+    let srv = start(|c| {
+        c.ssl = true;
+        c.idle_in_transaction_session_timeout = Some(Duration::from_millis(300));
+    });
+    let ended = |c: &mut Client| {
+        assert_eq!(show(&c.until_ready()), [FATAL]);
+        assert!(c.recv().is_none());
+    };
+    let mut admin = Client::connect(srv.addr);
+    assert_eq!(
+        show(&admin.query("SHOW idle_in_transaction_session_timeout"))[1],
+        "D 300ms"
+    );
+    admin.query("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1)");
+    // Idle outside a block for longer: nothing happens.
+    std::thread::sleep(Duration::from_millis(600));
+
+    let mut c = Client::connect(srv.addr);
+    let start = std::time::Instant::now();
+    c.query("BEGIN; UPDATE t SET a = 2");
+    ended(&mut c);
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    // Rolled back, and the row lock released.
+    assert_eq!(
+        show(&admin.query("UPDATE t SET a = 3 WHERE a = 1"))[0],
+        "C UPDATE 1"
+    );
+
+    // A failed block, over TLS.
+    let ca = srv.ca.clone().unwrap();
+    let mut c = Client::tls(srv.addr, common::tls_client_config(&ca, &[])).unwrap();
+    tester_startup(&mut c);
+    assert_eq!(show(&c.query("BEGIN; SELECT 1/0")).last().unwrap(), "Z E");
+    ended(&mut c);
+
+    // Off by SET. A statement longer than the timeout is not idle time
+    // (with the timeout on again only at its end).
+    let mut c = Client::connect(srv.addr);
+    c.query("SET idle_in_transaction_session_timeout = 0");
+    c.query("BEGIN");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        show(&c.query("SET idle_in_transaction_session_timeout = '300ms'; SELECT pg_sleep(0.6)"))
+            .last()
+            .unwrap(),
+        "Z T"
+    );
+    ended(&mut c);
+
+    // An extended protocol group without its Sync is not idle.
+    let mut c = Client::connect(srv.addr);
+    c.send(F::Parse(Parse::new(None, "SELECT 1".into(), vec![])));
+    c.send(F::Bind(Bind::new(None, None, vec![], vec![], vec![])));
+    c.send(F::Execute(Execute::new(None, 0)));
+    c.send(F::Flush(pgwire::messages::extendedquery::Flush::new()));
+    std::thread::sleep(Duration::from_millis(600));
+    c.send(F::Sync(pgwire::messages::extendedquery::Sync::new()));
+    assert_eq!(show(&c.until_ready()).last().unwrap(), "Z I");
 }
 
 #[test]

@@ -2264,6 +2264,7 @@ fn writer_and_reader() -> (Arc<Database>, Arc<crate::reader::Reader>, Arc<Databa
         DbOptions {
             policy,
             statement_timeout: None,
+            idle_in_transaction_session_timeout: None,
             max_connections: 100,
             max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
             backup_directory: None,

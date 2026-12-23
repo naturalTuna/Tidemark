@@ -67,6 +67,7 @@ pub struct Database {
     locks: Arc<LockManager>,
     policy: WaitPolicy,
     statement_timeout: Option<Duration>,
+    idle_in_transaction_session_timeout: Option<Duration>,
     stats: Arc<StatsCollector>,
     max_connections: usize,
     activity: Activity,
@@ -139,6 +140,8 @@ pub struct DbOptions {
     pub policy: WaitPolicy,
     /// Default statement_timeout of sessions (`None`: no timeout).
     pub statement_timeout: Option<Duration>,
+    /// Default idle_in_transaction_session_timeout of sessions.
+    pub idle_in_transaction_session_timeout: Option<Duration>,
     /// Shown by SHOW max_connections (the server enforces it).
     pub max_connections: usize,
     pub max_key_locks: usize,
@@ -155,6 +158,7 @@ impl Database {
             DbOptions {
                 policy,
                 statement_timeout: None,
+                idle_in_transaction_session_timeout: None,
                 max_connections: 100,
                 max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
                 backup_directory: None,
@@ -186,6 +190,7 @@ impl Database {
             locks: Arc::new(LockManager::with_key_limit(opts.max_key_locks)),
             policy: opts.policy,
             statement_timeout: opts.statement_timeout,
+            idle_in_transaction_session_timeout: opts.idle_in_transaction_session_timeout,
             stats: Arc::new(StatsCollector::new()),
             max_connections: opts.max_connections,
             activity: Activity::default(),
@@ -372,6 +377,7 @@ impl Database {
     pub fn default_settings(&self) -> Settings {
         let mut s = Settings::new(self.policy.lock_timeout, self.policy.deadlock_timeout);
         s.statement_timeout = self.statement_timeout;
+        s.idle_in_transaction_session_timeout = self.idle_in_transaction_session_timeout;
         s
     }
 

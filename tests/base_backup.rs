@@ -112,6 +112,7 @@ fn sql_base_backup_restores_rows() {
                     deadlock_timeout: Duration::from_millis(100),
                 },
                 statement_timeout: None,
+                idle_in_transaction_session_timeout: None,
                 max_connections: 10,
                 max_key_locks: 1000,
                 backup_directory: backups,

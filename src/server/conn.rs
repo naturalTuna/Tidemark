@@ -4,11 +4,12 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use pgwire::messages::cancel::CancelRequest;
@@ -62,6 +63,9 @@ pub enum ConnError {
 
     #[error("protocol violation: {0}")]
     Protocol(String),
+
+    #[error("idle-in-transaction timeout")]
+    IdleInTransaction,
 }
 
 type Result<T> = std::result::Result<T, ConnError>;
@@ -127,6 +131,8 @@ pub fn serve(
         input: BytesMut::with_capacity(8192),
         out: BytesMut::with_capacity(8192),
         ctx: DecodeContext::default(),
+        idle_deadline: None,
+        read_timeout_set: false,
     };
     match c.startup(db, shared, peer) {
         Ok(Some(mut session)) => {
@@ -159,6 +165,11 @@ struct Conn {
     input: BytesMut,
     out: BytesMut,
     ctx: DecodeContext,
+    /// While waiting for a message idle in a transaction: when to give up
+    /// (idle_in_transaction_session_timeout).
+    idle_deadline: Option<Instant>,
+    /// Whether the socket has a read timeout (left from such a wait).
+    read_timeout_set: bool,
 }
 
 impl Conn {
@@ -171,11 +182,35 @@ impl Conn {
                 Err(e) => return Err(ConnError::Protocol(e.to_string())),
             }
             let mut chunk = [0u8; 8192];
-            let n = self.stream.read(&mut chunk)?;
-            if n == 0 {
-                return Ok(None);
-            }
+            let n = match self.wait_and_read(&mut chunk)? {
+                Some(0) => return Ok(None),
+                Some(n) => n,
+                None => continue,
+            };
             self.input.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// One read from the client, bounded by `idle_deadline` (`None`: the
+    /// socket's timeout ended it, look at the deadline again). Without a
+    /// deadline this costs no extra system call.
+    fn wait_and_read(&mut self, chunk: &mut [u8]) -> Result<Option<usize>> {
+        let Some(deadline) = self.idle_deadline else {
+            if self.read_timeout_set {
+                self.stream.set_read_timeout(None)?;
+                self.read_timeout_set = false;
+            }
+            return Ok(Some(self.stream.read(chunk)?));
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ConnError::IdleInTransaction);
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.read_timeout_set = true;
+        match self.stream.read(chunk) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
+            r => Ok(Some(r?)),
         }
     }
 
@@ -640,13 +675,32 @@ impl Conn {
         // After an error in the extended protocol, messages up to Sync are
         // ignored.
         let mut skipping = false;
+        // Whether the client was last told ReadyForQuery: only then is an
+        // open transaction idle (not between extended protocol messages).
+        let mut ready = true;
         loop {
+            self.idle_deadline = session
+                .settings()
+                .idle_in_transaction_session_timeout
+                .filter(|_| ready && session.status() != 'I')
+                .map(|t| Instant::now() + t);
             // Checked before each read (a statement ended by it) and after
             // (an idle session woken by it, or a message that raced it).
             let m = match session.interrupt().is_terminated() {
                 true => None,
-                false => self.read()?,
+                false => match self.read() {
+                    Err(ConnError::IdleInTransaction) => {
+                        let _ = self.fatal(
+                            code::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+                            "terminating connection due to idle-in-transaction timeout",
+                        );
+                        return Err(ConnError::IdleInTransaction);
+                    }
+                    r => r?,
+                },
             };
+            self.idle_deadline = None;
+            ready = matches!(m, Some(F::Query(_) | F::Sync(_)));
             let terminated = session.interrupt().is_terminated();
             let Some(m) = m.filter(|_| !terminated) else {
                 if terminated || shared.shutting_down.load(Ordering::SeqCst) {

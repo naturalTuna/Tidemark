@@ -135,6 +135,9 @@ pub struct Config {
     pub deadlock_timeout: Duration,
     /// Default statement_timeout of sessions (`None`: no timeout).
     pub statement_timeout: Option<Duration>,
+    /// Default idle_in_transaction_session_timeout of sessions (`None`:
+    /// no timeout).
+    pub idle_in_transaction_session_timeout: Option<Duration>,
     pub max_key_locks: usize,
     pub autovacuum: bool,
     pub autovacuum_config: AutovacuumConfig,
@@ -220,6 +223,7 @@ impl Default for Config {
             lock_timeout: None,
             deadlock_timeout: Duration::from_secs(1),
             statement_timeout: None,
+            idle_in_transaction_session_timeout: None,
             max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
             autovacuum: true,
             autovacuum_config: AutovacuumConfig::default(),
@@ -262,6 +266,7 @@ pub const DEFAULT_FILE: &str = "\
 #lock_timeout = 0
 #deadlock_timeout = 1s
 #statement_timeout = 0
+#idle_in_transaction_session_timeout = 0   # closes a session idle in an open transaction this long
 #autovacuum = on
 #autovacuum_naptime = 1min
 #checkpoint_timeout = 5min
@@ -362,6 +367,10 @@ impl Config {
             "statement_timeout" => {
                 let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
                 self.statement_timeout = (!d.is_zero()).then_some(d);
+            }
+            "idle_in_transaction_session_timeout" => {
+                let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
+                self.idle_in_transaction_session_timeout = (!d.is_zero()).then_some(d);
             }
             "deadlock_timeout" => {
                 self.deadlock_timeout = time(v, Duration::from_millis(1))

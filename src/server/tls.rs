@@ -14,6 +14,7 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -264,6 +265,15 @@ impl Stream {
             cipher,
             bits,
         })
+    }
+
+    /// Bounds each read (`None`: no bound); a read that runs out fails
+    /// with WouldBlock or TimedOut and can be tried again.
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(d),
+            Self::Tls(s) => s.sock.set_read_timeout(d),
+        }
     }
 
     /// Ends a TLS session with close_notify (nothing for plaintext).

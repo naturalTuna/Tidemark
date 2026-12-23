@@ -280,12 +280,14 @@ pub fn check_reference(
     let si = txn.isolation() == Isolation::SnapshotIsolation;
     let tm = txn.tm();
     let pdesc = fk.parent.desc();
+    // Each version with the key: who inserted it, who deleted it, and
+    // whether our snapshot sees it, judged under the page latch.
     let mut members = Vec::new();
     for e in tree.scan(Bound::Included(key.clone()), Bound::Included(key.clone()))? {
         // Every version of the entry's HOT chain that has the key (an
         // index built over a chain points at its root under each key).
-        for (_, t) in heap.chain(e?.1)? {
-            let row = deform_tuple(&pdesc, &t)?;
+        heap.visit_chain(e?.1, |_, t| -> Result<bool> {
+            let row = deform_tuple(&pdesc, t)?;
             let vals: Vec<Value> = fk
                 .index
                 .columns
@@ -293,14 +295,17 @@ pub fn check_reference(
                 .map(|&c| row[usize::from(c) - 1].clone())
                 .collect();
             if encode(&vals, &fk.key_types)? == key {
-                members.push(t);
+                let h = TupleHeader::decode(t)?;
+                members.push((
+                    xmin_of(&h, me.xid, tm)?,
+                    xmax_of(&h, me.xid, tm)?,
+                    satisfies_mvcc(&h, &snap, &me, tm)?.visible,
+                ));
             }
-        }
+            Ok(true)
+        })?;
     }
-    for t in members {
-        let h = TupleHeader::decode(&t)?;
-        let inserted = xmin_of(&h, me.xid, tm)?;
-        let deleted = xmax_of(&h, me.xid, tm)?;
+    for (inserted, deleted, visible) in members {
         if inserted == By::Me {
             if deleted != By::Me {
                 return Ok(());
@@ -310,7 +315,7 @@ pub fn check_reference(
         if inserted != By::Committed {
             continue;
         }
-        if si && !satisfies_mvcc(&h, &snap, &me, tm)?.visible {
+        if si && !visible {
             // Committed after our snapshot (inserted), or deleted before
             // it: not ours to see.
             continue;
@@ -347,54 +352,53 @@ pub fn referencing_rows(
     let heap = HeapFile::open(fk.child.rel, pool.clone())?;
     let desc = fk.child.desc();
     'retry: loop {
-        let candidates: Vec<(Tid, Vec<u8>)> = match child_key_bounds(fk, &key_vals)? {
-            Some((index, lower, upper)) => {
-                let tree = BTree::open(index, pool.clone())?;
-                let mut v = Vec::new();
-                let mut seen = std::collections::HashSet::new();
-                for e in tree.scan(lower, upper)? {
-                    // Every version of the entry's HOT chain (the key is
-                    // checked below); one chain may have several entries.
-                    for (tid, t) in heap.chain(e?.1)? {
-                        if seen.insert(tid) {
-                            v.push((tid, t));
-                        }
-                    }
-                }
-                v
-            }
-            None => {
-                let mut v = Vec::new();
-                for blk in 0..heap.nblocks()? {
-                    v.extend(heap.page_tuples(BlockNumber(blk))?);
-                }
-                v
-            }
-        };
         let snap = txn.snapshot();
         let mine = txn.xid();
         let si = txn.isolation() == Isolation::SnapshotIsolation;
-        let mut live = Vec::new();
-        for (tid, t) in candidates {
-            let row = deform_tuple(&desc, &t)?;
-            let child_vals: Vec<Value> = fk.child_cols.iter().map(|&c| row[c].clone()).collect();
-            let Some(cv) = convert(&child_vals, &fk.key_types) else {
-                continue;
-            };
-            let same = cv
-                .iter()
-                .zip(&key_vals)
-                .all(|(a, b)| compare(a, b) == Some(Ordering::Equal));
-            if !same {
-                continue;
-            }
-            let h = TupleHeader::decode(&t)?;
+        // The versions with the key that were inserted for good, and their
+        // deleters, judged under the page latch.
+        let mut candidates: Vec<(Tid, Vec<Value>, TupleHeader, By, By)> = Vec::new();
+        {
             let tm = txn.tm();
-            let inserted = xmin_of(&h, mine, tm)?;
-            if !matches!(inserted, By::Me | By::Committed) {
-                continue;
+            let mut seen = std::collections::HashSet::new();
+            let mut look = |tid: Tid, t: &[u8]| -> Result<()> {
+                let row = deform_tuple(&desc, t)?;
+                let child_vals: Vec<Value> =
+                    fk.child_cols.iter().map(|&c| row[c].clone()).collect();
+                let same = convert(&child_vals, &fk.key_types).is_some_and(|cv| {
+                    cv.iter()
+                        .zip(&key_vals)
+                        .all(|(a, b)| compare(a, b) == Some(Ordering::Equal))
+                });
+                if !same {
+                    return Ok(());
+                }
+                let h = TupleHeader::decode(t)?;
+                let inserted = xmin_of(&h, mine, tm)?;
+                // One chain may have several index entries.
+                if matches!(inserted, By::Me | By::Committed) && seen.insert(tid) {
+                    let deleted = xmax_of(&h, mine, tm)?;
+                    candidates.push((tid, row, h, inserted, deleted));
+                }
+                Ok(())
+            };
+            match child_key_bounds(fk, &key_vals)? {
+                Some((index, lower, upper)) => {
+                    let tree = BTree::open(index, pool.clone())?;
+                    for e in tree.scan(lower, upper)? {
+                        heap.visit_chain(e?.1, |tid, t| look(tid, t).map(|()| true))?;
+                    }
+                }
+                None => {
+                    for blk in 0..heap.nblocks()? {
+                        heap.visit_page(BlockNumber(blk), &mut look)?;
+                    }
+                }
             }
-            match xmax_of(&h, mine, tm)? {
+        }
+        let mut live = Vec::new();
+        for (tid, row, h, inserted, deleted) in candidates {
+            match deleted {
                 By::Me | By::Committed => continue,
                 By::Running(x) => {
                     // Being deleted or updated: wait for the outcome.

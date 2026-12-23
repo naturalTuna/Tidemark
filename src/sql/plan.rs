@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{Expr, SubPlan};
+use crate::access::tuple::Tid;
 use crate::catalog::{IndexInfo, RelationInfo};
+use crate::storage::page::BlockNumber;
+use crate::storage::slotted::SlotId;
 use crate::types::{DataType, Value};
 
 /// A result column: name and type (RowDescription).
@@ -76,6 +79,32 @@ pub struct SortKey {
     pub expr: Expr,
     pub desc: bool,
     pub nulls_first: bool,
+}
+
+/// What SELECT ... FOR UPDATE does about a row someone else has locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowWait {
+    Wait,
+    /// NOWAIT
+    Fail,
+    /// SKIP LOCKED
+    Skip,
+}
+
+/// A TID as a column value.
+pub fn tid_value(tid: Tid) -> Value {
+    Value::Int8((i64::from(tid.blk.0) << 16) | i64::from(tid.slot.0))
+}
+
+/// The TID in a column written by [`tid_value`].
+pub fn tid_of(v: &Value) -> Option<Tid> {
+    match v {
+        Value::Int8(n) => Some(Tid {
+            blk: BlockNumber(u32::try_from(n >> 16).ok()?),
+            slot: SlotId((n & 0xffff) as u16),
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +175,24 @@ pub enum Plan {
     Append {
         inputs: Vec<Plan>,
     },
+    /// The rows of a table scan (`input`) with one more column: the row's
+    /// TID as [`tid_value`].
+    TidScan {
+        input: Box<Plan>,
+    },
+    /// SELECT ... FOR UPDATE: locks each row of `table` that comes in (its
+    /// TID is the last column) and returns the first `exprs.len()` columns.
+    /// If a concurrent transaction changed the row, `filter` and `exprs`
+    /// are evaluated on its newest version instead.
+    LockRows {
+        input: Box<Plan>,
+        table: Arc<RelationInfo>,
+        /// The unique indexes whose keys are locked.
+        indexes: Vec<IndexInfo>,
+        filter: Option<Expr>,
+        exprs: Vec<Expr>,
+        wait: RowWait,
+    },
     /// INTERSECT or EXCEPT [ALL]: rows compared as DISTINCT does (NULLs are
     /// equal), in the left input's order.
     SetOp {
@@ -190,6 +237,8 @@ impl Plan {
             }
             Plan::Aggregate { group_by, aggs, .. } => group_by.len() + aggs.len(),
             Plan::Append { inputs } => inputs.first().map_or(0, Plan::width),
+            Plan::TidScan { input } => input.width() + 1,
+            Plan::LockRows { exprs, .. } => exprs.len(),
             Plan::SetOp { left, .. } => left.width(),
             Plan::RecursiveUnion { base, .. } => base.width(),
             Plan::WorkTable { columns, .. } => columns.len(),
@@ -207,6 +256,8 @@ impl Plan {
             | Plan::Aggregate { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
+            | Plan::TidScan { input }
+            | Plan::LockRows { input, .. }
             | Plan::Limit { input, .. } => vec![input],
             Plan::NestedLoop { left, right, .. }
             | Plan::HashJoin { left, right, .. }
@@ -230,6 +281,8 @@ impl Plan {
             | Plan::Aggregate { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
+            | Plan::TidScan { input }
+            | Plan::LockRows { input, .. }
             | Plan::Limit { input, .. } => vec![input],
             Plan::NestedLoop { left, right, .. }
             | Plan::HashJoin { left, right, .. }
@@ -319,7 +372,19 @@ impl Plan {
                 }
                 input.for_each_expr(f)
             }
-            Plan::Distinct { input } | Plan::Limit { input, .. } => input.for_each_expr(f),
+            Plan::Distinct { input } | Plan::Limit { input, .. } | Plan::TidScan { input } => {
+                input.for_each_expr(f)
+            }
+            Plan::LockRows {
+                input,
+                filter,
+                exprs,
+                ..
+            } => {
+                input.for_each_expr(f)?;
+                opt(filter, f)?;
+                exprs.iter_mut().try_for_each(f)
+            }
             Plan::Append { inputs } => inputs.iter_mut().try_for_each(|i| i.for_each_expr(f)),
             Plan::SetOp { left, right, .. } => {
                 left.for_each_expr(f)?;

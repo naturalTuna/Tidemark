@@ -23,6 +23,11 @@
 //! number is bounded; a request beyond the bound fails (PostgreSQL's "out
 //! of shared memory").
 //!
+//! SELECT FOR UPDATE locks a row by the same tags, in Exclusive mode, so it
+//! also excludes new references to the row (which take Share). An UPDATE or
+//! DELETE takes RowShare for the moment of its change, which conflicts with
+//! Exclusive but not with a foreign key's Share.
+//!
 //! The table is one mutex with one condition variable; PostgreSQL
 //! partitions it 16 ways. Deadlock detection needs a consistent view of all
 //! waits, which one mutex gives directly.
@@ -257,6 +262,8 @@ pub struct LockManager {
     /// Key lock entries in `table` (changed under its mutex).
     keys: AtomicUsize,
     max_keys: usize,
+    /// Transactions that lock rows with SELECT FOR UPDATE.
+    row_lockers: AtomicUsize,
     /// Blocked requests per tag kind, however they ended.
     waits: [WaitCounter; WAIT_EVENTS.len()],
 }
@@ -318,6 +325,7 @@ impl LockManager {
             cv: Condvar::new(),
             keys: AtomicUsize::new(0),
             max_keys,
+            row_lockers: AtomicUsize::new(0),
             waits: Default::default(),
         }
     }
@@ -333,6 +341,27 @@ impl LockManager {
                 totals: c.totals(),
             })
             .collect()
+    }
+
+    /// Counts a transaction that is about to lock rows (once each). It must
+    /// do so before it looks at the first row: see
+    /// [`LockManager::rows_may_be_locked`].
+    pub fn add_row_locker(&self) {
+        self.row_lockers.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Takes back [`LockManager::add_row_locker`], after the locks are gone.
+    pub fn remove_row_locker(&self) {
+        self.row_lockers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Whether a row about to be updated or deleted may be locked by SELECT
+    /// FOR UPDATE, so that its key lock must be asked for first. Read while
+    /// holding the row's page latch: a locker counts itself, then locks the
+    /// key, then looks at the row under the latch. If this returns false,
+    /// the locker's look comes after our change and finds it.
+    pub fn rows_may_be_locked(&self) -> bool {
+        self.row_lockers.load(Ordering::SeqCst) > 0
     }
 
     /// Number of key locks in the table (tests and diagnostics).

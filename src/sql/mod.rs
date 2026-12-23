@@ -14,6 +14,7 @@ pub mod copy;
 pub mod exec;
 pub mod explain;
 pub mod funcs;
+mod lock_rows;
 pub mod params;
 pub mod plan;
 pub mod planner;
@@ -33,6 +34,8 @@ mod explain_tests;
 mod func_tests;
 #[cfg(test)]
 mod hot_tests;
+#[cfg(test)]
+mod lock_tests;
 #[cfg(test)]
 mod prepared_tests;
 #[cfg(test)]

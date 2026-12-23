@@ -253,6 +253,29 @@ fn push(plan: Plan, mut preds: Vec<Expr>) -> Plan {
             },
             preds,
         ),
+        Plan::TidScan { input } => Plan::TidScan {
+            input: Box::new(push(*input, preds)),
+        },
+        // Which rows get locked must not depend on an outer query's
+        // conditions.
+        Plan::LockRows {
+            input,
+            table,
+            indexes,
+            filter,
+            exprs,
+            wait,
+        } => filtered(
+            Plan::LockRows {
+                input: Box::new(push(*input, Vec::new())),
+                table,
+                indexes,
+                filter,
+                exprs,
+                wait,
+            },
+            preds,
+        ),
         // Each branch of UNION ALL gets the predicates.
         Plan::Append { inputs } => Plan::Append {
             inputs: inputs.into_iter().map(|i| push(i, preds.clone())).collect(),
@@ -394,6 +417,24 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             input: boxed(*input, indexes)?,
             limit,
             offset,
+        },
+        Plan::TidScan { input } => Plan::TidScan {
+            input: boxed(*input, indexes)?,
+        },
+        Plan::LockRows {
+            input,
+            table,
+            indexes: keys,
+            filter,
+            exprs,
+            wait,
+        } => Plan::LockRows {
+            input: boxed(*input, indexes)?,
+            table,
+            indexes: keys,
+            filter,
+            exprs,
+            wait,
         },
         Plan::Append { inputs } => Plan::Append {
             inputs: inputs

@@ -722,3 +722,73 @@ fn on_conflict_under_snapshot_isolation() {
         "7"
     );
 }
+
+#[test]
+fn for_update_answers_as_postgres() {
+    let db = db();
+    let mut s = db.session();
+    s.execute(
+        "create table k (id int primary key, u text unique, n int default 0);
+insert into k values (1,'a',1),(2,'b',2),(3,null,3);
+create table nk (x int);
+create table e (id int);",
+    )
+    .unwrap();
+    let cases: &[(&str, &str)] = &[
+        ("select * from k where id = 2 for update;", "2|b|2"),
+        (
+            "select n * 2 from k order by u desc nulls last, id limit 2 for update;",
+            "4
+2",
+        ),
+        (
+            "select t.id from k t where n > 1 order by t.id for update of t skip locked;",
+            "2
+3",
+        ),
+        (
+            "select id from k for update nowait;",
+            "1
+2
+3",
+        ),
+        (
+            "select * from k for update of nope;",
+            r#"!42P01: relation "nope" in FOR UPDATE clause not found in FROM clause"#,
+        ),
+        (
+            "select count(*) from k for update;",
+            "!0A000: FOR UPDATE is not allowed with aggregate functions",
+        ),
+        (
+            "select n from k group by n for update;",
+            "!0A000: FOR UPDATE is not allowed with GROUP BY clause",
+        ),
+        (
+            "select distinct n from k for update;",
+            "!0A000: FOR UPDATE is not allowed with DISTINCT clause",
+        ),
+        (
+            "update k set n = n + 10 where id in (select id from k where n < 3 order by id limit 1 for update skip locked) returning id, n;",
+            "1|11",
+        ),
+        (
+            "select x from (select id as x, n from k order by id limit 2 for update) q where x = 2;",
+            "2",
+        ),
+        (
+            "select * from k where n > (select min(n) from k) order by id for update;",
+            "1|a|11
+3|NULL|3",
+        ),
+        (
+            "select id from k order by id for update;",
+            "1
+2
+3",
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&mut s, sql), *expected, "{sql}");
+    }
+}

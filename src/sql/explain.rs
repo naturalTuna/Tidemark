@@ -145,6 +145,8 @@ fn qualify(plan: &Plan) -> bool {
             | Plan::Aggregate { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
+            | Plan::TidScan { input }
+            | Plan::LockRows { input, .. }
             | Plan::Limit { input, .. } => scans(input),
             Plan::NestedLoop { left, right, .. }
             | Plan::HashJoin { left, right, .. }
@@ -250,6 +252,8 @@ fn own_exprs(plan: &Plan) -> Vec<&Expr> {
         Plan::Sort { keys, .. } => keys.iter().map(|k| &k.expr).collect(),
         Plan::Distinct { .. }
         | Plan::Limit { .. }
+        | Plan::TidScan { .. }
+        | Plan::LockRows { .. }
         | Plan::Append { .. }
         | Plan::SetOp { .. }
         | Plan::RecursiveUnion { .. }
@@ -310,6 +314,9 @@ fn node_with<'p>(
     mut above: Vec<&'p SubPlan>,
     out: &mut Vec<String>,
 ) {
+    if let Plan::TidScan { input } = plan {
+        return node_with(input, ctx, indent, child, above, out);
+    }
     let q = ctx.q;
     let pad = " ".repeat(indent);
     let arrow = if child { "->  " } else { "" };
@@ -439,6 +446,11 @@ fn node_with<'p>(
             inputs.push(input);
             "Limit".to_owned()
         }
+        Plan::TidScan { .. } => String::new(), // shown as its input
+        Plan::LockRows { input, .. } => {
+            inputs.push(input);
+            "LockRows".to_owned()
+        }
         Plan::Append { inputs: i } => {
             inputs.extend(i.iter());
             "Append".to_owned()
@@ -495,6 +507,8 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
         Plan::Filter { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Distinct { input }
+        | Plan::TidScan { input }
+        | Plan::LockRows { input, .. }
         | Plan::Limit { input, .. } => labels(input, q),
         Plan::Append { inputs } => inputs.first().map_or_else(Vec::new, |i| labels(i, q)),
         Plan::SetOp { left, .. } => labels(left, q),

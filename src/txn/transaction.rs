@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{CommandId, Snapshot, TransactionManager, TxnError, TxnId, Xid};
 use crate::interrupt::{Interrupt, Interrupted};
@@ -88,6 +88,84 @@ struct Savepoint {
 /// Result alias for this module.
 pub type Result<T> = std::result::Result<T, TransactionError>;
 
+/// Counts its transaction as a row locker from the first row lock until
+/// dropped (by the transaction, after its locks are released).
+#[derive(Debug)]
+struct RowLockMark {
+    locks: Arc<LockManager>,
+    used: AtomicBool,
+}
+
+impl Drop for RowLockMark {
+    fn drop(&mut self) {
+        if *self.used.get_mut() {
+            self.locks.remove_row_locker();
+        }
+    }
+}
+
+/// Takes a transaction's row locks (SELECT FOR UPDATE) while its plan runs.
+/// The locks are held until the transaction ends.
+#[derive(Debug, Clone)]
+pub struct RowLocker {
+    mark: Arc<RowLockMark>,
+    id: TxnId,
+    policy: WaitPolicy,
+    interrupt: Option<Interrupt>,
+    isolation: Isolation,
+}
+
+impl RowLocker {
+    pub fn isolation(&self) -> Isolation {
+        self.isolation
+    }
+
+    /// `Ok(false)` if `wait` is false and the lock is not free.
+    fn acquire(&self, tag: LockTag, mode: LockMode, wait: bool) -> Result<bool> {
+        let mut policy = self.policy;
+        if !wait {
+            policy.lock_timeout = Some(std::time::Duration::ZERO);
+        }
+        let r = self.mark.locks.acquire_interruptible(
+            self.id,
+            tag,
+            mode,
+            policy,
+            self.interrupt.as_ref(),
+        );
+        match r {
+            Ok(()) => Ok(true),
+            Err(LockError::Timeout) if !wait => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Locks a row by its key in unique index `index`.
+    pub fn lock(&self, index: RelFileId, key: Vec<u8>, wait: bool) -> Result<bool> {
+        if !self.mark.used.swap(true, Ordering::SeqCst) {
+            self.mark.locks.add_row_locker();
+        }
+        self.acquire(LockTag::Key { index, key }, LockMode::Exclusive, wait)
+    }
+
+    /// Takes back one [`RowLocker::lock`].
+    pub fn unlock(&self, index: RelFileId, key: Vec<u8>) {
+        self.mark
+            .locks
+            .release(self.id, LockTag::Key { index, key }, LockMode::Exclusive);
+    }
+
+    /// Waits until `xid` has ended.
+    pub fn wait_for(&self, xid: Xid, wait: bool) -> Result<bool> {
+        let tag = LockTag::Transaction(xid);
+        let ended = self.acquire(tag.clone(), LockMode::Share, wait)?;
+        if ended {
+            self.mark.locks.release(self.id, tag, LockMode::Share);
+        }
+        Ok(ended)
+    }
+}
+
 /// One transaction. Dropping it without commit or abort aborts it.
 #[derive(Debug)]
 pub struct Transaction {
@@ -125,6 +203,8 @@ pub struct Transaction {
     drop_always: Vec<RelFileId>,
     /// How many times the catalogs were marked changed.
     catalog_marks: u64,
+    /// Shared with the plans that lock rows.
+    row_mark: Arc<RowLockMark>,
 }
 
 impl Transaction {
@@ -135,6 +215,10 @@ impl Transaction {
         policy: WaitPolicy,
     ) -> Self {
         let id = tm.begin();
+        let row_mark = Arc::new(RowLockMark {
+            locks: locks.clone(),
+            used: AtomicBool::new(false),
+        });
         Self {
             tm,
             locks,
@@ -157,6 +241,7 @@ impl Transaction {
             undo: Vec::new(),
             drop_always: Vec::new(),
             catalog_marks: 0,
+            row_mark,
         }
     }
 
@@ -346,6 +431,28 @@ impl Transaction {
             self.policy,
             self.interrupt.as_ref(),
         )?)
+    }
+
+    /// Releases one [`Transaction::lock_key`].
+    pub fn unlock_key(&self, index: RelFileId, key: Vec<u8>, mode: LockMode) {
+        self.locks
+            .release(self.id, LockTag::Key { index, key }, mode);
+    }
+
+    /// What a plan needs to lock rows for this transaction.
+    pub fn row_locker(&self) -> RowLocker {
+        RowLocker {
+            mark: self.row_mark.clone(),
+            id: self.id,
+            policy: self.policy,
+            interrupt: self.interrupt.clone(),
+            isolation: self.isolation,
+        }
+    }
+
+    /// See [`LockManager::rows_may_be_locked`].
+    pub fn rows_may_be_locked(&self) -> bool {
+        self.locks.rows_may_be_locked()
     }
 
     /// Deletes `rel`'s file if this transaction aborts (it created it).

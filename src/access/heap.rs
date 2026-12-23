@@ -29,6 +29,7 @@
 //! replayed independently. An update that moves to another page locks both
 //! pages in block order and logs one record, so it is atomic after a crash.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -295,16 +296,39 @@ impl HeapFile {
     /// heap_delete with HeapTupleSatisfiesUpdate). Does not wait; see
     /// [`HeapFile::delete_waiting`].
     pub fn delete_mvcc(&self, tid: Tid, txn: &mut Transaction) -> Result<TmResult> {
+        self.delete_unlocked(tid, txn, true)?
+            .ok_or(HeapError::Redo("row lock checked twice"))
+    }
+
+    /// [`HeapFile::delete_mvcc`], but `None` (and nothing changed) if SELECT
+    /// FOR UPDATE may have locked the row and the caller does not hold its
+    /// key lock (`holds_key`).
+    pub fn delete_unlocked(
+        &self,
+        tid: Tid,
+        txn: &mut Transaction,
+        holds_key: bool,
+    ) -> Result<Option<TmResult>> {
         let xid = txn.write_xid()?;
         let cid = txn.command_id();
         let tm = txn.tm();
-        let r = self.delete_checked(tid, xid, cid, &|page| {
-            satisfies_update(page, tid, xid, cid, tm)
+        let blocked = Cell::new(false);
+        let r = self.delete_checked(tid, xid, cid, &|page| match satisfies_update(
+            page, tid, xid, cid, tm,
+        )? {
+            None if !holds_key && txn.rows_may_be_locked() && !inserted_by(page, tid, xid)? => {
+                blocked.set(true);
+                Ok(Some(TmResult::Invisible))
+            }
+            r => Ok(r),
         })?;
+        if blocked.get() {
+            return Ok(None);
+        }
         if let TmResult::Ok(_) = r {
             txn.record_undo(self.undo_entry(tid, UndoKind::Deleted));
         }
-        Ok(r)
+        Ok(Some(r))
     }
 
     fn delete_checked(
@@ -355,17 +379,54 @@ impl HeapFile {
         txn: &mut Transaction,
         hot: bool,
     ) -> Result<TmResult> {
+        self.update_unlocked(tid, new_tuple, txn, hot, true)?
+            .ok_or(HeapError::Redo("row lock checked twice"))
+    }
+
+    /// [`HeapFile::update_mvcc`] with the row lock check of
+    /// [`HeapFile::delete_unlocked`].
+    pub fn update_unlocked(
+        &self,
+        tid: Tid,
+        new_tuple: &[u8],
+        txn: &mut Transaction,
+        hot: bool,
+        holds_key: bool,
+    ) -> Result<Option<TmResult>> {
         let xid = txn.write_xid()?;
         let cid = txn.command_id();
         let tm = txn.tm();
+        let blocked = Cell::new(false);
         let r = self.update_checked(tid, new_tuple, xid, cid, Some(tm), hot, &|page| {
-            satisfies_update(page, tid, xid, cid, tm)
+            match satisfies_update(page, tid, xid, cid, tm)? {
+                None if !holds_key && txn.rows_may_be_locked() && !inserted_by(page, tid, xid)? => {
+                    blocked.set(true);
+                    Ok(Some(TmResult::Invisible))
+                }
+                r => Ok(r),
+            }
         })?;
+        if blocked.get() {
+            return Ok(None);
+        }
         if let TmResult::Ok(new) = r {
             txn.record_undo(self.undo_entry(tid, UndoKind::Deleted));
             txn.record_undo(self.undo_entry(new, UndoKind::Inserted));
         }
-        Ok(r)
+        Ok(Some(r))
+    }
+
+    /// Whether the transaction `me` could update the version at `tid` now
+    /// (`None`: it could), without changing it.
+    pub fn row_state(
+        &self,
+        tid: Tid,
+        me: &Me,
+        tm: &dyn TransactionManager,
+    ) -> Result<Option<TmResult>> {
+        let pin = self.pool.fetch(self.tag(tid.blk))?;
+        let page = pin.read();
+        satisfies_update(&page, tid, me.xid.unwrap_or(Xid::INVALID), me.cid, tm)
     }
 
     /// The new version goes on the same page when it fits, if need be
@@ -544,34 +605,60 @@ impl HeapFile {
         tm: &dyn TransactionManager,
         matches: &dyn Fn(&[u8]) -> bool,
     ) -> Result<Option<(crate::access::btree::UniqueCheck, Tid, Vec<u8>)>> {
-        for (at, t) in self.chain(tid)? {
-            if !matches(&t) {
-                continue;
+        let mut found = None;
+        self.visit_chain(tid, |at, t| -> Result<bool> {
+            if matches(t) {
+                match unique_state(&TupleHeader::decode(t)?, me, tm)? {
+                    crate::access::btree::UniqueCheck::Ignore => {}
+                    other => found = Some((other, at, t.to_vec())),
+                }
             }
-            match unique_state(&TupleHeader::decode(&t)?, me, tm)? {
-                crate::access::btree::UniqueCheck::Ignore => {}
-                other => return Ok(Some((other, at, t))),
-            }
-        }
-        Ok(None)
+            Ok(found.is_none())
+        })?;
+        Ok(found)
     }
 
     /// Every version of the HOT chain that starts at `tid` (through a
     /// redirect), oldest first. Empty if `tid` holds nothing.
     pub fn chain(&self, tid: Tid) -> Result<Vec<(Tid, Vec<u8>)>> {
-        let pin = self.pool.fetch(self.tag(tid.blk))?;
+        let mut out = Vec::new();
+        self.visit_chain(tid, |tid, t| -> Result<bool> {
+            out.push((tid, t.to_vec()));
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Calls `visit` for the versions [`HeapFile::chain`] returns, until it
+    /// returns false, holding the page latch.
+    ///
+    /// Whether a version counts *now* (not in a snapshot) must be decided
+    /// in here: a header copied while its transaction ran says nothing once
+    /// that transaction has committed, for it may have undone the change in
+    /// between (ROLLBACK TO SAVEPOINT). Under the latch, a transaction seen
+    /// as committed has done its undoing before we read the header.
+    pub fn visit_chain<E: From<HeapError>>(
+        &self,
+        tid: Tid,
+        mut visit: impl FnMut(Tid, &[u8]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(), E> {
+        let pin = self
+            .pool
+            .fetch(self.tag(tid.blk))
+            .map_err(HeapError::from)?;
         let page = pin.read();
         if is_new_page(&page) {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let p = SlottedPage::open(&page[..])?;
-        let mut out = Vec::new();
+        let p = SlottedPage::open(&page[..]).map_err(HeapError::from)?;
         for slot in chain_slots(&p, tid.blk, tid.slot)? {
-            if let Some(t) = p.get_item(slot) {
-                out.push((Tid { blk: tid.blk, slot }, t.to_vec()));
+            if let Some(t) = p.get_item(slot)
+                && !visit(Tid { blk: tid.blk, slot }, t)?
+            {
+                break;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Copies the version of the HOT chain at `tid` visible to `snap`, with
@@ -708,13 +795,23 @@ impl HeapFile {
     /// PostgreSQL's EvalPlanQual fetch). `None` if the row was deleted.
     pub fn latest_version(&self, mut tid: Tid, tm: &dyn TransactionManager) -> Result<Option<Tid>> {
         loop {
-            let Some(t) = self.fetch(tid)? else {
-                return Ok(None);
+            let h = {
+                // Decided under the latch: see `visit_chain`.
+                let pin = self.pool.fetch(self.tag(tid.blk))?;
+                let page = pin.read();
+                if is_new_page(&page) {
+                    return Ok(None);
+                }
+                let p = SlottedPage::open(&page[..])?;
+                let Some(t) = p.get_item(tid.slot) else {
+                    return Ok(None);
+                };
+                let h = TupleHeader::decode(t)?;
+                if !h.xmax.is_valid() || tm.status(h.xmax)? != XidStatus::Committed {
+                    return Ok(Some(tid));
+                }
+                h
             };
-            let h = TupleHeader::decode(&t)?;
-            if !h.xmax.is_valid() || tm.status(h.xmax)? != XidStatus::Committed {
-                return Ok(Some(tid));
-            }
             if h.ctid == tid {
                 return Ok(None); // deleted
             }
@@ -1091,10 +1188,26 @@ impl HeapFile {
         BufferTag { rel: self.rel, blk }
     }
 
-    /// Every tuple version on block `blk`, regardless of visibility (for
-    /// index builds).
-    pub fn page_tuples(&self, blk: BlockNumber) -> Result<Vec<(Tid, Vec<u8>)>> {
-        self.read_page(blk)
+    /// Calls `visit` for every tuple stored in block `blk`, dead or alive,
+    /// holding the page latch (see [`HeapFile::visit_chain`]).
+    pub fn visit_page<E: From<HeapError>>(
+        &self,
+        blk: BlockNumber,
+        mut visit: impl FnMut(Tid, &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let pin = self.pool.fetch(self.tag(blk)).map_err(HeapError::from)?;
+        let page = pin.read();
+        if is_new_page(&page) {
+            return Ok(());
+        }
+        let p = SlottedPage::open(&page[..]).map_err(HeapError::from)?;
+        for n in 0..p.slot_count() {
+            let slot = SlotId(n);
+            if let Some(t) = p.get_item(slot) {
+                visit(Tid { blk, slot }, t)?;
+            }
+        }
+        Ok(())
     }
 
     /// Copies the tuples of one page under its shared lock.
@@ -1356,9 +1469,19 @@ fn satisfies_update(
     })
 }
 
+/// Whether transaction `xid` wrote the version at `tid`. Others cannot have
+/// locked it: they would have waited for `xid`.
+fn inserted_by(page: &[u8], tid: Tid, xid: Xid) -> Result<bool> {
+    let p = SlottedPage::open(page)?;
+    let item = p
+        .get_item(tid.slot)
+        .ok_or(HeapError::TupleNotFound { tid })?;
+    Ok(TupleHeader::decode(item)?.xmin == xid)
+}
+
 /// Applies the waiting and isolation rules to a DML result: `None` means
 /// "waited for the other transaction, retry".
-fn resolve(r: TmResult, txn: &mut Transaction) -> Result<Option<TmResult>> {
+pub fn resolve(r: TmResult, txn: &mut Transaction) -> Result<Option<TmResult>> {
     match r {
         TmResult::BeingModified(x) => {
             txn.wait_for(x)?;

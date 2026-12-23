@@ -334,6 +334,11 @@ impl Database {
         Ok(r?)
     }
 
+    #[cfg(test)]
+    pub(super) fn locks(&self) -> &LockManager {
+        &self.locks
+    }
+
     pub fn session(self: &Arc<Self>) -> Session {
         let pid = self.activity.register("tidemark", "tidemark");
         let interrupt = Interrupt::new();
@@ -2307,6 +2312,7 @@ impl Session {
                 cid: txn.command_id(),
             },
             interrupt: txn.interrupt().cloned(),
+            locker: self.db.reader.is_none().then(|| txn.row_locker()),
         })
     }
 

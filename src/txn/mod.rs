@@ -19,7 +19,7 @@ pub use manager::LocalTxnManager;
 pub use procarray::ProcArray;
 pub use running::{RunningXacts, is_running_xacts};
 pub use snapshot::Snapshot;
-pub use transaction::{Isolation, Transaction, TransactionError, UndoEntry, UndoKind};
+pub use transaction::{Isolation, RowLocker, Transaction, TransactionError, UndoEntry, UndoKind};
 
 use std::fmt;
 

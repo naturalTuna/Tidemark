@@ -14,7 +14,8 @@ use super::error::{Result, SqlError};
 use super::expr::{
     BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, in_set, is_true,
 };
-use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey};
+use super::lock_rows::LockRows;
+use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey, tid_value};
 use crate::access::btree::BTree;
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{Tid, TupleDesc, deform_tuple};
@@ -22,7 +23,7 @@ use crate::access::visibility::Me;
 use crate::buffer::BufferPool;
 use crate::interrupt::Interrupt;
 use crate::storage::page::BlockNumber;
-use crate::txn::{Snapshot, TransactionManager};
+use crate::txn::{RowLocker, Snapshot, TransactionManager};
 use crate::types::{DataType, Numeric, Value};
 
 pub type Row = Vec<Value>;
@@ -41,6 +42,8 @@ pub struct ExecEnv {
     pub me: Me,
     /// The session's statement interrupt (`None`: cannot be interrupted).
     pub interrupt: Option<Interrupt>,
+    /// Takes row locks (`None`: a reader node, where nothing is locked).
+    pub locker: Option<RowLocker>,
 }
 
 impl ExecEnv {
@@ -108,7 +111,7 @@ fn eval_all(exprs: &[Expr], row: &[Value]) -> Result<Row> {
     exprs.iter().map(|e| e.eval(row)).collect()
 }
 
-fn passes(filter: &Option<Expr>, row: &[Value]) -> Result<bool> {
+pub(super) fn passes(filter: &Option<Expr>, row: &[Value]) -> Result<bool> {
     Ok(match filter {
         Some(f) => is_true(&f.eval(row)?),
         None => true,
@@ -314,6 +317,17 @@ pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
             )?))
         }
         _ => Err(SqlError::internal("not a table scan")),
+    }
+}
+
+struct TidScan(TableScan);
+
+impl Operator for TidScan {
+    fn next(&mut self) -> Result<Option<Row>> {
+        Ok(self.0.next_with_tid()?.map(|(tid, mut row)| {
+            row.push(tid_value(tid));
+            row
+        }))
     }
 }
 
@@ -1259,6 +1273,11 @@ fn build_with(
             remaining: *limit,
             skip: *offset,
         }),
+        Plan::TidScan { input } => Box::new(TidScan(table_scan(input, env)?)),
+        Plan::LockRows { input, .. } => {
+            let input = build_with(input, env, ins.as_deref_mut())?;
+            Box::new(LockRows::new(plan, input, env)?)
+        }
         Plan::Append { inputs } => Box::new(Append {
             inputs: inputs
                 .iter()
@@ -1314,7 +1333,11 @@ fn build_with(
     Ok(match ins {
         None => op,
         Some(ins) => {
-            let stats = ins.node(plan);
+            // A TID scan is shown as the scan inside it.
+            let stats = ins.node(match plan {
+                Plan::TidScan { input } => input,
+                p => p,
+            });
             stats.borrow_mut().total += start.elapsed();
             Box::new(Timed { input: op, stats })
         }

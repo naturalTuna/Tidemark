@@ -14,9 +14,9 @@ use super::datum::parse_value;
 use super::error::{Result, SqlError, code};
 use super::expr::{BinOp, CastMode, Expr, Func, SubKind, SubPlan, cast};
 use super::params::{self, ParamType};
-use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, SortKey};
+use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, RowWait, SortKey};
 use super::sysviews;
-use crate::catalog::{Catalog, Column, FkAction, Privileges, RelKind, RelationInfo};
+use crate::catalog::{Catalog, Column, FkAction, IndexInfo, Privileges, RelKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::stats::StatsCollector;
 use crate::storage::backend::RelFileId;
@@ -364,6 +364,14 @@ pub struct CopyTarget {
     /// The DEFAULT of each table column (NULL if none).
     pub defaults: Vec<Expr>,
     pub rules: Rules,
+}
+
+/// What SELECT ... FOR UPDATE locks.
+struct LockTarget {
+    table: Arc<RelationInfo>,
+    indexes: Vec<IndexInfo>,
+    filter: Option<Expr>,
+    wait: RowWait,
 }
 
 /// An aggregate call as written.
@@ -2393,7 +2401,7 @@ impl<'a> Binder<'a> {
 
     fn bind_set_expr(&mut self, e: &ast::SetExpr) -> Result<(Plan, Vec<OutCol>)> {
         match e {
-            ast::SetExpr::Select(s) => self.bind_select(s, &[], false),
+            ast::SetExpr::Select(s) => self.bind_select(s, &[], false, None),
             ast::SetExpr::Values(v) => self.bind_values(v),
             ast::SetExpr::Query(q) => self.bind_query(q),
             ast::SetExpr::SetOperation {
@@ -2523,13 +2531,27 @@ impl<'a> Binder<'a> {
     fn bind_query_body(&mut self, q: &ast::Query) -> Result<(Plan, Vec<OutCol>)> {
         // Only for this query's own select list, not for its CTEs.
         let top = std::mem::take(&mut self.top);
-        if q.fetch.is_some()
-            || !q.locks.is_empty()
-            || q.for_clause.is_some()
-            || !q.pipe_operators.is_empty()
-        {
+        if q.fetch.is_some() || q.for_clause.is_some() || !q.pipe_operators.is_empty() {
             return Err(SqlError::unsupported(format!("query {q}")));
         }
+        let lock = match q.locks.as_slice() {
+            [] => None,
+            [l] if l.lock_type == ast::LockType::Update => {
+                let not_with = match q.body.as_ref() {
+                    ast::SetExpr::Select(_) => None,
+                    ast::SetExpr::SetOperation { .. } => {
+                        Some("is not allowed with UNION/INTERSECT/EXCEPT")
+                    }
+                    ast::SetExpr::Values(_) => Some("cannot be applied to VALUES"),
+                    _ => Some("is not supported here"),
+                };
+                if let Some(w) = not_with {
+                    return Err(err(code::FEATURE_NOT_SUPPORTED, format!("FOR UPDATE {w}")));
+                }
+                Some(l)
+            }
+            [l, ..] => return Err(SqlError::unsupported(l.to_string())),
+        };
         if let Some(w) = &q.with {
             self.bind_with(w)?;
         }
@@ -2543,7 +2565,7 @@ impl<'a> Binder<'a> {
         };
         let (limit, offset) = self.bind_limit(q.limit_clause.as_ref())?;
         let (mut plan, columns) = match q.body.as_ref() {
-            ast::SetExpr::Select(s) => self.bind_select(s, order, top)?,
+            ast::SetExpr::Select(s) => self.bind_select(s, order, top, lock)?,
             ast::SetExpr::Values(v) => {
                 if !order.is_empty() {
                     return Err(SqlError::unsupported("ORDER BY on VALUES"));
@@ -2705,7 +2727,6 @@ impl<'a> Binder<'a> {
                 ) if wildcard_plain(o) => {
                     let t = object_name(n)?;
                     let mut any = false;
-                    self.reads_target |= self.outer.is_empty();
                     for (i, c) in scope.cols.iter().enumerate() {
                         if c.table == t {
                             any = true;
@@ -2747,11 +2768,59 @@ impl<'a> Binder<'a> {
         ))
     }
 
+    /// The table FOR UPDATE locks: the only one in FROM (`plan`, before
+    /// WHERE), which `scope` shows.
+    fn lock_target(
+        &mut self,
+        l: &ast::LockClause,
+        plan: &Plan,
+        scope: &Scope,
+    ) -> Result<LockTarget> {
+        let Plan::Scan { table, .. } = plan else {
+            return Err(SqlError::unsupported(
+                "FOR UPDATE on anything but a single table",
+            ));
+        };
+        if let Some(of) = &l.of {
+            let n = object_name(of)?;
+            if scope.cols.first().is_none_or(|c| c.table != n) {
+                return Err(err(
+                    code::UNDEFINED_TABLE,
+                    format!("relation \"{n}\" in FOR UPDATE clause not found in FROM clause"),
+                ));
+            }
+        }
+        if table.oid < FIRST_USER_OID {
+            return Err(SqlError::unsupported("FOR UPDATE on a system table"));
+        }
+        self.require(table, Privileges::UPDATE)?;
+        self.txn
+            .lock_relation(RelFileId(table.oid), LockMode::RowShare)?;
+        let mut indexes = self.cat.indexes_of(self.txn, table.oid)?;
+        if super::writer::row_lock_index(table, indexes.iter()).is_none() {
+            return Err(SqlError::unsupported(
+                "FOR UPDATE on a table without a primary key or a unique index on NOT NULL columns",
+            ));
+        }
+        indexes.retain(|i| i.unique);
+        Ok(LockTarget {
+            table: table.clone(),
+            indexes,
+            filter: None,
+            wait: match l.nonblock {
+                None => RowWait::Wait,
+                Some(ast::NonBlock::Nowait) => RowWait::Fail,
+                Some(ast::NonBlock::SkipLocked) => RowWait::Skip,
+            },
+        })
+    }
+
     fn bind_select(
         &mut self,
         s: &ast::Select,
         order: &[ast::OrderByExpr],
         top: bool,
+        lock: Option<&ast::LockClause>,
     ) -> Result<(Plan, Vec<OutCol>)> {
         if s.top.is_some()
             || s.into.is_some()
@@ -2772,8 +2841,18 @@ impl<'a> Binder<'a> {
             Some(other) => return Err(SqlError::unsupported(format!("{other}"))),
         };
         let (mut plan, scope) = self.bind_from(&s.from)?;
+        let mut target = None;
+        if let Some(l) = lock {
+            target = Some(self.lock_target(l, &plan, &scope)?);
+            plan = Plan::TidScan {
+                input: Box::new(plan),
+            };
+        }
         if let Some(w) = &s.selection {
             let pred = self.bind_bool(w, &scope, Clause::Where)?;
+            if let Some(t) = &mut target {
+                t.filter = Some(pred.clone());
+            }
             plan = Plan::Filter {
                 input: Box::new(plan),
                 pred,
@@ -2839,6 +2918,25 @@ impl<'a> Binder<'a> {
         }
 
         let aggregated = !groups.is_empty() || !self.aggs.is_empty() || having.is_some();
+        if lock.is_some() {
+            let with = if distinct {
+                "DISTINCT clause"
+            } else if !groups.is_empty() {
+                "GROUP BY clause"
+            } else if having.is_some() {
+                "HAVING clause"
+            } else if aggregated {
+                "aggregate functions"
+            } else {
+                ""
+            };
+            if !with.is_empty() {
+                return Err(err(
+                    code::FEATURE_NOT_SUPPORTED,
+                    format!("FOR UPDATE is not allowed with {with}"),
+                ));
+            }
+        }
         let mut columns = Vec::new();
         let mut exprs = Vec::new();
         for it in &items {
@@ -2913,6 +3011,10 @@ impl<'a> Binder<'a> {
             }
         }
         let hidden = exprs.len() > visible;
+        let shown = target.is_some().then(|| exprs[..visible].to_vec());
+        if let Some(t) = &target {
+            exprs.push(Expr::Column(t.table.columns.len())); // the TID
+        }
         plan = Plan::Project {
             input: Box::new(plan),
             exprs,
@@ -2928,7 +3030,18 @@ impl<'a> Binder<'a> {
                 keys: sort_keys,
             };
         }
-        if hidden {
+        if let (Some(t), Some(exprs)) = (target, shown) {
+            // Above the sort and below LIMIT, as in PostgreSQL: only rows
+            // that are returned get locked.
+            plan = Plan::LockRows {
+                input: Box::new(plan),
+                table: t.table,
+                indexes: t.indexes,
+                filter: t.filter,
+                exprs,
+                wait: t.wait,
+            };
+        } else if hidden {
             plan = Plan::Project {
                 input: Box::new(plan),
                 exprs: (0..visible).map(Expr::Column).collect(),

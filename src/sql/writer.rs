@@ -11,10 +11,11 @@ use super::error::{Result, SqlError, code};
 use super::expr::{CastMode, cast};
 use super::ri::{self, FkIn};
 use crate::access::btree::BTree;
-use crate::access::heap::{HeapFile, TmResult};
+use crate::access::heap::{self, HeapFile, TmResult};
 use crate::access::tuple::{Tid, deform_tuple, form_tuple};
 use crate::buffer::BufferPool;
 use crate::catalog::{Catalog, CatalogError, FkAction, IndexInfo, RelationInfo};
+use crate::lock::LockMode;
 use crate::txn::Transaction;
 use crate::types::Value;
 
@@ -175,7 +176,9 @@ impl<'a> Writer<'a> {
                 break;
             }
         }
-        let r = tw.heap.update_waiting(tid, &t, txn, hot)?;
+        let r = change_row(txn, tw, old, &mut |txn, holds_key| {
+            tw.heap.update_unlocked(tid, &t, txn, hot, holds_key)
+        })?;
         let TmResult::Ok(new_tid) = r else {
             return Ok(r);
         };
@@ -206,7 +209,9 @@ impl<'a> Writer<'a> {
         tid: Tid,
         old: &[Value],
     ) -> Result<TmResult> {
-        let r = tw.heap.delete_waiting(tid, txn)?;
+        let r = change_row(txn, tw, old, &mut |txn, holds_key| {
+            tw.heap.delete_unlocked(tid, txn, holds_key)
+        })?;
         if let TmResult::Ok(_) = r {
             txn.count_delete(tw.table.oid);
             for fk in &tw.rules.fk_in {
@@ -334,6 +339,58 @@ impl<'a> Writer<'a> {
                 .bind_default(c, &parse_expr(text)?)?
                 .eval(&[]),
             None => Ok(Value::Null),
+        }
+    }
+}
+
+/// The index whose keys stand for the rows of `table` in row locks: the
+/// primary key, or else the oldest unique index on NOT NULL columns.
+pub fn row_lock_index<'a>(
+    table: &RelationInfo,
+    indexes: impl Iterator<Item = &'a IndexInfo>,
+) -> Option<&'a IndexInfo> {
+    indexes
+        .filter(|i| {
+            i.unique
+                && i.columns.iter().all(|&c| {
+                    table
+                        .columns
+                        .get(usize::from(c) - 1)
+                        .is_some_and(|c| c.not_null)
+                })
+        })
+        .min_by_key(|i| (!i.primary, i.oid))
+}
+
+/// Updates or deletes the row `old` with `attempt`, waiting for concurrent
+/// writers (see [`HeapFile::delete_waiting`]) and for SELECT FOR UPDATE.
+/// `attempt` is told whether the row's key lock is held. The lock is taken
+/// only when some transaction locks rows, and only for the attempt: from
+/// then on the row's xmax keeps others away.
+fn change_row(
+    txn: &mut Transaction,
+    tw: &TableWriter,
+    old: &[Value],
+    attempt: &mut dyn FnMut(&mut Transaction, bool) -> heap::Result<Option<TmResult>>,
+) -> Result<TmResult> {
+    loop {
+        let r = match attempt(txn, false)? {
+            Some(r) => Some(r),
+            None => match row_lock_index(&tw.table, tw.indexes.iter().map(|(i, _)| i)) {
+                // Its rows cannot be locked.
+                None => attempt(txn, true)?,
+                Some(idx) => {
+                    let key = Catalog::index_key(&tw.table, idx, old)?;
+                    txn.lock_key(idx.rel, key.clone(), LockMode::RowShare)?;
+                    let r = attempt(txn, true);
+                    txn.unlock_key(idx.rel, key, LockMode::RowShare);
+                    r?
+                }
+            },
+        };
+        let r = r.ok_or_else(|| SqlError::internal("row change without its key lock"))?;
+        if let Some(r) = heap::resolve(r, txn)? {
+            return Ok(r);
         }
     }
 }

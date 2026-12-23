@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-23 (새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-23 (운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -252,6 +252,17 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    - 실패: `tests/fencing.rs`에서 `a_primary_writes_only_under_the_witness_lease`(376행), 재실행에서 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`(1049행)가 각각 1회 "connection closed". 첫 실패 무렵 dmesg에 52초 멈춤("Long readout interval"), 재실행 중 10ms sleep이 최대 3.76초 늦음(lease 2초). 이 VM도 타이머가 늦어 lease가 만료된 것으로 추정. 첫 테스트는 단독 3회 통과, `TIDEMARK_TEST_TIME_SCALE=5`로 fencing 7개 모두 통과했지만 그때는 지연도 최대 0.88초로 작아 확정은 아니다.
    - 2026-12-22 17:00에 예약한 4 vCPU 측정은 실행되지 않았다: 이전 VM의 디스크가 가득 차 atd가 출력 파일을 만들지 못했다. 결과 없음. 새 VM에서 2026-12-23 12:30으로 다시 예약(`docs/notes.md` "Unattended 4-vCPU run").
 
+30. (완료, 2026-12-23) 운영 기능 묶음. 단위 5개. `docs/notes.md` "Operating the server"에 추천대로 정한 항목으로 기록(DESIGN 반영 대기: "reload 없음", "sd_notify 없음", Type=simple을 바꾼다).
+   - `fdf137d` `pg_terminate_backend(pid)`: idle, 실행 중, 잠금 대기, TLS 세션을 모두 끊는다(FATAL 57P01, 트랜잭션 롤백, 잠금 해제). 권한은 pg_cancel_backend와 같다.
+   - `0974657` `idle_in_transaction_session_timeout`(기본 0): 트랜잭션을 연 채 노는 세션을 FATAL 25P03으로 끊는다.
+   - `30daacd` sd_notify: 복구가 끝나고 포트가 열린 뒤 READY, 종료 시 STOPPING. unit은 Type=notify.
+   - `32d203c` SIGHUP reload: 설정 파일과 TLS 인증서를 다시 읽는다. 오류가 있으면 아무것도 바꾸지 않고, 재시작이 필요한 설정은 로그로 알린다. 열린 세션도 SET하지 않은 값은 따라온다.
+   - `47b938f` `pg_reload_conf()`와 뷰 `tm_settings`(현재 값, 기본값, reload/restart, 재시작 대기 여부).
+   - `369f565` 테스트 수정: `catalog::tests::a_lock_waiter_reads_the_definition_committed_before_it`가 전체 실행 중 1회 실패했다. 50ms sleep 안에 다른 스레드가 첫 조회를 마친다는 가정 때문(제품 문제 아님). 잠금 대기 상태를 확인하고 진행하게 고쳤다.
+   각 단위에서 전체 테스트(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과. 마지막 단위 666개.
+   남은 한계: 읽지 않는 클라이언트에 쓰느라 막힌 세션은 쓰기가 끝나야 종료된다. replication_mode, 포트, 메모리 설정은 재시작이 필요하다. 대기 사본은 승격이나 재시작 때 설정을 다시 읽는다.
+   다음 추천: (1) 12:30 4 vCPU 측정 결과 검토(29번). (2) 대기 사본이 writer epoch를 보지 않는 한계(38번). (3) GRANT(테이블 권한). (4) 체크포인트 분산 쓰기.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -272,11 +283,10 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 기능 한계(SQL·운영):
 - 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, INTERSECT/EXCEPT, 윈도 함수, LATERAL 없음.
 - information_schema/pg_catalog 없음(psql `\d`, GUI 도구, pg_dump 불가).
-- GRANT(테이블 권한), SASLprep, VALID UNTIL, 접속 수 제한, pg_terminate_backend, idle_in_transaction_session_timeout 없음.
-- 설정 reload(SIGHUP) 없음. (savepoint는 37번에서 해소)
+- GRANT(테이블 권한), SASLprep, VALID UNTIL, 접속 수 제한 없음. (pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
 
 빌드·배포(사용자 지적, 2026-12-16):
-- x86_64만(aarch64 타깃 없음), rpm/deb 패키지 없음, sd_notify(Type=notify) 없음, musl 정적 빌드는 동시 조회에서 최대 5배 느림(할당기 교체 후보), 컨테이너 이미지 없음, CI 없음.
+- x86_64만(aarch64 타깃 없음), rpm/deb 패키지 없음, musl 정적 빌드는 동시 조회에서 최대 5배 느림(할당기 교체 후보), 컨테이너 이미지 없음, CI 없음.
 
 HA 고도화(사용자 지적, 2026-12-16):
 - 승격 시 reader 세션이 끊김(PolarDB는 유지), 전환 시간 = lease 만료 + 크래시 복구(버퍼 풀 이어 쓰기 없음).

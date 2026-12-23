@@ -304,30 +304,14 @@ pub fn instantiate(mut bound: Bound, values: &[Value], now: TimestampMicros) -> 
         });
     }
     let mut f = |e: &mut Expr| instantiate_mut(e, values, now);
-    match &mut bound {
-        Bound::Query { plan, .. } => {
-            plan.for_each_expr(&mut f)?;
-            bind_all_index_bounds(plan)?;
-        }
-        Bound::Insert { source, .. } => {
-            source.for_each_expr(&mut f)?;
-            bind_all_index_bounds(source)?;
-        }
-        Bound::Update {
-            scan, assignments, ..
-        } => {
-            scan.for_each_expr(&mut f)?;
-            bind_all_index_bounds(scan)?;
-            for (_, e) in assignments {
-                f(e)?;
-                e.for_each_subplan(&mut |sp| bind_all_index_bounds(&mut sp.plan))?;
-            }
-        }
-        Bound::Delete { scan, .. } => {
-            scan.for_each_expr(&mut f)?;
-            bind_all_index_bounds(scan)?;
-        }
-        Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
+    let Some((plan, exprs)) = bound.parts_mut() else {
+        return Err(SqlError::internal("nested EXPLAIN"));
+    };
+    plan.for_each_expr(&mut f)?;
+    bind_all_index_bounds(plan)?;
+    for e in exprs {
+        f(e)?;
+        e.for_each_subplan(&mut |sp| bind_all_index_bounds(&mut sp.plan))?;
     }
     Ok(bound)
 }
@@ -354,10 +338,7 @@ pub(super) struct CachedPlan {
 impl CachedPlan {
     /// The result columns (`None`: the statement returns no rows).
     pub fn columns(&self) -> Option<&[OutCol]> {
-        match &self.bound {
-            Bound::Query { columns, .. } | Bound::Explain { columns, .. } => Some(columns),
-            _ => None,
-        }
+        self.bound.columns()
     }
 }
 

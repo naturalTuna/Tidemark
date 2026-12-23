@@ -644,10 +644,6 @@ fn union_and_union_all() {
         .code,
         code::FEATURE_NOT_SUPPORTED
     );
-    assert_eq!(
-        fails(&mut s, "SELECT 1 INTERSECT SELECT 1").code,
-        code::FEATURE_NOT_SUPPORTED
-    );
 }
 
 #[test]

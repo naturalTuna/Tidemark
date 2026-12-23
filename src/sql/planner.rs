@@ -217,6 +217,20 @@ fn push(plan: Plan, mut preds: Vec<Expr>) -> Plan {
             },
             preds,
         ),
+        // A row's copies all pass or all fail, so filtering either side
+        // first keeps the counts; the right side filtered too is less to
+        // hash.
+        Plan::SetOp {
+            left,
+            right,
+            except,
+            all,
+        } => Plan::SetOp {
+            left: Box::new(push(*left, preds.clone())),
+            right: Box::new(push(*right, preds)),
+            except,
+            all,
+        },
         Plan::Sort { input, keys } => Plan::Sort {
             input: Box::new(push(*input, preds)),
             keys,
@@ -386,6 +400,17 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
                 .into_iter()
                 .map(|i| physical(i, indexes))
                 .collect::<Result<_>>()?,
+        },
+        Plan::SetOp {
+            left,
+            right,
+            except,
+            all,
+        } => Plan::SetOp {
+            left: boxed(*left, indexes)?,
+            right: boxed(*right, indexes)?,
+            except,
+            all,
         },
         Plan::RecursiveUnion {
             base,

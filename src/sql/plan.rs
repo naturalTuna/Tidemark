@@ -146,6 +146,14 @@ pub enum Plan {
     Append {
         inputs: Vec<Plan>,
     },
+    /// INTERSECT or EXCEPT [ALL]: rows compared as DISTINCT does (NULLs are
+    /// equal), in the left input's order.
+    SetOp {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        except: bool,
+        all: bool,
+    },
     /// WITH RECURSIVE: the rows of `base`, then of `step` run again over
     /// the rows the previous round produced (the [`Plan::WorkTable`] with
     /// the same `id` inside it), until a round produces none. `distinct`
@@ -182,6 +190,7 @@ impl Plan {
             }
             Plan::Aggregate { group_by, aggs, .. } => group_by.len() + aggs.len(),
             Plan::Append { inputs } => inputs.first().map_or(0, Plan::width),
+            Plan::SetOp { left, .. } => left.width(),
             Plan::RecursiveUnion { base, .. } => base.width(),
             Plan::WorkTable { columns, .. } => columns.len(),
         }
@@ -199,7 +208,9 @@ impl Plan {
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::Limit { input, .. } => vec![input],
-            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+            Plan::NestedLoop { left, right, .. }
+            | Plan::HashJoin { left, right, .. }
+            | Plan::SetOp { left, right, .. } => {
                 vec![left, right]
             }
             Plan::RecursiveUnion { base, step, .. } => vec![base, step],
@@ -220,7 +231,9 @@ impl Plan {
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::Limit { input, .. } => vec![input],
-            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+            Plan::NestedLoop { left, right, .. }
+            | Plan::HashJoin { left, right, .. }
+            | Plan::SetOp { left, right, .. } => {
                 vec![left, right]
             }
             Plan::RecursiveUnion { base, step, .. } => vec![base, step],
@@ -308,6 +321,10 @@ impl Plan {
             }
             Plan::Distinct { input } | Plan::Limit { input, .. } => input.for_each_expr(f),
             Plan::Append { inputs } => inputs.iter_mut().try_for_each(|i| i.for_each_expr(f)),
+            Plan::SetOp { left, right, .. } => {
+                left.for_each_expr(f)?;
+                right.for_each_expr(f)
+            }
             Plan::RecursiveUnion { base, step, .. } => {
                 base.for_each_expr(f)?;
                 step.for_each_expr(f)

@@ -28,6 +28,52 @@ use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 /// aggregation layout is known (no real row is this wide).
 const AGG_MARK: usize = 1 << 40;
 
+/// RETURNING: expressions over the row written (for DELETE, removed).
+#[derive(Debug, Clone)]
+pub struct Returning {
+    pub exprs: Vec<Expr>,
+    pub columns: Vec<OutCol>,
+}
+
+impl Bound {
+    /// The result columns (`None`: the statement returns no rows).
+    pub fn columns(&self) -> Option<&[OutCol]> {
+        match self {
+            Bound::Query { columns, .. } | Bound::Explain { columns, .. } => Some(columns),
+            Bound::Insert { returning, .. }
+            | Bound::Update { returning, .. }
+            | Bound::Delete { returning, .. } => returning.as_ref().map(|r| r.columns.as_slice()),
+        }
+    }
+
+    /// The statement's plan and its expressions outside the plan (SET,
+    /// RETURNING). `None` for EXPLAIN, whose statement is inside.
+    pub fn parts_mut(&mut self) -> Option<(&mut Plan, Vec<&mut Expr>)> {
+        let mut exprs = Vec::new();
+        let (plan, returning) = match self {
+            Bound::Query { plan, .. } => (plan, None),
+            Bound::Insert {
+                source, returning, ..
+            } => (source, returning.as_mut()),
+            Bound::Update {
+                scan,
+                assignments,
+                returning,
+                ..
+            } => {
+                exprs.extend(assignments.iter_mut().map(|(_, e)| e));
+                (scan, returning.as_mut())
+            }
+            Bound::Delete {
+                scan, returning, ..
+            } => (scan, returning.as_mut()),
+            Bound::Explain { .. } => return None,
+        };
+        exprs.extend(returning.into_iter().flat_map(|r| r.exprs.iter_mut()));
+        Some((plan, exprs))
+    }
+}
+
 /// A bound statement.
 #[derive(Debug, Clone)]
 pub enum Bound {
@@ -41,6 +87,7 @@ pub enum Bound {
         table: Arc<RelationInfo>,
         source: Plan,
         rules: Rules,
+        returning: Option<Returning>,
     },
     /// `scan` is a scan of `table` with the WHERE clause as its filter;
     /// assignments are (column index, expression over the old row).
@@ -49,11 +96,13 @@ pub enum Bound {
         scan: Plan,
         assignments: Vec<(usize, Expr)>,
         rules: Rules,
+        returning: Option<Returning>,
     },
     Delete {
         table: Arc<RelationInfo>,
         scan: Plan,
         rules: Rules,
+        returning: Option<Returning>,
     },
     /// EXPLAIN of the bound statement `inner` (with `analyze`, run and
     /// measured); `columns` is the single `QUERY PLAN` text column.
@@ -1510,6 +1559,7 @@ enum Clause {
     Default,
     /// FILTER of an aggregate.
     Filter,
+    Returning,
     /// SELECT list, HAVING, ORDER BY: aggregates allowed.
     Select,
 }
@@ -1526,6 +1576,7 @@ impl Clause {
             Clause::Check => "check constraints",
             Clause::Default => "DEFAULT expressions",
             Clause::Filter => "FILTER",
+            Clause::Returning => "RETURNING",
             Clause::Select => "SELECT",
         }
     }
@@ -1624,15 +1675,21 @@ fn relation_refs<V: sqlparser::ast::Visit>(v: &V, name: &str) -> usize {
     n
 }
 
-/// Whether a UNION keeps duplicates (ALL).
-fn union_all(op: &ast::SetOperator, q: &ast::SetQuantifier) -> Result<bool> {
-    if !matches!(op, ast::SetOperator::Union) {
-        return Err(SqlError::unsupported(format!("{op}")));
-    }
+/// The first recursive CTE referred to between two counts.
+fn changed_ref(before: &[(String, usize)], after: &[(String, usize)]) -> Option<String> {
+    before
+        .iter()
+        .zip(after)
+        .find(|(b, a)| b.1 != a.1)
+        .map(|(_, a)| a.0.clone())
+}
+
+/// Whether a set operation keeps duplicates (ALL).
+fn keeps_all(op: &ast::SetOperator, q: &ast::SetQuantifier) -> Result<bool> {
     match q {
         ast::SetQuantifier::All => Ok(true),
         ast::SetQuantifier::Distinct | ast::SetQuantifier::None => Ok(false),
-        other => Err(SqlError::unsupported(format!("UNION {other}"))),
+        other => Err(SqlError::unsupported(format!("{op} {other}"))),
     }
 }
 
@@ -1699,11 +1756,11 @@ fn untyped_columns(e: &ast::SetExpr, width: usize) -> Vec<bool> {
     }
 }
 
-fn same_width(l: &[OutCol], r: &[OutCol]) -> Result<()> {
+fn same_width(what: &str, l: &[OutCol], r: &[OutCol]) -> Result<()> {
     if l.len() != r.len() {
         return Err(err(
             code::SYNTAX_ERROR,
-            "each UNION query must have the same number of columns",
+            format!("each {what} query must have the same number of columns"),
         ));
     }
     Ok(())
@@ -2192,7 +2249,7 @@ impl<'a> Binder<'a> {
                 ),
             ));
         };
-        let all = union_all(op, set_quantifier)?;
+        let all = keeps_all(op, set_quantifier)?;
         if relation_refs(&**left, name) > 0 {
             return Err(err(
                 code::INVALID_RECURSION,
@@ -2229,7 +2286,7 @@ impl<'a> Binder<'a> {
             .map_or(0, |r| r.refs);
         self.ctes.truncate(mark);
         let (step, step_cols) = r?;
-        same_width(&columns, &step_cols)?;
+        same_width("UNION", &columns, &step_cols)?;
         let types: Vec<DataType> = columns.iter().map(|c| c.ty).collect();
         for (i, (b, s)) in columns.iter().zip(&step_cols).enumerate() {
             let overall = known(&common_type(
@@ -2267,6 +2324,14 @@ impl<'a> Binder<'a> {
     }
 
     /// Binds one side of a set operation (no ORDER BY of its own).
+    /// How often each open recursive CTE has been referred to so far.
+    fn self_refs(&self) -> Vec<(String, usize)> {
+        self.ctes
+            .iter()
+            .filter_map(|c| c.self_ref.as_ref().map(|r| (c.name.clone(), r.refs)))
+            .collect()
+    }
+
     fn bind_set_expr(&mut self, e: &ast::SetExpr) -> Result<(Plan, Vec<OutCol>)> {
         match e {
             ast::SetExpr::Select(s) => self.bind_select(s, &[], false),
@@ -2278,10 +2343,33 @@ impl<'a> Binder<'a> {
                 set_quantifier,
                 right,
             } => {
-                let all = union_all(op, set_quantifier)?;
+                let all = keeps_all(op, set_quantifier)?;
+                let what = match op {
+                    ast::SetOperator::Union => "UNION",
+                    ast::SetOperator::Intersect => "INTERSECT",
+                    ast::SetOperator::Except => "EXCEPT",
+                    other => return Err(SqlError::unsupported(format!("{other}"))),
+                };
+                let before = self.self_refs();
                 let (lp, lc) = self.bind_set_expr(left)?;
+                let between = self.self_refs();
                 let (rp, rc) = self.bind_set_expr(right)?;
-                same_width(&lc, &rc)?;
+                // A later round could take back rows an earlier one gave.
+                let changed = match what {
+                    "UNION" => None,
+                    "EXCEPT" if !all => changed_ref(&between, &self.self_refs()),
+                    "INTERSECT" if !all => None,
+                    _ => changed_ref(&before, &self.self_refs()),
+                };
+                if let Some(name) = changed {
+                    return Err(err(
+                        code::INVALID_RECURSION,
+                        format!(
+                            "recursive reference to query \"{name}\" must not appear within {what}"
+                        ),
+                    ));
+                }
+                same_width(what, &lc, &rc)?;
                 let lu = untyped_columns(left, lc.len());
                 let ru = untyped_columns(right, rc.len());
                 let ty = |c: &OutCol, untyped: bool| {
@@ -2293,10 +2381,7 @@ impl<'a> Binder<'a> {
                 };
                 let mut types = Vec::new();
                 for (i, (l, r)) in lc.iter().zip(&rc).enumerate() {
-                    types.push(known(&common_type(
-                        &[&ty(l, lu[i]), &ty(r, ru[i])],
-                        "UNION",
-                    )?)?);
+                    types.push(known(&common_type(&[&ty(l, lu[i]), &ty(r, ru[i])], what)?)?);
                 }
                 let columns = lc
                     .iter()
@@ -2306,11 +2391,19 @@ impl<'a> Binder<'a> {
                         ty: *t,
                     })
                     .collect();
+                let left = cast_columns(lp, &lc, &lu, &types)?;
+                let right = cast_columns(rp, &rc, &ru, &types)?;
+                if what != "UNION" {
+                    let plan = Plan::SetOp {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        except: what == "EXCEPT",
+                        all,
+                    };
+                    return Ok((plan, columns));
+                }
                 let plan = Plan::Append {
-                    inputs: vec![
-                        cast_columns(lp, &lc, &lu, &types)?,
-                        cast_columns(rp, &rc, &ru, &types)?,
-                    ],
+                    inputs: vec![left, right],
                 };
                 Ok((distinct_unless(all, plan), columns))
             }
@@ -2487,7 +2580,13 @@ impl<'a> Binder<'a> {
         Ok((Plan::Values { rows: out, width }, columns))
     }
 
-    fn expand_items(&mut self, s: &ast::Select, scope: &Scope, top: bool) -> Result<Vec<Item>> {
+    fn expand_items(
+        &mut self,
+        list: &[ast::SelectItem],
+        scope: &Scope,
+        clause: Clause,
+        top: bool,
+    ) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         let col_item = |i: usize, c: &ScopeCol| Item {
             expr: BExpr::known(Expr::Column(i), c.ty),
@@ -2495,7 +2594,7 @@ impl<'a> Binder<'a> {
             ast: None,
             signal: false,
         };
-        for p in &s.projection {
+        for p in list {
             if top {
                 let (e, name) = match p {
                     ast::SelectItem::UnnamedExpr(e) => (Some(e), column_name(e)),
@@ -2518,13 +2617,13 @@ impl<'a> Binder<'a> {
             }
             match p {
                 ast::SelectItem::UnnamedExpr(e) => items.push(Item {
-                    expr: self.bind_expr(e, scope, Clause::Select)?,
+                    expr: self.bind_expr(e, scope, clause)?,
                     name: column_name(e),
                     ast: Some(e.clone()),
                     signal: false,
                 }),
                 ast::SelectItem::ExprWithAlias { expr, alias } => items.push(Item {
-                    expr: self.bind_expr(expr, scope, Clause::Select)?,
+                    expr: self.bind_expr(expr, scope, clause)?,
                     name: ident(alias),
                     ast: Some(expr.clone()),
                     signal: false,
@@ -2536,6 +2635,7 @@ impl<'a> Binder<'a> {
                             "SELECT * with no tables specified is not valid",
                         ));
                     }
+                    self.reads_target |= self.outer.is_empty();
                     for (i, c) in scope.cols.iter().enumerate() {
                         items.push(col_item(i, c));
                     }
@@ -2546,9 +2646,11 @@ impl<'a> Binder<'a> {
                 ) if wildcard_plain(o) => {
                     let t = object_name(n)?;
                     let mut any = false;
+                    self.reads_target |= self.outer.is_empty();
                     for (i, c) in scope.cols.iter().enumerate() {
                         if c.table == t {
                             any = true;
+                            self.reads_target |= self.outer.is_empty();
                             items.push(col_item(i, c));
                         }
                     }
@@ -2620,7 +2722,7 @@ impl<'a> Binder<'a> {
         }
 
         self.aggs.clear();
-        let items = self.expand_items(s, &scope, top)?;
+        let items = self.expand_items(&s.projection, &scope, Clause::Select, top)?;
         if distinct && items.iter().any(|it| it.signal) {
             return Err(SqlError::unsupported(
                 "SELECT DISTINCT with a function that signals sessions",
@@ -2866,8 +2968,8 @@ impl<'a> Binder<'a> {
             || i.partitioned.is_some()
             || !i.after_columns.is_empty()
             || i.on.is_some()
-            || i.returning.is_some()
-            || i.table_alias.is_some()
+            || i.by_name
+            || i.overriding.is_some()
         {
             return Err(SqlError::unsupported(format!("statement {i}")));
         }
@@ -2884,6 +2986,16 @@ impl<'a> Binder<'a> {
         let mut targets = target_columns(&table, &names)?;
         let defaults = self.defaults(&table)?;
         let rules = self.table_rules(&table)?;
+        let label = i
+            .table_alias
+            .as_ref()
+            .map_or(table.name.clone(), |a| ident(&a.alias));
+        let scope = Self::table_scope(&table, &label);
+        self.reads_target = false;
+        let returning = self.bind_returning(&i.returning, &scope)?;
+        if self.reads_target {
+            self.require(&table, Privileges::SELECT)?;
+        }
         let Some(src) = &i.source else {
             // INSERT ... DEFAULT VALUES
             return Ok(Bound::Insert {
@@ -2893,6 +3005,7 @@ impl<'a> Binder<'a> {
                 },
                 table,
                 rules,
+                returning,
             });
         };
         // Without a column list, a shorter row fills the leading columns.
@@ -2998,6 +3111,7 @@ impl<'a> Binder<'a> {
             table,
             source,
             rules,
+            returning,
         })
     }
 
@@ -3112,9 +3226,33 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// RETURNING over the target table's row.
+    fn bind_returning(
+        &mut self,
+        list: &Option<Vec<ast::SelectItem>>,
+        scope: &Scope,
+    ) -> Result<Option<Returning>> {
+        let Some(list) = list else {
+            return Ok(None);
+        };
+        let mut r = Returning {
+            exprs: Vec::new(),
+            columns: Vec::new(),
+        };
+        for it in self.expand_items(list, scope, Clause::Returning, false)? {
+            // Output literals resolve to text.
+            let ty = match &it.expr.ty {
+                Ty::Unknown => DataType::Text,
+                t => known(t)?,
+            };
+            r.exprs.push(coerce(it.expr, ty, Coercion::Implicit)?);
+            r.columns.push(OutCol { name: it.name, ty });
+        }
+        Ok(Some(r))
+    }
+
     fn bind_update(&mut self, u: &ast::Update) -> Result<Bound> {
         if u.from.is_some()
-            || u.returning.is_some()
             || !u.table.joins.is_empty()
             || u.or.is_some()
             || !u.order_by.is_empty()
@@ -3187,6 +3325,7 @@ impl<'a> Binder<'a> {
             Some(w) => Some(self.bind_bool(w, &scope, Clause::Where)?),
             None => None,
         };
+        let returning = self.bind_returning(&u.returning, &scope)?;
         // As in PostgreSQL, reading the old rows' columns takes SELECT.
         if self.reads_target {
             self.require(&table, Privileges::SELECT)?;
@@ -3200,6 +3339,7 @@ impl<'a> Binder<'a> {
             table,
             assignments,
             rules,
+            returning,
         })
     }
 
@@ -3209,7 +3349,6 @@ impl<'a> Binder<'a> {
         };
         if !d.tables.is_empty()
             || d.using.is_some()
-            || d.returning.is_some()
             || !d.order_by.is_empty()
             || d.limit.is_some()
             || from.len() != 1
@@ -3230,6 +3369,7 @@ impl<'a> Binder<'a> {
             Some(w) => Some(self.bind_bool(w, &scope, Clause::Where)?),
             None => None,
         };
+        let returning = self.bind_returning(&d.returning, &scope)?;
         // As in PostgreSQL, reading the old rows' columns takes SELECT.
         if self.reads_target {
             self.require(&table, Privileges::SELECT)?;
@@ -3242,6 +3382,7 @@ impl<'a> Binder<'a> {
             },
             table,
             rules,
+            returning,
         })
     }
 

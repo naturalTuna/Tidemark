@@ -133,9 +133,9 @@ fn qualify(plan: &Plan) -> bool {
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::Limit { input, .. } => scans(input),
-            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
-                scans(left) + scans(right)
-            }
+            Plan::NestedLoop { left, right, .. }
+            | Plan::HashJoin { left, right, .. }
+            | Plan::SetOp { left, right, .. } => scans(left) + scans(right),
             Plan::Append { inputs } => inputs.iter().map(scans).sum(),
             Plan::RecursiveUnion { base, step, .. } => scans(base) + scans(step),
             Plan::WorkTable { .. } => 1,
@@ -238,6 +238,7 @@ fn own_exprs(plan: &Plan) -> Vec<&Expr> {
         Plan::Distinct { .. }
         | Plan::Limit { .. }
         | Plan::Append { .. }
+        | Plan::SetOp { .. }
         | Plan::RecursiveUnion { .. }
         | Plan::WorkTable { .. } => Vec::new(),
     }
@@ -429,6 +430,16 @@ fn node_with<'p>(
             inputs.extend(i.iter());
             "Append".to_owned()
         }
+        Plan::SetOp {
+            left,
+            right,
+            except,
+            all,
+        } => {
+            inputs.extend([left.as_ref(), right.as_ref()]);
+            let op = if *except { "Except" } else { "Intersect" };
+            format!("HashSetOp {op}{}", if *all { " All" } else { "" })
+        }
         Plan::RecursiveUnion { base, step, .. } => {
             inputs.push(base);
             inputs.push(step);
@@ -473,6 +484,7 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
         | Plan::Distinct { input }
         | Plan::Limit { input, .. } => labels(input, q),
         Plan::Append { inputs } => inputs.first().map_or_else(Vec::new, |i| labels(i, q)),
+        Plan::SetOp { left, .. } => labels(left, q),
         Plan::RecursiveUnion { base, .. } => labels(base, q),
         Plan::WorkTable { name, columns, .. } => columns
             .iter()

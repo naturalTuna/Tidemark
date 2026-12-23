@@ -779,6 +779,7 @@ fn nodes(p: &plan::Plan) -> Vec<String> {
         P::Values { .. } => ("Values".into(), vec![]),
         P::Filter { input, .. } => ("Filter".into(), vec![input]),
         P::Project { input, .. } => ("Project".into(), vec![input]),
+        P::SetOp { left, right, .. } => ("SetOp".into(), vec![left, right]),
         P::NestedLoop { left, right, .. } => ("NestedLoop".into(), vec![left, right]),
         P::HashJoin { left, right, .. } => ("HashJoin".into(), vec![left, right]),
         P::Aggregate { input, .. } => ("Aggregate".into(), vec![input]),

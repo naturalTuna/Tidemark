@@ -24,8 +24,8 @@ use sqlparser::tokenizer::Token;
 use super::access::{self, Actor};
 use super::activity::{Activity, BackendState};
 use super::binder::{
-    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Rules, Signal,
-    Utility, classify, parse_expr,
+    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Returning, Rules,
+    Signal, Utility, classify, parse_expr,
 };
 use super::copy;
 use super::datum::{format_value, parse_value};
@@ -973,16 +973,27 @@ impl Session {
                 | ast::Statement::ExplainTable { .. }
                 | ast::Statement::Explain { .. }),
             ) => stmt,
+            Kind::Plannable(
+                stmt @ (ast::Statement::Insert(ast::Insert {
+                    returning: Some(_), ..
+                })
+                | ast::Statement::Update(ast::Update {
+                    returning: Some(_), ..
+                })
+                | ast::Statement::Delete(ast::Delete {
+                    returning: Some(_), ..
+                })),
+            ) => stmt,
             _ => return Ok(None),
         };
         let bind = |s: &Session, t: &mut Transaction| -> Result<Vec<OutCol>> {
             t.statement_snapshot();
-            match Binder::new(&s.db.catalog, t)
+            let bound = Binder::new(&s.db.catalog, t)
                 .with_env(s.env_for_binder())
-                .bind(stmt)?
-            {
-                Bound::Query { columns, .. } | Bound::Explain { columns, .. } => Ok(columns),
-                _ => Err(SqlError::internal("query bound as DML")),
+                .bind(stmt)?;
+            match bound.columns() {
+                Some(c) => Ok(c.to_vec()),
+                None => Err(SqlError::internal("statement without result columns")),
             }
         };
         match std::mem::replace(&mut self.state, State::Idle) {
@@ -2567,10 +2578,23 @@ impl Session {
                 rows,
                 reports: Vec::new(),
             },
-            (Bound::Insert { .. }, Outcome::Count(n)) => QueryResult::tag(format!("INSERT 0 {n}")),
-            (Bound::Update { .. }, Outcome::Count(n)) => QueryResult::tag(format!("UPDATE {n}")),
-            (Bound::Delete { .. }, Outcome::Count(n)) => QueryResult::tag(format!("DELETE {n}")),
-            _ => return Err(SqlError::internal("statement outcome")),
+            (bound, outcome) => {
+                let verb = match &bound {
+                    Bound::Insert { .. } => "INSERT 0",
+                    Bound::Update { .. } => "UPDATE",
+                    Bound::Delete { .. } => "DELETE",
+                    _ => return Err(SqlError::internal("statement outcome")),
+                };
+                let (n, rows) = match outcome {
+                    Outcome::Rows(rows) => (rows.len() as u64, rows),
+                    Outcome::Count(n) => (n, Vec::new()),
+                };
+                QueryResult {
+                    columns: bound.columns().map(<[OutCol]>::to_vec).unwrap_or_default(),
+                    rows,
+                    ..QueryResult::tag(format!("{verb} {n}"))
+                }
+            }
         })
     }
 
@@ -2585,19 +2609,12 @@ impl Session {
             // Subqueries first: the plan reads their results.
             let env = self.env(txn);
             let i = &mut ins;
-            match bound {
-                Bound::Query { plan, .. } => exec::run_subplans(plan, &env, i.as_deref_mut())?,
-                Bound::Insert { source, .. } => exec::run_subplans(source, &env, i.as_deref_mut())?,
-                Bound::Update {
-                    scan, assignments, ..
-                } => {
-                    exec::run_subplans(scan, &env, i.as_deref_mut())?;
-                    for (_, e) in assignments.iter_mut() {
-                        exec::run_expr_subplans(e, &env, i.as_deref_mut())?;
-                    }
-                }
-                Bound::Delete { scan, .. } => exec::run_subplans(scan, &env, i.as_deref_mut())?,
-                Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
+            let Some((plan, exprs)) = bound.parts_mut() else {
+                return Err(SqlError::internal("nested EXPLAIN"));
+            };
+            exec::run_subplans(plan, &env, i.as_deref_mut())?;
+            for e in exprs {
+                exec::run_expr_subplans(e, &env, i.as_deref_mut())?;
             }
         }
         let bound = &*bound;
@@ -2614,73 +2631,53 @@ impl Session {
                 table,
                 source,
                 rules,
+                returning,
             } => {
                 let rows = run(txn, source, ins)?;
                 let mut w = Writer::new(&self.db.catalog);
                 let tw = w.table(txn, table, Some(rules.clone()))?;
+                let mut out = Written::new(returning);
                 for row in &rows {
                     w.insert(txn, &tw, row)?;
+                    out.add(row)?;
                 }
-                Outcome::Count(rows.len() as u64)
+                out.outcome()
             }
             Bound::Update {
                 table,
                 scan,
                 assignments,
                 rules,
-            } => Outcome::Count(self.modify(txn, table, scan, rules, Some(assignments), ins)?),
-            Bound::Delete { table, scan, rules } => {
-                Outcome::Count(self.modify(txn, table, scan, rules, None, ins)?)
-            }
+                returning,
+            } => self.modify(txn, table, scan, rules, Some(assignments), returning, ins)?,
+            Bound::Delete {
+                table,
+                scan,
+                rules,
+                returning,
+            } => self.modify(txn, table, scan, rules, None, returning, ins)?,
             Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
         })
     }
 
     /// `bound` with its plan optimized as executing it would.
-    fn optimize_bound(&self, txn: &mut Transaction, bound: Bound) -> Result<Bound> {
-        Ok(match bound {
-            Bound::Query {
-                plan,
-                columns,
-                signals,
-            } => Bound::Query {
-                plan: self.optimize(txn, plan)?,
-                columns,
-                signals,
+    fn optimize_bound(&self, txn: &mut Transaction, mut bound: Bound) -> Result<Bound> {
+        let Some((plan, exprs)) = bound.parts_mut() else {
+            return Err(SqlError::internal("nested EXPLAIN"));
+        };
+        let cat = &self.db.catalog;
+        for e in exprs {
+            planner::optimize_expr(e, &mut |t| Ok(cat.indexes_of(txn, t.oid)?))?;
+        }
+        let taken = std::mem::replace(
+            plan,
+            Plan::Values {
+                rows: Vec::new(),
+                width: 0,
             },
-            Bound::Insert {
-                table,
-                source,
-                rules,
-            } => Bound::Insert {
-                table,
-                source: self.optimize(txn, source)?,
-                rules,
-            },
-            Bound::Update {
-                table,
-                scan,
-                mut assignments,
-                rules,
-            } => {
-                let cat = &self.db.catalog;
-                for (_, e) in assignments.iter_mut() {
-                    planner::optimize_expr(e, &mut |t| Ok(cat.indexes_of(txn, t.oid)?))?;
-                }
-                Bound::Update {
-                    table,
-                    scan: self.optimize(txn, scan)?,
-                    assignments,
-                    rules,
-                }
-            }
-            Bound::Delete { table, scan, rules } => Bound::Delete {
-                table,
-                scan: self.optimize(txn, scan)?,
-                rules,
-            },
-            Bound::Explain { .. } => return Err(SqlError::internal("nested EXPLAIN")),
-        })
+        );
+        *plan = self.optimize(txn, taken)?;
+        Ok(bound)
     }
 
     /// UPDATE (with `assignments`) or DELETE of the rows `scan` finds.
@@ -2690,6 +2687,7 @@ impl Session {
     /// version is fetched and the WHERE clause re-evaluated on it before
     /// retrying (EvalPlanQual). Under Snapshot Isolation the heap returns a
     /// serialization failure instead.
+    #[allow(clippy::too_many_arguments)]
     fn modify(
         &self,
         txn: &mut Transaction,
@@ -2697,8 +2695,9 @@ impl Session {
         plan: &Plan,
         rules: &Rules,
         assignments: Option<&[(usize, Expr)]>,
+        returning: &Option<Returning>,
         mut ins: Option<&mut exec::Instrument>,
-    ) -> Result<u64> {
+    ) -> Result<Outcome> {
         let filter = match plan {
             Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => filter.clone(),
             _ => return Err(SqlError::internal("DML plan is not a scan")),
@@ -2712,7 +2711,7 @@ impl Session {
         let mut w = Writer::new(&self.db.catalog);
         let tw = w.table(txn, table, Some(rules.clone()))?;
         let desc = table.desc();
-        let mut count = 0;
+        let mut out = Written::new(returning);
         loop {
             let start = started.map(|_| Instant::now());
             let next = rows.next_with_tid()?;
@@ -2727,19 +2726,23 @@ impl Session {
             };
             let (mut tid, mut row) = (first_tid, first_row);
             loop {
-                let result = match assignments {
+                let new_row = match assignments {
                     Some(set) => {
                         let mut new_row = row.clone();
                         for (col, e) in set {
                             new_row[*col] = e.eval(&row)?;
                         }
-                        w.update(txn, &tw, tid, &row, &new_row)?
+                        Some(new_row)
                     }
+                    None => None,
+                };
+                let result = match &new_row {
+                    Some(new) => w.update(txn, &tw, tid, &row, new)?,
                     None => w.delete(txn, &tw, tid, &row)?,
                 };
                 match result {
                     TmResult::Ok(_) => {
-                        count += 1;
+                        out.add(new_row.as_ref().unwrap_or(&row))?;
                         break;
                     }
                     TmResult::Updated { ctid, .. } => {
@@ -2771,7 +2774,7 @@ impl Session {
                 }
             }
         }
-        Ok(count)
+        Ok(out.outcome())
     }
 }
 
@@ -2780,6 +2783,40 @@ impl Session {
 enum Outcome {
     Rows(Vec<exec::Row>),
     Count(u64),
+}
+
+/// The rows a DML statement has written so far: counted, and with
+/// RETURNING, its result rows.
+struct Written<'a> {
+    returning: Option<&'a [Expr]>,
+    count: u64,
+    rows: Vec<exec::Row>,
+}
+
+impl<'a> Written<'a> {
+    fn new(returning: &'a Option<Returning>) -> Self {
+        Self {
+            returning: returning.as_ref().map(|r| r.exprs.as_slice()),
+            count: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, row: &[Value]) -> Result<()> {
+        self.count += 1;
+        if let Some(exprs) = self.returning {
+            self.rows
+                .push(exprs.iter().map(|e| e.eval(row)).collect::<Result<_>>()?);
+        }
+        Ok(())
+    }
+
+    fn outcome(self) -> Outcome {
+        match self.returning {
+            Some(_) => Outcome::Rows(self.rows),
+            None => Outcome::Count(self.count),
+        }
+    }
 }
 
 /// COPY FROM a server file: read in pieces as a client's data would come.

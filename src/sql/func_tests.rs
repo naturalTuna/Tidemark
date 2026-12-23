@@ -262,3 +262,249 @@ one,two",
         assert_eq!(answer(&mut s, sql), *expected, "{sql}");
     }
 }
+
+#[test]
+fn set_operations_answer_as_postgres() {
+    let db = db();
+    let mut s = db.session();
+    s.execute(
+        "create table g (id int primary key, a int, b text, f boolean);
+insert into g values (1,10,'x',true),(2,20,'yy',false),(3,20,null,null),(4,null,'x',true),(5,10,'ab',false);
+create table h (id int primary key, v text);
+insert into h values (1,'one'),(2,'two'),(9,'nine');",
+    ).unwrap();
+    let cases: &[(&str, &str)] = &[
+        (
+            "select a from g intersect select a from g where id > 1 order by 1;",
+            "10
+20
+NULL",
+        ),
+        (
+            "select a from g intersect all select a from g where id > 1 order by 1;",
+            "10
+20
+20
+NULL",
+        ),
+        (
+            "select a from g except select 20 order by 1;",
+            "10
+NULL",
+        ),
+        (
+            "select a from g except all select 20 order by 1;",
+            "10
+10
+20
+NULL",
+        ),
+        (
+            "select a, b from g except all select a, b from g where id = 1 order by 1, 2;",
+            "10|ab
+20|yy
+20|NULL
+NULL|x",
+        ),
+        ("select null intersect select null;", "NULL"),
+        (
+            "select 1 union select 2 intersect select 2 order by 1;",
+            "1
+2",
+        ),
+        ("(select 1 union select 2) intersect select 2;", "2"),
+        ("select 1 except select 1 union all select 3;", "3"),
+        (
+            "select id from g except select id from h order by id desc limit 2;",
+            "5
+4",
+        ),
+        ("select 1 intersect select 1.0;", "1"),
+        (
+            "select 1, 2 intersect select 1;",
+            "!42601: each INTERSECT query must have the same number of columns",
+        ),
+        (
+            "select 1 except select 'a';",
+            r#"!22P02: invalid input syntax for type integer: "a""#,
+        ),
+        (
+            "select id from g except select b from g;",
+            "!42804: EXCEPT types integer and text cannot be matched",
+        ),
+        ("select '2' intersect select 2;", "2"),
+        (
+            "select * from (select id, a from g except select 1, 10) x where id < 4 order by id;",
+            "2|20
+3|20",
+        ),
+        (
+            "select id from g where id in (select id from g intersect select id from h) order by id;",
+            "1
+2",
+        ),
+        (
+            "select count(*) from (select a from g intersect select a from g) x;",
+            "3",
+        ),
+        (
+            "with recursive r(n) as (select 1 union all (select n + 1 from r where n < 3 except select 3)) select n from r order by n;",
+            "1
+2",
+        ),
+        (
+            "with recursive r(n) as (select 1 union all (select 5 except select n from r)) select n from r;",
+            r#"!42P19: recursive reference to query "r" must not appear within EXCEPT"#,
+        ),
+        (
+            "with recursive r(n) as (select 1 union all (select n + 1 from r where n < 3 intersect all select 2)) select n from r;",
+            r#"!42P19: recursive reference to query "r" must not appear within INTERSECT"#,
+        ),
+        (
+            "select g.id, (select count(*) from (select id from h intersect select g.id) q) from g order by 1;",
+            "1|1
+2|1
+3|0
+4|0
+5|0",
+        ),
+        (
+            "values (1),(2),(2) except all values (2);",
+            "1
+2",
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&mut s, sql), *expected, "{sql}");
+    }
+}
+
+#[test]
+fn returning_answers_as_postgres() {
+    let db = db();
+    let mut s = db.session();
+    s.execute(
+        "create table g (id int primary key, a int, b text);
+insert into g values (1,10,'x'),(2,20,'yy'),(3,20,null),(4,null,'x');
+create table h (id int primary key, v text default 'dv', n numeric(6,2));
+create table c (id int primary key, h int references h on delete cascade);",
+    )
+    .unwrap();
+    let cases: &[(&str, &str)] = &[
+        (
+            "insert into h values (1,'one',1.5),(2,default,2.456) returning *;",
+            "1|one|1.50
+2|dv|2.46",
+        ),
+        (
+            "insert into h (id) values (3) returning id, v || '!' as w, n, 'lit';",
+            "3|dv!|NULL|lit",
+        ),
+        (
+            "insert into h as t (id) values (4) returning t.id, upper(t.v);",
+            "4|DV",
+        ),
+        (
+            "insert into h select id + 10, b, a from g where id < 3 returning id, n;",
+            "11|10.00
+12|20.00",
+        ),
+        (
+            "update h set v = v || '+', n = id where id < 3 returning id, v, n, (select max(id) from g);",
+            "1|one+|1.00|4
+2|dv+|2.00|4",
+        ),
+        ("update h x set v = 'q' where id = 99 returning x.*;", ""),
+        (
+            "update g set a = coalesce(a, 0) + 1 returning g.a, (select count(*) from h where h.id <= g.id);",
+            "11|1
+21|2
+21|3
+1|4",
+        ),
+        (
+            "delete from h where id > 10 returning id, v;",
+            "11|x
+12|yy",
+        ),
+        (
+            "insert into c values (1, 1), (2, 2) returning id;",
+            "1
+2",
+        ),
+        ("delete from h where id = 1 returning *;", "1|one+|1.00"),
+        ("select * from c;", "2|2"),
+        (
+            "insert into h values (20) returning count(*);",
+            "!42803: aggregate functions are not allowed in RETURNING",
+        ),
+        (
+            "insert into h values (20) returning nope;",
+            r#"!42703: column "nope" does not exist"#,
+        ),
+        (
+            "insert into h default values returning id;",
+            r#"!23502: null value in column "id" of relation "h" violates not-null constraint"#,
+        ),
+        (
+            "insert into h values (2) returning id;",
+            r#"!23505: duplicate key value violates unique constraint "h_pkey""#,
+        ),
+        (
+            "delete from g where a = 11 returning id in (select id from h), b;",
+            "f|x",
+        ),
+        (
+            "insert into g values (7, null, null) returning a is null, b;",
+            "t|NULL",
+        ),
+        (
+            "select id, a, b from g order by id;",
+            "2|21|yy
+3|21|NULL
+4|1|x
+7|NULL|NULL",
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&mut s, sql), *expected, "{sql}");
+    }
+}
+
+/// Drivers ask for the columns before running the statement.
+#[test]
+fn returning_is_described_and_needs_select() {
+    let db = db();
+    let mut s = db.session();
+    s.execute("CREATE TABLE r (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    let mut describe = |sql: &str| {
+        let stmt = super::session::parse(sql).unwrap().remove(0);
+        s.describe(&stmt)
+            .unwrap()
+            .map(|c| c.into_iter().map(|c| c.name).collect::<Vec<_>>())
+    };
+    assert_eq!(describe("INSERT INTO r VALUES (1, 'a')"), None);
+    assert_eq!(
+        describe("INSERT INTO r VALUES (1, 'a') RETURNING *").unwrap(),
+        ["id", "v"]
+    );
+    assert_eq!(
+        describe("DELETE FROM r RETURNING id + 1 AS n").unwrap(),
+        ["n"]
+    );
+    // Describing ran nothing.
+    assert_eq!(answer(&mut s, "SELECT count(*) FROM r"), "0");
+
+    s.execute("CREATE ROLE w LOGIN; GRANT INSERT ON r TO w")
+        .unwrap();
+    let mut w = db.session();
+    w.set_identity("w", "tidemark");
+    assert_eq!(answer(&mut w, "INSERT INTO r VALUES (1, 'a')"), "");
+    for sql in [
+        "INSERT INTO r VALUES (2, 'a') RETURNING id",
+        "INSERT INTO r VALUES (2, 'a') RETURNING *",
+    ] {
+        assert!(answer(&mut w, sql).starts_with("!42501"), "{sql}");
+    }
+}

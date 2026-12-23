@@ -922,6 +922,48 @@ impl Operator for Append {
     }
 }
 
+/// INTERSECT and EXCEPT: the right input's rows are counted in a hash
+/// table when the first row is pulled, then the left input streams.
+struct SetOp {
+    left: Box<dyn Operator>,
+    right: Option<Box<dyn Operator>>,
+    counts: HashMap<Vec<u8>, u64>,
+    /// Left rows already returned or decided (without ALL).
+    seen: HashSet<Vec<u8>>,
+    except: bool,
+    all: bool,
+}
+
+impl Operator for SetOp {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if let Some(mut right) = self.right.take() {
+            while let Some(row) = right.next()? {
+                let mut k = Vec::new();
+                group_key(&row, &mut k);
+                *self.counts.entry(k).or_default() += 1;
+            }
+        }
+        while let Some(row) = self.left.next()? {
+            let mut k = Vec::new();
+            group_key(&row, &mut k);
+            let on_right = match self.counts.get_mut(&k) {
+                Some(n) if *n > 0 => {
+                    // With ALL each right row matches one left row.
+                    if self.all {
+                        *n -= 1;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if on_right != self.except && (self.all || self.seen.insert(k)) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The rows of the previous round of a recursive union.
 struct WorkTable {
     rows: Arc<Vec<Row>>,
@@ -1224,6 +1266,19 @@ fn build_with(
                 .collect::<Result<Vec<_>>>()?
                 .into_iter(),
             current: None,
+        }),
+        Plan::SetOp {
+            left,
+            right,
+            except,
+            all,
+        } => Box::new(SetOp {
+            left: build_with(left, env, ins.as_deref_mut())?,
+            right: Some(build_with(right, env, ins.as_deref_mut())?),
+            counts: HashMap::new(),
+            seen: HashSet::new(),
+            except: *except,
+            all: *all,
         }),
         Plan::RecursiveUnion {
             base,

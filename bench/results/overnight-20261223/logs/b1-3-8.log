@@ -1,0 +1,26 @@
+
+running 1 test
+test replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future ... 2026-12-23 05:02:43.847 UTC LOG replication listening on 127.0.0.1:40705
+2026-12-23 05:02:43.848 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:02:43.903 UTC LOG reader "r1" at 127.0.0.1:50558 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:02:43.906 UTC LOG reader attached to the writer at 127.0.0.1:40705 on timeline 1
+2026-12-23 05:02:43.906 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:02:43.913 UTC LOG reader has snapshots as of 0/C0
+2026-12-23 05:07:30.764 UTC LOG reader link: terminating the reader link due to timeout; retrying every 50ms
+2026-12-23 05:07:30.804 UTC FATAL reader replay failed: open mem:WAL segment 000000010000000000000001: entity not found
+FAILED
+
+failures:
+
+---- replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future stdout ----
+
+thread 'replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future' (151176) panicked at src/replication/attach.rs:702:17:
+scan 496013 failed after 132 rows: page of relation 100 block 6 could not be replayed: the WAL record at 0/E6F0 is no longer available; reader replayed 0/1E754, needs 0/E69C, future reads 0, error None; writer flushed 0/2E278
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 575 filtered out; finished in 287.01s
+

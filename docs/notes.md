@@ -6,38 +6,6 @@ moved into `DESIGN.md`.
 
 ## Open
 
-### Unattended 4-vCPU run (rescheduled to 2026-12-23 12:30)
-
-The VM limits allow all-vCPU load only unattended, with caps (user,
-2026-12-22; the user chose the 12:30 slot on 2026-12-23). The first try
-(2026-12-22 17:00, on the previous VM) never ran: the disk was full and
-atd could not create the job's output file ("No space left on device"),
-so there are no results from it. `bench/overnight.sh` now runs on the new
-VM from a detached worktree `../tidemark-overnight` (commit fixed at
-scheduling, so edits in this tree do not enter the measured binary),
-started by `at 12:30` under `timeout -k 5m 150m`, and only with at least
-10G free. Do not load the VM while it runs. Output:
-`bench/results/overnight-20261223/` in this tree (`status.txt` is the
-timeline, `heartbeat.txt` a line every 5s, `dmesg-start/end.txt`,
-`logs/`), console in `../tidemark-overnight/target/bench/overnight.out`.
-
-To review:
-1. `status.txt` ends with "all phases done" and "end"; heartbeat gaps over
-   ~10s mean a stall (check dmesg for soft lockups). If the VM froze, the
-   lines before the gap are still valid.
-2. `select.csv`: point SELECT Tidemark vs PG, scale 1 and 10, simple and
-   prepared, 1/4/8 clients, 3 alternating rounds. Compare with
-   `throughput-step30.csv` (PG 57~84% at 4~8 clients). `server_us_per_q`
-   is the server's CPU per query: the question is whether the gap is cost
-   (1.6x in step 19) or waiting.
-3. `perf-flat.txt`, `perf-children.txt`: Tidemark under 4-client prepared
-   scale 10 (Rust v0 symbols, not demangled).
-4. `b1.csv` (instance,runs,failures) and `logs/b1-*.log`: the attach
-   future-read test (failed twice on 4 vCPUs on 2026-12-16).
-5. `logs/b2-*.log(.gz)`: two full `cargo test` runs on 4 vCPUs.
-Then record the result in `docs/PROGRESS.md`, commit the CSVs and the
-failure logs, and remove the worktree (`git worktree remove --force ../tidemark-overnight`).
-
 ### Telling readers from standbys in pg_stat_replication (step 19)
 
 A reader shows as a row with state 'streaming', sync_state 'async',

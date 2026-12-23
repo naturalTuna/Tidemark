@@ -1,0 +1,69 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 2K of event 'task-clock:uppp'
+# Event count (approx.): 13095475750
+#
+# Overhead  Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      IPC   [IPC Coverage]
+# ........  ..........................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................  ....................
+#
+     5.53%  [.] malloc
+     4.83%  [.] _RNvMNtNtCsb5cDp1vNMfz_8tidemark6buffer4poolNtB2_10BufferPool12pin_resident
+     4.83%  [.] _RNvMNtNtCsb5cDp1vNMfz_8tidemark6server4connNtB2_4Conn3run
+     3.42%  [.] cfree@GLIBC_2.2.5
+     3.15%  [.] __memcmp_avx2_movbe
+     3.15%  [.] _int_free
+     2.46%  [.] _RNvMs_NtNtNtCsb5cDp1vNMfz_8tidemark6access5btree4pageINtB4_4NodeRShE4itemBa_
+     1.84%  [.] __send
+     1.46%  [.] _RNvMNtNtCsb5cDp1vNMfz_8tidemark3sql4planNtB2_4Plan13for_each_expr
+     1.46%  [.] __memmove_avx_unaligned_erms
+     1.38%  [.] _RNvMs0_NtNtCsb5cDp1vNMfz_8tidemark3sql4exprNtB5_4Expr4eval
+     1.34%  [.] _RNvMs4_NtCsb5cDp1vNMfz_8tidemark4lockNtB5_11LockManager21acquire_interruptible
+     1.23%  [.] _int_malloc
+     1.11%  [.] _RNvCs6dWlJzLIJ2Z_7___rustc11___rdl_alloc
+     1.11%  [.] __memmove_avx_unaligned
+     1.07%  [.] _RNvNtNtCsb5cDp1vNMfz_8tidemark3sql7planner12choose_index
+     1.00%  [.] _RNvMs2_NtNtCsb5cDp1vNMfz_8tidemark7storage4pageNtB5_10PageHeader6decode
+     1.00%  [.] _RNvXs3_NtNtCsiNekjdl96nZ_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher5writeCsb5cDp1vNMfz_8tidemark.llvm.2166200662795670808
+     0.96%  [.] _RNvMs2_NtCsaKKVZopjGLX_6pgwire8messagesNtB5_20PgWireBackendMessage6encode
+     0.92%  [.] _RNvMNtNtCsb5cDp1vNMfz_8tidemark6access4heapNtB2_8HeapFile13fetch_visible
+     0.92%  [.] _RNvNtNtCsb5cDp1vNMfz_8tidemark3sql5datum11parse_value
+     0.88%  [.] _RNvMs1_NtNtCsb5cDp1vNMfz_8tidemark3sql7sessionNtB5_7Session6run_in
+     0.88%  [.] _RNvMs_NtCsge43Im1BkJD_5bytes9bytes_mutNtB4_8BytesMut8split_to
+     0.84%  [.] _RNvMNtNtNtCsb5cDp1vNMfz_8tidemark6access5btree4pageNtB2_6Opaque6decode
+     0.81%  [.] __memset_avx2_unaligned_erms
+     0.77%  [.] _RNvMs0_NtNtCsb5cDp1vNMfz_8tidemark3sql4exprNtB5_4Expr22try_for_each_child_mut
+     0.77%  [.] _RNvMs4_NtCsb5cDp1vNMfz_8tidemark4lockNtB5_11LockManager11release_all
+     0.77%  [.] _RNvNtNtCsb5cDp1vNMfz_8tidemark3sql4exec10table_scan
+     0.77%  [.] _RNvXsr_NtNtCsb5cDp1vNMfz_8tidemark3sql4planNtB5_4PlanNtNtCsiNekjdl96nZ_4core5clone5Clone5clone
+     0.73%  [.] _RNvMs1_NtNtCsb5cDp1vNMfz_8tidemark3sql7sessionNtB5_7Session5begin
+     0.73%  [.] _RNvXs3_NtNtNtCsb5cDp1vNMfz_8tidemark6access5btree4treeNtB5_9BTreeScanNtNtNtNtCsiNekjdl96nZ_4core4iter6traits8iterator8Iterator4next
+     0.69%  [.] _RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc
+     0.69%  [.] _RNvCs6dWlJzLIJ2Z_7___rustc35___rust_no_alloc_shim_is_unstable_v2
+     0.69%  [.] _RNvMs1_NtNtNtCsb5cDp1vNMfz_8tidemark6access5btree4treeNtB5_5BTree7descend
+     0.69%  [.] _RNvNtNtCsb5cDp1vNMfz_8tidemark3sql4exec10build_with
+     0.65%  [.] _RNvMs_NtCsge43Im1BkJD_5bytes9bytes_mutNtB4_8BytesMut17advance_unchecked
+     0.61%  [.] _RINvMs0_NtNtCsb5cDp1vNMfz_8tidemark3sql8activityNtB6_8Activity6updateNCNvMs1_NtB8_7sessionNtB1d_7Session15begin_statement0EBa_
+     0.61%  [.] _RINvNtNtCsb5cDp1vNMfz_8tidemark6access4heap11chain_slotsRShEB6_
+     0.61%  [.] _RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc
+     0.61%  [.] _RNvMNtNtCsb5cDp1vNMfz_8tidemark6server4connNtB2_4Conn4read
+     0.61%  [.] _RNvMs1_NtCsaKKVZopjGLX_6pgwire8messagesNtB5_21PgWireFrontendMessage6decode
+     0.61%  [.] _RNvMs1_NtCshTgbB44m7jj_11parking_lot9raw_mutexNtB5_8RawMutex9lock_slow
+     0.61%  [.] __libc_recv
+     0.58%  [.] _RINvYNtNtNtCs6dJFaLZZr4u_3std4hash6random11RandomStateNtNtCsiNekjdl96nZ_4core4hash11BuildHasher8hash_oneRNtNtCs5SeityxpVkl_5alloc6string6StringECsb5cDp1vNMfz_8tidemark
+     0.58%  [.] _RNvMNtNtCsb5cDp1vNMfz_8tidemark3txn9procarrayNtB2_9ProcArray12snapshot_for
+     0.58%  [.] _RNvMs1_NtNtCsb5cDp1vNMfz_8tidemark3sql7sessionNtB5_7Session8run_with.llvm.14796942650548734085
+     0.54%  [.] _RINvNtCsiNekjdl96nZ_4core3ptr9drop_glueNtNtNtCsb5cDp1vNMfz_8tidemark6access5btree10BTreeErrorEBH_.llvm.13910301330129308996
+     0.54%  [.] _RNvMNtNtCsb5cDp1vNMfz_8tidemark6buffer4poolNtB2_10BufferPool17wait_until_loaded
+     0.54%  [.] _RNvMs1_NtCsgIrrxA641RM_9hashbrown3mapINtB5_7HashMapNtNtCsb5cDp1vNMfz_8tidemark3txn5TxnIdNtBP_3XidNtNtNtCs6dJFaLZZr4u_3std4hash6random11RandomStateE6insertBR_
+     0.54%  [.] _RNvMsn_NtCs5SeityxpVkl_5alloc4syncINtB5_3ArcNtNtNtCsb5cDp1vNMfz_8tidemark3sql4exec7ExecEnvE9drop_slowBM_
+     0.54%  [.] _RNvNtNtCsb5cDp1vNMfz_8tidemark3sql7planner17bind_index_bounds
+     0.54%  [.] _RNvXs0_NtCsge43Im1BkJD_5bytes9bytes_mutNtB5_8BytesMutNtNtNtCsiNekjdl96nZ_4core3ops4drop4Drop4drop
+     0.54%  [.] _RNvXsn_NtNtCsb5cDp1vNMfz_8tidemark3sql4exprNtB5_4ExprNtNtCsiNekjdl96nZ_4core5clone5Clone5clone
+
+
+#
+# (Tip: To set sample time separation other than 100ms with --sort time use --time-quantum)
+#

@@ -100,3 +100,10 @@
 - 확인: 배율 1과 3에서 witness·fencing·standby 통과(배율 3: witness 1.7→4.1초, fencing 39→63초).
 - 비교: PG의 TAP 테스트는 `PG_TEST_TIMEOUT_DEFAULT`로 대기 기한만 늘린다(제품 timeout은 각 테스트가 정함). 여기서는 기한은 이미 길게 두었고, 배율은 제품 시간을 늘리는 쪽이다.
 - 한계: 배율은 확률을 낮출 뿐이다. 멈춤이 늘린 lease보다 길면 전환 테스트는 여전히 설계대로 다른 동작을 한다(D 유형).
+
+## 4 vCPU 측정에서 실패한 2개 (2026-12-23)
+
+VM이 최대 401초 멈춘 측정에서 단위 테스트 2개가 실패해 고쳤다(`docs/PROGRESS.md` 33번).
+- `an_attached_reader_never_reads_a_page_from_its_future`: `readers.configure`만 늘려 두고 연결 timeout은 5초였다. 둘 다 `STALL_PROOF`(900초)로.
+- `the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease`: 실제 시간 의존을 없애려고 `the_keeper_reports_sync_standbys_while_the_lease_holds`(lease 900초)와 `the_keeper_renews_until_stopped_and_gives_up_a_lost_lease`(lease 300ms, b는 갱신이 끝난 뒤에만 heartbeat, 끊기면 다시 연결)로 나눴다.
+- SIGSTOP은 VM 멈춤과 같지 않다: 깨어난 socket read가 EINTR로 다시 시작되며 timeout을 새로 센다. read timeout으로 끊기는 경로는 지연을 넣어 확인한다.

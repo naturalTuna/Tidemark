@@ -1,0 +1,2 @@
+[ perf record: Woken up 161 times to write data ]
+[ perf record: Captured and wrote 41.345 MB /home/experdb/work/tidemark-overnight/target/bench/perf.data (2606 samples) ]

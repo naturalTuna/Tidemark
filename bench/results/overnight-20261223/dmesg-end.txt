@@ -1,0 +1,300 @@
+[75884.416198] systemd[1]: systemd-udevd.service: Watchdog timeout (limit 3min)!
+[75884.416441]  rfkill
+[75884.416828] systemd[1]: systemd-udevd.service: Killing process 147973 (systemd-udevd) with signal SIGABRT.
+[75884.417175]  nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_fib nft_reject_inet nf_reject_ipv4 nf_reject_ipv6 nft_reject nft_ct nft_chain_nat nf_nat nf_conntrack nf_defrag_ipv6 nf_defrag_ipv4 nf_tables nfnetlink intel_rapl_msr intel_rapl_common vmwgfx intel_uncore_frequency_common intel_pmc_core pmt_telemetry pmt_discovery pmt_class intel_pmc_ssram_telemetry intel_vsec drm_ttm_helper ttm rapl drm_client_lib i2c_piix4 drm_kms_helper pcspkr i2c_smbus drm fuse xfs libcrc32c sr_mod cdrom sd_mod sg ata_generic ahci libahci ata_piix crct10dif_pclmul crc32_pclmul crc32c_intel libata e1000 ghash_clmulni_intel video wmi serio_raw dm_mirror dm_region_hash dm_log dm_mod
+[75884.427459] CPU: 0 PID: 0 Comm: swapper/0 Kdump: loaded Tainted: G             L     ------  ---  5.14.0-741.22.1.el9_9.x86_64 #1
+[75884.427857] Hardware name: innotek GmbH VirtualBox/VirtualBox, BIOS VirtualBox 12/01/2006
+[75884.428259] RIP: 0010:default_idle+0xb/0x20
+[75884.428668] Code: cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 eb 07 0f 00 2d 53 1e 29 00 fb f4 <fa> e9 bf 2e 01 00 66 66 2e 0f 1f 84 00 00 00 00 00 0f 1f 40 00 90
+[75884.429422] RSP: 0018:ffffffff88003e98 EFLAGS: 00010212
+[75884.429815] RAX: ffffffff86f7ae90 RBX: ffffffff8801a900 RCX: ffff8b49dbde7800
+[75884.430228] RDX: 4000000000000000 RSI: ffffffff8799d637 RDI: 0000000002710cbc
+[75884.430632] RBP: 0000000000000000 R08: 0000000002710cbc R09: 0000000000000001
+[75884.431019] R10: 000000000000019b R11: 0000000000000000 R12: 0000000000000000
+[75884.414385]  ata_scsi_queuecmd+0x67/0xa0 [libata]
+[75884.431108]  scsi_dispatch_cmd+0x8d/0x240
+[75884.431157]  scsi_queue_rq+0x1be/0x670
+[75884.431201]  blk_mq_dispatch_rq_list+0x283/0x4d0
+[75884.431354]  ? sbitmap_get+0x10/0xe0
+[75884.431437]  __blk_mq_do_dispatch_sched+0xb9/0x310
+[75884.431444]  __blk_mq_sched_dispatch_requests+0x152/0x1a0
+[75884.431450]  ? _raw_spin_unlock+0xa/0x30
+[75884.431455]  blk_mq_sched_dispatch_requests+0x29/0x70
+[75884.431461]  blk_mq_run_hw_queue+0x1fa/0x2b0
+[75884.431507]  blk_mq_dispatch_list+0x194/0x350
+[75884.431512]  blk_mq_flush_plug_list+0x48/0x170
+[75884.431516]  __blk_flush_plug+0xf1/0x150
+[75884.431597]  blk_finish_plug+0x24/0x40
+[75884.431603]  wb_writeback+0x22a/0x2c0
+[75884.431613]  wb_do_writeback+0x1d1/0x2b0
+[75884.431619]  wb_workfn+0x48/0x180
+[75884.431623]  process_one_work+0x188/0x3b0
+[75884.431630]  worker_thread+0x2ef/0x410
+[75884.431634]  ? __pfx_worker_thread+0x10/0x10
+[75884.431639]  kthread+0x113/0x240
+[75884.431645]  ? __pfx_kthread+0x10/0x10
+[75884.431651]  ? __pfx_kthread+0x10/0x10
+[75884.431657]  ret_from_fork+0x28/0x50
+[75884.431665]  </TASK>
+[75884.431667] INFO: NMI handler (nmi_cpu_backtrace_handler) took too long to run: 17.495 msecs
+[75884.432175] rcu: rcu_preempt kthread timer wakeup didn't happen for 164221 jiffies! g1806673 f0x0 RCU_GP_WAIT_FQS(5) ->state=0x402
+[75884.432466] R13: 0000000000000000 R14: 0000000008bd0000 R15: 0000000000094830
+[75884.432785] rcu: 	Possible timer handling issue on cpu=1 timer-softirq=522525
+[75884.433157] FS:  0000000000000000(0000) GS:ffff8b4bce600000(0000) knlGS:0000000000000000
+[75884.433160] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[75884.433162] CR2: 00007fcc2c046000 CR3: 000000010509a004 CR4: 00000000000706f0
+[75884.433520] rcu: rcu_preempt kthread starved for 164224 jiffies! g1806673 f0x0 RCU_GP_WAIT_FQS(5) ->state=0x402 ->cpu=1
+[75884.433877] Call Trace:
+[75884.433885]  <IRQ>
+[75884.434179] rcu: 	Unless rcu_preempt kthread gets sufficient CPU time, OOM is now expected behavior.
+[75884.434487]  ? watchdog_timer_fn+0x1ae/0x210
+[75884.434785] rcu: RCU grace-period kthread stack dump:
+[75884.434786] task:rcu_preempt     state:R
+[75884.435083]  ? __pfx_watchdog_timer_fn+0x10/0x10
+[75884.435247]  stack:0     pid:17    tgid:17    ppid:2      flags:0x00004000
+[75884.435558]  ? __hrtimer_run_queues+0x10f/0x2b0
+[75884.435742] Call Trace:
+[75884.436047]  ? hrtimer_interrupt+0xff/0x240
+[75884.436235]  <TASK>
+[75884.436540]  ? sched_clock+0xc/0x30
+[75884.436743]  __schedule+0x215/0x560
+[75884.437055]  ? __sysvec_apic_timer_interrupt+0x51/0x120
+[75884.437208]  schedule+0x2c/0xb0
+[75884.437488]  ? sysvec_apic_timer_interrupt+0x6d/0x90
+[75884.437700]  schedule_timeout+0x87/0x160
+[75884.438002]  </IRQ>
+[75884.438172]  ? __pfx_process_timeout+0x10/0x10
+[75884.438796]  <TASK>
+[75884.439132]  rcu_gp_fqs_loop+0x12d/0x6b0
+[75884.439393]  ? asm_sysvec_apic_timer_interrupt+0x16/0x20
+[75884.439675]  rcu_gp_kthread+0x1d6/0x2b0
+[75884.440004]  ? __pfx_default_idle+0x10/0x10
+[75884.440363]  ? __pfx_rcu_gp_kthread+0x10/0x10
+[75884.440811]  ? default_idle+0xb/0x20
+[75884.441205]  kthread+0x113/0x240
+[75884.441763]  default_idle_call+0x2d/0xd0
+[75884.442259]  ? __pfx_kthread+0x10/0x10
+[75884.442802]  cpuidle_idle_call+0x14a/0x1a0
+[75884.443252]  ? __pfx_kthread+0x10/0x10
+[75884.443259]  ret_from_fork+0x28/0x50
+[75884.443824]  do_idle+0x77/0xe0
+[75884.444336]  </TASK>
+[75884.444890]  cpu_startup_entry+0x25/0x30
+[75884.445199] rcu: Stack dump where RCU GP kthread last ran:
+[75884.445201] CPU: 1 PID: 0 Comm: swapper/1 Kdump: loaded Tainted: G             L     ------  ---  5.14.0-741.22.1.el9_9.x86_64 #1
+[75884.445939]  rest_init+0xca/0xd0
+[75884.446170] Hardware name: innotek GmbH VirtualBox/VirtualBox, BIOS VirtualBox 12/01/2006
+[75884.446330]  start_kernel+0x349/0x420
+[75884.446475] RIP: 0010:default_idle+0xb/0x20
+[75884.446608]  x86_64_start_reservations+0x14/0x30
+[75884.446831] Code: cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 eb 07 0f 00 2d 53 1e 29 00 fb f4 <fa> e9 bf 2e 01 00 66 66 2e 0f 1f 84 00 00 00 00 00 0f 1f 40 00 90
+[75884.447044]  x86_64_start_kernel+0x93/0xa0
+[75884.447320] RSP: 0018:ffffd02ec00c3ed0 EFLAGS: 00010212
+[75884.447538]  secondary_startup_64_no_verify+0x187/0x18b
+
+[75884.447971]  </TASK>
+[75884.448182] RAX: ffffffff86f7ae90 RBX: ffff8b49c0355700 RCX: ffff8b49ddee35a0
+[75884.448184] RDX: 4000000000000000 RSI: ffffffff8799d637 RDI: 0000000001e59d5c
+[75884.448185] RBP: 0000000000000000 R08: 0000000001e59d5c R09: 0000000000000001
+[75884.448187] R10: 00000000000003c2 R11: 00000000fa83b2da R12: 0000000000000000
+[75884.458399] R13: 0000000000000000 R14: 0000000000000000 R15: 0000000000000000
+[75884.458622] FS:  0000000000000000(0000) GS:ffff8b4bce680000(0000) knlGS:0000000000000000
+[75884.458850] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[75884.459127] CR2: 00007fcc36fbe000 CR3: 000000010424c001 CR4: 00000000000706f0
+[75884.459369] Call Trace:
+[75884.459657]  <IRQ>
+[75884.459993]  ? rcu_check_gp_kthread_starvation+0x10d/0x1a0
+[75884.460301]  ? print_other_cpu_stall+0x26a/0x450
+[75884.460618]  ? check_cpu_stall+0x1ca/0x230
+[75884.460918]  ? rcu_pending+0x2b/0x1e0
+[75884.461297]  ? rcu_sched_clock_irq+0xbf/0x3f0
+[75884.461576]  ? update_process_times+0x5a/0x90
+[75884.461830]  ? __pfx_tick_nohz_highres_handler+0x10/0x10
+[75884.462249]  ? tick_sched_handle+0x21/0x60
+[75884.462527]  ? __pfx_tick_nohz_highres_handler+0x10/0x10
+[75884.462754]  ? tick_nohz_highres_handler+0x6d/0x90
+[75884.462909]  ? __hrtimer_run_queues+0x10f/0x2b0
+[75884.463065]  ? hrtimer_interrupt+0xff/0x240
+[75884.463223]  ? __sysvec_apic_timer_interrupt+0x51/0x120
+[75884.463416]  ? sysvec_apic_timer_interrupt+0x6d/0x90
+[75884.463624]  </IRQ>
+[75884.463862]  <TASK>
+[75884.464083]  ? asm_sysvec_apic_timer_interrupt+0x16/0x20
+[75884.464310]  ? __pfx_default_idle+0x10/0x10
+[75884.464521]  ? default_idle+0xb/0x20
+[75884.464724]  default_idle_call+0x2d/0xd0
+[75884.464938]  cpuidle_idle_call+0x14a/0x1a0
+[75884.465145]  do_idle+0x77/0xe0
+[75884.465373]  cpu_startup_entry+0x25/0x30
+[75884.465518]  start_secondary+0x115/0x140
+[75884.465712]  secondary_startup_64_no_verify+0x187/0x18b
+[75884.465939]  </TASK>
+[75884.492783] systemd[1]: Started Process Core Dump (PID 151099/UID 0).
+[75884.554531] systemd-coredump[151098]: Process 151045 (systemd-journal) of user 0 dumped core.
+[75884.554906] systemd-coredump[151098]: Coredump diverted to /var/lib/systemd/coredump/core.systemd-journal.0.ebe7a262787f49d7bd220a69f012c315.151045.1798002163000000.zst
+[75884.555416] systemd-coredump[151098]: Stack trace of thread 151045:
+[75884.555674] systemd-coredump[151098]: #0  0x00007f6d7bf1002a epoll_wait (libc.so.6 + 0x11002a)
+[75884.555820] systemd-coredump[151098]: #1  0x00007f6d7c489308 sd_event_wait (libsystemd-shared-252.so + 0x289308)
+[75884.556039] systemd-coredump[151098]: #2  0x00007f6d7c48b60b sd_event_run (libsystemd-shared-252.so + 0x28b60b)
+[75884.556280] systemd-coredump[151098]: #3  0x000055d1bdc4e065 main (systemd-journald + 0xa065)
+[75884.556559] systemd-coredump[151098]: #4  0x00007f6d7be2a610 __libc_start_call_main (libc.so.6 + 0x2a610)
+[75884.556788] systemd-coredump[151098]: #5  0x00007f6d7be2a6c0 __libc_start_main@@GLIBC_2.34 (libc.so.6 + 0x2a6c0)
+[75884.557042] systemd-coredump[151098]: #6  0x000055d1bdc4e745 _start (systemd-journald + 0xa745)
+[75884.557275] systemd-coredump[151098]: ELF object binary architecture: AMD x86-64
+[75884.561965] systemd[1]: systemd-journald.service: Main process exited, code=dumped, status=6/ABRT
+[75884.562791] systemd[1]: systemd-journald.service: Failed with result 'watchdog'.
+[75884.569719] systemd[1]: systemd-journald.service: Scheduled restart job, restart counter is at 7.
+[75884.570326] systemd[1]: Stopped Journal Service.
+[75884.585139] systemd[1]: Starting Journal Service...
+[75884.610978] systemd-journald[151130]: File /run/log/journal/1a57f5fc94574cf8bfbb9544fc49e8b3/system.journal corrupted or uncleanly shut down, renaming and replacing.
+[75884.630858] systemd[1]: Started Journal Service.
+[76171.965525] rcu: INFO: rcu_preempt self-detected stall on CPU
+[76171.966053] rcu: 	2-...!: (1 ticks this GP) idle=8324/0/0x1 softirq=720744/720744 fqs=0
+[76171.966576] rcu: 	(t=286799 jiffies g=1807121 q=12 ncpus=4)
+[76171.967349] CPU: 2 PID: 0 Comm: swapper/2 Kdump: loaded Tainted: G             L     ------  ---  5.14.0-741.22.1.el9_9.x86_64 #1
+[76171.967357] Hardware name: innotek GmbH VirtualBox/VirtualBox, BIOS VirtualBox 12/01/2006
+[76171.967397] RIP: 0010:default_idle+0xb/0x20
+[76171.967412] Code: cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 eb 07 0f 00 2d 53 1e 29 00 fb f4 <fa> e9 bf 2e 01 00 66 66 2e 0f 1f 84 00 00 00 00 00 0f 1f 40 00 90
+[76171.967416] RSP: 0018:ffffd02ec00cbed0 EFLAGS: 00010216
+[76171.967422] RAX: ffffffff86f7ae90 RBX: ffff8b49c0353a00 RCX: ffff8b49ddee3d80
+[76171.967425] RDX: 4000000000000000 RSI: ffffffff8799d637 RDI: 000000000be5831c
+[76171.967508] RBP: 0000000000000000 R08: 000000000be5831c R09: 0000000000000001
+[76171.967511] R10: 0000000000000134 R11: 000000002e8afd25 R12: 0000000000000000
+[76171.967514] R13: 0000000000000000 R14: 0000000000000000 R15: 0000000000000000
+[76171.967520] FS:  0000000000000000(0000) GS:ffff8b4bce700000(0000) knlGS:0000000000000000
+[76171.967525] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[76171.967528] CR2: 00007fa74c016000 CR3: 00000003074a8001 CR4: 00000000000706f0
+[76171.967532] Call Trace:
+[76171.967536]  <IRQ>
+[76171.967542]  ? rcu_dump_cpu_stacks+0xd0/0x110
+[76171.967552]  ? print_cpu_stall+0x12f/0x290
+[76171.967557]  ? check_cpu_stall+0x121/0x230
+[76171.967565]  ? rcu_pending+0x2b/0x1e0
+[76171.967573]  ? rcu_sched_clock_irq+0xbf/0x3f0
+[76171.967578]  ? update_process_times+0x5a/0x90
+[76171.967584]  ? __pfx_tick_nohz_highres_handler+0x10/0x10
+[76171.967593]  ? tick_sched_handle+0x21/0x60
+[76171.967599]  ? __pfx_tick_nohz_highres_handler+0x10/0x10
+[76171.967605]  ? tick_nohz_highres_handler+0x6d/0x90
+[76171.967611]  ? __hrtimer_run_queues+0x10f/0x2b0
+[76171.967618]  ? hrtimer_interrupt+0xff/0x240
+[76171.967625]  ? __sysvec_apic_timer_interrupt+0x51/0x120
+[76171.967632]  ? sysvec_apic_timer_interrupt+0x6d/0x90
+[76171.967639]  </IRQ>
+[76171.967641]  <TASK>
+[76171.967695]  ? asm_sysvec_apic_timer_interrupt+0x16/0x20
+[76171.967748]  ? __pfx_default_idle+0x10/0x10
+[76171.967753]  ? default_idle+0xb/0x20
+[76171.967757]  default_idle_call+0x2d/0xd0
+[76171.967760]  cpuidle_idle_call+0x14a/0x1a0
+[76171.967765]  do_idle+0x77/0xe0
+[76171.967768]  cpu_startup_entry+0x25/0x30
+[76171.967771]  start_secondary+0x115/0x140
+[76171.967774]  secondary_startup_64_no_verify+0x187/0x18b
+[76171.967781]  </TASK>
+[76172.075289] systemd-coredump[151193]: Process 151130 (systemd-journal) of user 0 dumped core.
+[76172.079626] systemd-coredump[151193]: Coredump diverted to /var/lib/systemd/coredump/core.systemd-journal.0.ebe7a262787f49d7bd220a69f012c315.151130.1798002450000000.zst
+[76172.083052] systemd-coredump[151193]: Stack trace of thread 151130:
+[76172.083891] systemd-coredump[151193]: #0  0x00007f2d37b1053e timerfd_settime (libc.so.6 + 0x11053e)
+[76172.084634] systemd-coredump[151193]: #1  0x00007f2d380870e3 event_arm_timer (libsystemd-shared-252.so + 0x2870e3)
+[76172.084821] systemd-coredump[151193]: #2  0x00007f2d3808a0d5 sd_event_prepare (libsystemd-shared-252.so + 0x28a0d5)
+[76172.084984] systemd-coredump[151193]: #3  0x00007f2d3808b4d0 sd_event_run (libsystemd-shared-252.so + 0x28b4d0)
+[76172.085154] systemd-coredump[151193]: #4  0x00005608f1e2e065 main (systemd-journald + 0xa065)
+[76172.085410] systemd-coredump[151193]: #5  0x00007f2d37a2a610 __libc_start_call_main (libc.so.6 + 0x2a610)
+[76172.085964] systemd-coredump[151193]: #6  0x00007f2d37a2a6c0 __libc_start_main@@GLIBC_2.34 (libc.so.6 + 0x2a6c0)
+[76172.086158] systemd-coredump[151193]: #7  0x00005608f1e2e745 _start (systemd-journald + 0xa745)
+[76172.086343] systemd-coredump[151193]: ELF object binary architecture: AMD x86-64
+[76172.090014] systemd[1]: systemd-journald.service: Main process exited, code=dumped, status=6/ABRT
+[76172.090861] systemd[1]: systemd-journald.service: Failed with result 'watchdog'.
+[76172.093864] systemd[1]: systemd-journald.service: Scheduled restart job, restart counter is at 8.
+[76172.094896] systemd[1]: Stopped Journal Service.
+[76172.112000] systemd[1]: Starting Journal Service...
+[76172.131573] systemd-journald[151207]: File /run/log/journal/1a57f5fc94574cf8bfbb9544fc49e8b3/system.journal corrupted or uncleanly shut down, renaming and replacing.
+[76172.140673] systemd[1]: Started Journal Service.
+[76320.196897] rcu: INFO: rcu_preempt self-detected stall on CPU
+[76320.197256] rcu: 	3-...!: (1 ticks this GP) idle=3554/1/0x4000000000000000 softirq=578220/578220 fqs=0
+[76320.197486] rcu: 	(t=147727 jiffies g=1807429 q=125 ncpus=4)
+[76320.197763] rcu: rcu_preempt kthread timer wakeup didn't happen for 147724 jiffies! g1807429 f0x0 RCU_GP_WAIT_FQS(5) ->state=0x402
+[76320.197952] rcu: 	Possible timer handling issue on cpu=3 timer-softirq=661108
+[76320.198141] rcu: rcu_preempt kthread starved for 147727 jiffies! g1807429 f0x0 RCU_GP_WAIT_FQS(5) ->state=0x402 ->cpu=3
+[76320.198333] rcu: 	Unless rcu_preempt kthread gets sufficient CPU time, OOM is now expected behavior.
+[76320.198506] rcu: RCU grace-period kthread stack dump:
+[76320.198700] task:rcu_preempt     state:I stack:0     pid:17    tgid:17    ppid:2      flags:0x00004000
+[76320.198919] Call Trace:
+[76320.199145]  <TASK>
+[76320.199365]  __schedule+0x215/0x560
+[76320.199593]  schedule+0x2c/0xb0
+[76320.199805]  schedule_timeout+0x87/0x160
+[76320.200051]  ? __pfx_process_timeout+0x10/0x10
+[76320.200299]  rcu_gp_fqs_loop+0x12d/0x6b0
+[76320.200557]  rcu_gp_kthread+0x1d6/0x2b0
+[76320.200715]  ? __pfx_rcu_gp_kthread+0x10/0x10
+[76320.200874]  kthread+0x113/0x240
+[76320.201116]  ? __pfx_kthread+0x10/0x10
+[76320.201369]  ? __pfx_kthread+0x10/0x10
+[76320.201731]  ret_from_fork+0x28/0x50
+[76320.202028]  </TASK>
+[76320.202578] CPU: 3 PID: 151228 Comm: replication::at Kdump: loaded Tainted: G             L     ------  ---  5.14.0-741.22.1.el9_9.x86_64 #1
+[76320.202588] Hardware name: innotek GmbH VirtualBox/VirtualBox, BIOS VirtualBox 12/01/2006
+[76320.202591] RIP: 0010:handle_softirqs+0x7d/0x2b0
+[76320.202599] Code: 1d 18 d1 79 00 01 00 00 be 00 01 00 00 e8 eb 63 06 00 c7 44 24 18 0a 00 00 00 65 66 c7 05 21 18 d1 79 00 00 fb bb ff ff ff ff <49> c7 c2 c0 60 00 88 41 0f bc dc 83 c3 01 74 79 8d 43 ff 48 98 4d
+[76320.202690] RSP: 0000:ffffd02ec0c8fed0 EFLAGS: 00010246
+[76320.202694] RAX: 0000000000000000 RBX: 00000000ffffffff RCX: 000000ae5d801cf9
+[76320.202695] RDX: 00000000000004b4 RSI: ffffffff894030c0 RDI: 0000000000000002
+[76320.202697] RBP: ffffd02ec0c8ff58 R08: 00004569ae37aca5 R09: 0000000000000001
+[76320.202698] R10: 0000000000000000 R11: 0000000000000000 R12: 0000000000000008
+[76320.202699] R13: 0000000000000000 R14: 0000000000000000 R15: 0000000000000000
+[76320.202701] FS:  00007f52ee1ff640(0000) GS:ffff8b4bce780000(0000) knlGS:0000000000000000
+[76320.202703] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[76320.202704] CR2: 00007f1d28001038 CR3: 0000000106400001 CR4: 00000000000706f0
+[76320.202705] Call Trace:
+[76320.202707]  <IRQ>
+[76320.202708]  ? rcu_dump_cpu_stacks+0xd0/0x110
+[76320.202712]  ? print_cpu_stall+0x12f/0x290
+[76320.202714]  ? check_cpu_stall+0x121/0x230
+[76320.202717]  ? rcu_pending+0x2b/0x1e0
+[76320.202720]  ? rcu_sched_clock_irq+0xbf/0x3f0
+[76320.202722]  ? update_process_times+0x5a/0x90
+[76320.202724]  ? __pfx_tick_nohz_highres_handler+0x10/0x10
+[76320.202728]  ? tick_sched_handle+0x21/0x60
+[76320.202730]  ? __pfx_tick_nohz_highres_handler+0x10/0x10
+[76320.202732]  ? tick_nohz_highres_handler+0x6d/0x90
+[76320.202735]  ? __hrtimer_run_queues+0x10f/0x2b0
+[76320.202737]  ? hrtimer_interrupt+0xff/0x240
+[76320.202739]  ? sched_clock+0xc/0x30
+[76320.202743]  ? __sysvec_apic_timer_interrupt+0x51/0x120
+[76320.202746]  ? sysvec_apic_timer_interrupt+0x6d/0x90
+[76320.202749]  </IRQ>
+[76320.202750]  <TASK>
+[76320.202751]  ? asm_sysvec_apic_timer_interrupt+0x16/0x20
+[76320.202755]  ? handle_softirqs+0x7d/0x2b0
+[76320.202757]  __irq_exit_rcu+0xa1/0xc0
+[76320.202759]  common_interrupt+0x43/0xa0
+[76320.202762]  asm_common_interrupt+0x22/0x40
+[76320.202764] RIP: 0033:0x55ad80f769a5
+[76320.202767] Code: 88 44 24 27 e9 7a fe ff ff cc cc cc cc e9 33 30 91 00 cc cc cc e9 8b 30 91 00 cc cc cc e9 93 30 91 00 cc cc cc e9 8b 31 91 00 <c3> cc cc cc cc cc cc cc cc cc cc 48 83 ec 18 48 89 7c 24 08 48 89
+[76320.202769] RSP: 002b:00007f52ee1fce88 EFLAGS: 00010202
+[76320.202770] RAX: 0000000000000100 RBX: 00007f52ee1fcf00 RCX: 7fffffffffffff00
+[76320.202771] RDX: 0000000000000000 RSI: 000000000000015b RDI: 00007f52ee1fcf00
+[76320.202795] RBP: 00007f52ee1fcec0 R08: 0000000000000001 R09: 000055ad819d8358
+[76320.202796] R10: 0000000000000002 R11: 00007f52e8000020 R12: 000000000000015b
+[76320.202797] R13: 0000000000000000 R14: 0000000000000001 R15: 000000000000015b
+[76320.202800]  </TASK>
+[76680.287233] systemd-coredump[151395]: Process 151207 (systemd-journal) of user 0 dumped core.
+[76680.287814] systemd-coredump[151395]: Coredump diverted to /var/lib/systemd/coredump/core.systemd-journal.0.ebe7a262787f49d7bd220a69f012c315.151207.1798002958000000.zst
+[76680.289105] systemd-coredump[151395]: Stack trace of thread 151207:
+[76680.289423] systemd-coredump[151395]: #0  0x00007f9da251002a epoll_wait (libc.so.6 + 0x11002a)
+[76680.290228] systemd-coredump[151395]: #1  0x00007f9da2a89308 sd_event_wait (libsystemd-shared-252.so + 0x289308)
+[76680.290957] systemd-coredump[151395]: #2  0x00007f9da2a8b60b sd_event_run (libsystemd-shared-252.so + 0x28b60b)
+[76680.291186] systemd-coredump[151395]: #3  0x00005584097bf065 main (systemd-journald + 0xa065)
+[76680.295152] systemd-coredump[151395]: #4  0x00007f9da242a610 __libc_start_call_main (libc.so.6 + 0x2a610)
+[76680.296511] systemd-coredump[151395]: #5  0x00007f9da242a6c0 __libc_start_main@@GLIBC_2.34 (libc.so.6 + 0x2a6c0)
+[76680.296848] systemd-coredump[151395]: #6  0x00005584097bf745 _start (systemd-journald + 0xa745)
+[76680.297054] systemd-coredump[151395]: ELF object binary architecture: AMD x86-64
+[76680.306591] systemd[1]: systemd-journald.service: Main process exited, code=dumped, status=6/ABRT
+[76680.307586] systemd[1]: systemd-journald.service: Failed with result 'watchdog'.
+[76680.310899] systemd[1]: systemd-journald.service: Scheduled restart job, restart counter is at 9.
+[76680.315811] systemd[1]: Stopped Journal Service.
+[76680.339292] systemd[1]: Starting Journal Service...
+[76680.372094] systemd-journald[151410]: File /run/log/journal/1a57f5fc94574cf8bfbb9544fc49e8b3/system.journal corrupted or uncleanly shut down, renaming and replacing.
+[76680.385809] systemd[1]: Started Journal Service.

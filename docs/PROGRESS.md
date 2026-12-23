@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-23 (테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-23 (4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -284,6 +284,23 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    남은 한계: 컬럼 권한, WITH GRANT OPTION, 역할 멤버십, REASSIGN/DROP OWNED, CREATE TABLE 권한 구분(모든 사용자가 만들 수 있음) 없음. 카탈로그 업그레이드 경로 없음.
    다음 추천: (1) 12:30 4 vCPU 측정 결과 검토(29번; 측정 바이너리는 GRANT 이전 커밋 `024d4e4`). (2) 기본 설정에서 PG와 지연 분포(p99, 최대) 비교. (3) simple 질의에서 권한 검사 비용 확인.
 
+33. (완료, 2026-12-23) 12:30 4 vCPU 측정(29번) 결과 검토와 테스트 실패 2개 수정. 원자료 `bench/results/overnight-20261223/`(측정 커밋 `024d4e4`, GRANT 이전).
+   - VM이 측정 내내 멈췄다: 5초 heartbeat의 8초 넘는 틈이 71번, 최대 401초, dmesg에 RCU stall. timeout으로 빠진 측정이 PG 36개 중 12개, Tidemark 1개. 절대값과 비율은 방향만 참고한다. 멈추는 원인은 모른다(VirtualBox 호스트 의심, 확인 안 함).
+   - 점 조회 TPS(천, 성공한 회차의 범위. 괄호는 성공 회차 수, 없으면 3회 모두):
+     | scale, 모드 | c=1 Tidemark / PG | c=4 Tidemark / PG | c=8 Tidemark / PG |
+     |---|---|---|---|
+     | 1 simple | 12.6~14.9 / 11.0~12.7 | 34.9~41.6 / 23.9~49.4 (2) | 9.6~11.1 / 15.5~30.1 (2) |
+     | 1 prepared | 21.0~26.3 / 21.3 (1) | 24.6~40.6 / 84.2 (1) | 18.1~20.1 / 41.3~52.8 |
+     | 10 simple | 10.1~12.2 / 10.2~10.5 | 34.7~36.7 / 없음 (0) | 11.0~11.6 / 25.5~29.5 |
+     | 10 prepared | 20.8~22.1 (2) / 18.1~19.1 (2) | 33.9~46.5 / 43.6~96.0 (2) | 17.7~18.8 / 44.2~50.8 (2) |
+     읽기: 1 클라이언트는 PG와 같거나 조금 빠르다. **8 클라이언트에서 Tidemark의 TPS가 4 클라이언트보다 떨어진다**(prepared 약 절반, simple 약 1/3)는 것이 모든 회차에서 같았고, PG의 약 40% 수준이다. prepared 8 클라이언트의 질의당 서버 CPU는 58~64us로 PG(46~128us)와 비슷해, 19번의 "경합이 아니라 비용"과 달리 대기나 경합이 의심된다. 원인은 조사하지 않았다.
+   - 테스트 실패 2개의 원인은 VM 멈춤이었다(제품 문제 아님):
+     `an_attached_reader_never_reads_a_page_from_its_future`(반복 33회 중 23회, 전체 2회 모두 실패): 멈춤이 연결 timeout 5초를 넘겨 reader가 끊기고, 슬롯이 없으므로 WAL 보존이 풀려 체크포인트가 필요한 세그먼트를 지웠다. 반복의 실패 로그 23개 모두에 timeout 끊김이 있고 시각이 멈춤의 끝과 맞는다. 이전 바이너리를 SIGSTOP으로 7초 멈춰 재현했고, 수정 뒤 같은 조건에서 통과했다. 2026-12-16의 실패 2회도 같은 원인으로 추정(메시지가 없어 확인 불가).
+     `the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease`(전체 2회 모두 실패): 멈춤이 witness의 idle 한도(lease × 2 + margin)를 넘겨 b의 연결이 끊겼다. 지연을 넣어 같은 EOF를 재현했다(SIGSTOP으로는 재현되지 않음).
+   - 수정(테스트만): reader 테스트는 연결 timeout과 flush 대기를 900초로. keeper 테스트는 둘로 나눔: 긴 lease(900초)로 sync 목록 보고, 짧은 lease(300ms)로 갱신·만료·승격·회수. 갱신 사이에 lease가 한순간도 비지 않는다는 단언은 멈춤과 구분할 수 없어 없앴다.
+   전체 테스트 684개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과. 4 vCPU 반복은 다시 하지 않았다.
+   다음 추천: (1) 8 클라이언트 점 조회 TPS 하락의 원인(2 vCPU 안에서 클라이언트 수를 늘려 대기 이벤트와 잠금 확인부터). (2) 기본 설정에서 PG와 지연 분포(p99, 최대) 비교. (3) simple 질의에서 권한 검사 비용 확인.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -291,10 +308,10 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 원인 미확인:
 - (해소, 2026-12-22) TPC-B 동시성(8 클라이언트 PG의 약 1/3): 4 vCPU 재측정에서 재현 안 됨(PG와 같은 수준, 재개 지점 19번). HOT 갱신 전 측정이었다.
 - (해소, 2026-12-20) scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림: 번갈아 재측정하니 차이 없음(재개 지점 17번). 순서 고정 1회 측정과 VM의 fsync 변동 때문이었다.
-- 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). prepared 계획 작업은 generic plan(20번)과 clone 축소(22번), 루트 힌트·실행 할당 축소(23번, 1 클라이언트 약 15~25%)로 줄임. 4 vCPU 재측정은 아직.
+- 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). prepared 계획 작업은 generic plan(20번)과 clone 축소(22번), 루트 힌트·실행 할당 축소(23번, 1 클라이언트 약 15~25%)로 줄임. 4 vCPU 재측정(2026-12-23, 재개 지점 33번): 8 클라이언트가 PG의 약 40%이고 4 클라이언트보다도 낮음. 질의당 CPU는 PG와 비슷해 대기·경합 의심, 원인 미확인.
 - fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
 - `tests/crash.rs`의 `kill9_recovery` "worker made no progress" 1회(2026-12-22, worker의 `tree.insert(..).unwrap()` panic, 메시지 잃음). 재현 안 됨(재개 지점 21번). 이제 실패 메시지에 worker stderr가 들어간다.
-- `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.
+- (해소, 2026-12-23: VM 멈춤으로 연결 timeout, 테스트 수정; 재개 지점 33번) `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.
 - (해소, 2026-12-18) `cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates` 전체 테스트 중 1회 실패(120초 대기 초과, 메시지 미저장): 대기 중 b가 heartbeat를 보내지 않아, 대기 스레드가 idle 끊김(lease×2 = 400ms)보다 늦게 깨면 b도 끊겨 후보가 비게 됨. 승격될 때까지 b가 heartbeat를 보내게 고침(2 vCPU 30회 통과).
 - (해소, 2026-12-22) 수동 승격 약 1초(PG 0.15초): 단계별로 재고(재개 지점 24번) 버퍼 풀 mmap과 DESIGN r40(승격 때 restartpoint 없음, 재생 풀 이어받기, fast promotion)으로 0.47~0.59초, 같은 시간대 PG 0.53초(재개 지점 25번).
 - (원인 확인, 2026-12-22) WAL 양: HOT 뒤 PG보다 8.6% 많음(예전 13~40%). 둘 다 86%가 full page image. 차이는 non-HOT 갱신이 많아 생기는 image(+5.5MB)와 레코드·튜플 헤더(+1MB). 재개 지점 24번.

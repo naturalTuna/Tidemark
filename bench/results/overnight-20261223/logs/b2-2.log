@@ -1,0 +1,937 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.85s
+     Running unittests src/lib.rs (target/debug/build/tidemark/3262132f61878a6d/out/tidemark-3262132f61878a6d)
+
+running 576 tests
+test access::btree::key::tests::integer_and_sign_order ... ok
+test access::btree::key::tests::float_special_values ... ok
+test access::btree::key::tests::nulls_last_and_text_prefix ... ok
+test access::btree::key::tests::numeric_order_prefixes_and_scale ... ok
+test access::btree::key::tests::rejects_bad_input ... ok
+test access::btree::key::tests::tid_suffix_orders_by_block_then_slot ... ok
+test access::btree::tree::tests::a_shared_root_hint_follows_root_splits_and_survives_bad_values ... ok
+test access::btree::key::tests::byte_order_matches_value_order ... ok
+test access::btree::key::tests::decode_roundtrip ... ok
+test access::btree::tree::tests::bulk_delete_with_concurrent_splits ... ok
+test access::btree::tree::tests::concurrent_unique_inserts_admit_one_per_key ... ok
+test access::btree::tree::tests::delete_entries ... ok
+test access::btree::tree::tests::bulk_delete_removes_dead_tids_and_replays ... ok
+test access::btree::tree::tests::duplicates_ordered_by_tid_and_exact_duplicate_rejected ... ok
+test access::btree::tree::tests::empty_tree ... ok
+test access::btree::tree::tests::empty_leaves_are_deleted_in_two_phases ... ok
+test access::btree::tree::tests::half_dead_page_is_finished_later ... ok
+test access::btree::tree::tests::page_deletion_with_concurrent_inserts_and_scans ... ok
+test access::btree::tree::tests::concurrent_inserts_and_deletes ... ok
+test access::btree::tree::tests::range_bounds ... ok
+test access::btree::tree::tests::rejects_oversized_key ... ok
+test access::btree::tree::tests::concurrent_inserts_and_scans ... ok
+test access::btree::tree::tests::small_inserts_come_back_sorted ... ok
+test access::btree::tree::tests::random_inserts_split_and_grow ... ok
+test access::btree::tree::tests::tid_scans_return_the_same_entries_without_keys ... ok
+test access::btree::tree::tests::unfinished_root_split_is_completed ... ok
+test access::btree::tree::tests::survives_flush_and_reopen ... ok
+test access::btree::tree::tests::unfinished_split_is_completed_by_next_insert ... ok
+test access::btree::tree::tests::unique_insert_outcomes ... ok
+test access::btree::tree::tests::unique_check_spans_pages_of_dead_duplicates ... ok
+test access::heap::tests::concurrent_inserts_are_all_visible_to_scan ... ok
+test access::btree::tree::tests::wal_replay_reproduces_tree ... ok
+test access::heap::tests::cross_page_update_is_one_record ... ok
+test access::heap::tests::delete_sets_xmax_once ... ok
+test access::heap::tests::full_page_image_on_first_change_after_checkpoint ... ok
+test access::heap::tests::hint_bits_log_one_image_per_checkpoint ... ok
+test access::heap::tests::hint_bits_set_when_lock_is_free ... ok
+test access::heap::tests::hint_bits_skipped_under_shared_lock ... ok
+test access::heap::tests::insert_fetch_roundtrip ... ok
+test access::heap::tests::largest_tuple_gets_own_page ... ok
+test access::heap::tests::mvcc::a_rolled_back_insert_never_becomes_visible_or_blocks_others ... ok
+test access::heap::tests::inserts_spill_to_new_pages_and_scan_sees_all ... ok
+test access::btree::tree::tests::sequential_inserts_fill_leaves_90_percent ... ok
+test access::heap::tests::mvcc::aborted_rows_stay_invisible_and_get_hints ... ok
+test access::heap::tests::mvcc::a_row_hot_updated_many_times_stays_on_its_page ... ok
+test access::heap::tests::mvcc::an_aborted_hot_update_is_skipped_and_pruned ... ok
+test access::heap::tests::mvcc::a_row_updated_many_times_stays_on_its_page_until_the_slot_limit ... ok
+test access::heap::tests::mvcc::hot_updates_form_a_chain_its_root_leads_through ... ok
+test access::heap::tests::mvcc::insert_visibility_by_snapshot_and_command ... ok
+test access::heap::tests::mvcc::nested_savepoints_release_and_rollback ... ok
+test access::heap::tests::mvcc::an_update_keeps_the_versions_an_open_snapshot_sees ... ok
+test access::heap::tests::mvcc::own_modifications_by_command ... ok
+test access::heap::tests::mvcc::read_committed_follows_update_chain ... ok
+test access::heap::tests::mvcc::prune_frees_space_and_survives_crash ... ok
+test access::heap::tests::mvcc::rollback_to_savepoint_counts_and_catalog_generation ... ok
+test access::heap::tests::mvcc::rollback_to_savepoint_undoes_inserts_updates_and_deletes ... ok
+test access::heap::tests::mvcc::snapshot_isolation_first_updater_wins ... ok
+test access::heap::tests::mvcc::snapshots_hold_the_vacuum_horizon ... ok
+test access::heap::tests::mvcc::uncommitted_rows_are_invisible_after_crash ... ok
+test access::heap::tests::mvcc::the_prunable_flag_follows_deletes_and_prunes ... ok
+test access::heap::tests::mvcc::vacuum_classification ... ok
+test access::heap::tests::page_write_flushes_wal_first ... ok
+test access::heap::tests::rejects_malformed_tuple ... ok
+test access::heap::tests::mvcc::concurrent_delete_waits_for_the_other_transaction ... ok
+test access::heap::tests::scan_empty_relation ... ok
+test access::heap::tests::uninitialized_page_is_initialized_on_insert ... ok
+test access::heap::tests::update_on_same_page_links_versions ... ok
+test access::heap::tests::update_moves_to_other_page_when_full ... ok
+test access::tuple::tests::corrupt_tuples_are_errors ... ok
+test access::tuple::tests::header_updates ... ok
+test access::tuple::tests::largest_tuple_fits ... ok
+test access::tuple::tests::layout_without_nulls ... ok
+test access::tuple::tests::missing_trailing_attributes_read_as_null ... ok
+test access::tuple::tests::null_bitmap ... ok
+test access::tuple::tests::rejects_bad_input ... ok
+test access::heap::tests::wal_replay_reproduces_pages ... ok
+test access::visibility::tests::deleter_outcomes ... ok
+test access::visibility::tests::hints_are_suggested_only_for_final_outcomes ... ok
+test access::visibility::tests::inserter_outcomes ... ok
+test access::visibility::tests::invalid_hints_short_circuit ... ok
+test access::visibility::tests::own_changes_follow_command_ids ... ok
+test access::visibility::tests::snapshot_wins_over_committed_hint ... ok
+test access::visibility::tests::transaction_without_xid ... ok
+test auth::base64::tests::rejects_malformed ... ok
+test auth::base64::tests::rfc4648_vectors ... ok
+test auth::base64::tests::roundtrips_all_bytes ... ok
+test access::btree::tree::tests::matches_model ... ok
+test access::heap::tests::mvcc::vacuumed_space_is_reused_through_the_fsm ... ok
+test auth::scram::tests::matches_a_postgresql_verifier ... ok
+test auth::scram::tests::mock_exchange_fails_and_is_stable ... ok
+test auth::scram::tests::rejects_tampered_client_final ... ok
+test auth::scram::tests::rejects_unsupported_client_first ... ok
+test auth::scram::tests::rfc7677_client ... ok
+test auth::scram::tests::rfc7677_server ... ok
+test auth::scram::tests::verifier_text_roundtrip ... ok
+test backup::archiver::tests::a_different_archived_segment_is_an_error_and_keeps_the_wal ... ok
+test backup::archiver::tests::history_files_are_archived_and_compared ... ok
+test backup::archiver::tests::segments_stay_until_archived ... ok
+test backup::archiver::tests::stop_switches_and_archives_the_last_segment ... ok
+test auth::scram::tests::right_and_wrong_passwords ... ok
+test auth::scram::tests::channel_binding ... ok
+test backup::base::tests::labels ... ok
+test backup::restore::tests::targets ... ok
+test backup::rewind::tests::a_crashed_old_primary_is_rewound ... ok
+test backup::rewind::tests::a_dry_run_changes_nothing ... ok
+test access::tuple::tests::roundtrip ... ok
+test backup::base::tests::copy_under_writes_recovers ... ok
+test backup::rewind::tests::a_source_directory_must_be_shut_down ... ok
+2026-12-23 05:20:06.540 UTC LOG replication listening on 127.0.0.1:40003
+2026-12-23 05:20:06.549 UTC LOG replication listening on 127.0.0.1:39295
+test backup::archiver::tests::timeout_switches_segments ... ok
+test backup::rewind::tests::a_target_behind_the_source_only_becomes_a_standby ... ok
+test backup::rewind::tests::divergence_of_histories ... ok
+test backup::rewind::tests::page_runs ... ok
+2026-12-23 05:20:06.591 UTC LOG WAL sender for 127.0.0.1:41876 ended: replication authentication failed: the standby's answer is wrong
+2026-12-23 05:20:06.600 UTC LOG rewind of "old" at 127.0.0.1:51224 reading from this server
+2026-12-23 05:20:06.642 UTC LOG rewind of "old" at 127.0.0.1:41880 reading from this server
+test backup::rewind::tests::removed_target_wal_is_read_from_the_archive ... ok
+2026-12-23 05:20:06.651 UTC LOG rewind of "old" at 127.0.0.1:51240 reading from this server
+2026-12-23 05:20:06.651 UTC LOG WAL sender for 127.0.0.1:51240 ended: WAL segment 1 has already been removed (or 0/18480 is past the flush position 0/461D0)
+test backup::rewind::tests::removed_target_wal_is_refused ... ok
+test buffer::fsm::tests::record_find_forget ... ok
+2026-12-23 05:20:06.695 UTC LOG rewind of "old" at 127.0.0.1:41896 reading from this server
+test backup::rewind::tests::a_source_without_the_fork_segment_is_refused ... ok
+test buffer::pool::tests::bgwriter_writes_only_upcoming_victims ... ok
+test buffer::pool::tests::bulk_flush_counts_deferred_pages ... ok
+test buffer::pool::tests::bulk_flush_writes_sorted_runs_of_consecutive_blocks ... ok
+2026-12-23 05:20:06.751 UTC LOG rewind of "old" at 127.0.0.1:41902 reading from this server
+test buffer::pool::tests::concurrent_dirty_eviction_uses_pool_fence ... ok
+test buffer::pool::tests::a_large_bulk_flush_writes_in_parallel_without_splitting_runs ... ok
+test buffer::pool::tests::concurrent_fetch_reads_once ... ok
+test buffer::pool::tests::deferred_flush_blocks_eviction ... ok
+test buffer::pool::tests::dirty_victim_is_written_back ... ok
+test buffer::pool::tests::discard_relation_buffers_leaves_pinned ... ok
+test buffer::pool::tests::drop_relation_buffers_discards_without_writing ... ok
+test buffer::pool::tests::drop_relation_buffers_rejects_pinned ... ok
+test buffer::pool::tests::evicts_unpinned_pages ... ok
+test buffer::pool::tests::exhausted_when_all_frames_pinned ... ok
+test buffer::pool::tests::extend_returns_zeroed_pinned_page_without_read ... ok
+test buffer::pool::tests::extend_uses_fence_token ... ok
+test buffer::pool::tests::failed_bulk_write_keeps_the_run_dirty_and_unpinned ... ok
+test buffer::pool::tests::failed_read_releases_frame ... ok
+test buffer::pool::tests::failed_write_keeps_page_dirty ... ok
+test buffer::pool::tests::flush_page_writes_copy_with_checksum ... ok
+test buffer::pool::tests::concurrent_fetch_with_eviction ... ok
+test buffer::pool::tests::flush_passes_fence_token ... ok
+test buffer::pool::tests::flush_relation_writes_only_that_relation ... ok
+test buffer::pool::tests::miss_then_hit ... ok
+test buffer::pool::tests::hot_page_survives_sweep ... ok
+test buffer::pool::tests::missing_block_is_an_error ... ok
+test buffer::pool::tests::pin_counts_follow_guards ... ok
+test buffer::pool::tests::rejects_empty_pool ... ok
+test buffer::pool::tests::split_at_runs_keeps_runs_whole ... ok
+test buffer::pool::tests::write_and_mark_dirty ... ok
+test buffer::pool::tests::pinned_page_is_never_evicted ... ok
+test catalog::schema::tests::indkey_roundtrip ... ok
+test catalog::schema::tests::type_oids_roundtrip ... ok
+test catalog::cache::tests::entries_belong_to_their_generation ... ok
+test catalog::tests::bootstrap_describes_the_catalogs ... ok
+test catalog::tests::bootstrap_user_is_a_superuser ... ok
+test backup::rewind::tests::a_running_new_primary_is_the_source_over_its_replication_port ... ok
+test catalog::tests::catalogs_survive_restart ... ok
+test catalog::tests::cache_serves_the_latest_committed_definitions ... ok
+test catalog::tests::a_lock_waiter_reads_the_definition_committed_before_it ... ok
+test catalog::tests::constraints_are_stored_and_enforced_by_indexes ... ok
+test catalog::tests::create_index_indexes_existing_rows ... ok
+test catalog::tests::concurrent_create_waits_for_the_other_transaction ... ok
+test catalog::tests::create_table_is_transactional ... ok
+test catalog::tests::ddl_after_crash ... ok
+test catalog::tests::drop_table_drops_its_indexes_and_drop_index_works ... ok
+test catalog::tests::create_index_waits_for_writers ... ok
+test catalog::tests::concurrent_user_changes ... ok
+test catalog::tests::drop_table_is_transactional ... ok
+test catalog::tests::duplicate_name_is_rejected ... ok
+test catalog::tests::foreign_keys_resolve_the_referenced_unique_index ... ok
+test catalog::tests::rolled_back_create_disappears ... ok
+test catalog::tests::unique_indexes_reject_duplicates ... ok
+2026-12-23 05:20:07.149 UTC LOG witness state: no leader yet
+2026-12-23 05:20:07.149 UTC LOG witness listening on 127.0.0.1:33521
+test catalog::tests::users_are_created_altered_and_dropped_transactionally ... ok
+test cluster::client::tests::a_short_secret_is_refused ... ok
+2026-12-23 05:20:07.154 UTC LOG witness state: no leader yet
+2026-12-23 05:20:07.154 UTC LOG witness listening on 127.0.0.1:34829
+test catalog::tests::drop_waits_for_readers ... ok
+2026-12-23 05:20:07.172 UTC LOG witness state: no leader yet
+2026-12-23 05:20:07.173 UTC LOG witness listening on 127.0.0.1:34671
+2026-12-23 05:20:07.225 UTC LOG witness connection from 127.0.0.1:55210 ended: replication authentication failed: the standby's answer is wrong
+2026-12-23 05:20:07.265 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:07.274 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:07.339 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:07.377 UTC LOG witness state: a leads epoch 1; only its renewals count for the next 1000 ms
+2026-12-23 05:20:07.377 UTC LOG witness listening on 127.0.0.1:34671
+test cluster::client::tests::wrong_secret_and_errors_are_reported_and_the_client_reconnects ... ok
+2026-12-23 05:20:07.580 UTC LOG the lease of leader a has expired: promoting b (flushed 0/A) to lead epoch 2
+test cluster::failpoint::tests::a_failpoint_pauses_and_waits_for_a_file ... ok
+test cluster::failpoint::tests::actions_parse ... ok
+test cluster::client::tests::lease_then_failover_over_tcp ... ok
+test cluster::fence::tests::a_new_epoch_fences_the_old_token ... ok
+test cluster::fence::tests::a_lease_holds_for_its_time_from_the_request ... ok
+test cluster::fence::tests::every_change_is_checked_and_reads_are_not ... ok
+2026-12-23 05:20:07.725 UTC LOG witness state: no leader yet
+2026-12-23 05:20:07.725 UTC LOG witness listening on 127.0.0.1:45035
+test cluster::fence::tests::a_writer_frozen_after_the_check_still_writes ... ok
+2026-12-23 05:20:07.729 UTC LOG witness state: no leader yet
+2026-12-23 05:20:07.729 UTC LOG witness listening on 127.0.0.1:39723
+2026-12-23 05:20:07.796 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:07.804 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.037 UTC LOG leader a of epoch 1 shut down, its WAL ends at 0/64
+2026-12-23 05:20:08.050 UTC WARNING leader a shut down with its WAL ending at 0/64, but standby b has flushed only up to 0/5A: not promoting it
+test backup::rewind::tests::a_stopped_old_primary_is_rewound ... ok
+2026-12-23 05:20:08.174 UTC LOG witness state: no leader yet
+2026-12-23 05:20:08.174 UTC LOG witness listening on 127.0.0.1:32845
+2026-12-23 05:20:08.183 UTC WARNING the lease of leader a has expired, but standby b was not synchronous at the leader's last renewal: not promoting it (failover_allow_data_loss is off)
+2026-12-23 05:20:08.190 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.213 UTC LOG the lease of leader a has expired: promoting reader r to lead epoch 2
+test cluster::node::tests::a_reader_is_ordered_to_lead_and_renews_on_the_same_connection ... ok
+2026-12-23 05:20:08.239 UTC LOG witness state: no leader yet
+2026-12-23 05:20:08.240 UTC LOG witness listening on 127.0.0.1:33573
+2026-12-23 05:20:08.273 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+2026-12-23 05:20:08.286 UTC LOG the lease of leader a has expired: promoting b (flushed 0/A) to lead epoch 2
+2026-12-23 05:20:08.309 UTC LOG a is the first leader, at epoch 1
+test cluster::client::tests::a_closed_connection_drops_the_standby_from_the_candidates ... ok
+2026-12-23 05:20:08.315 UTC LOG witness state: no leader yet
+2026-12-23 05:20:08.316 UTC LOG witness listening on 127.0.0.1:38129
+2026-12-23 05:20:08.330 UTC LOG a is the first leader, at epoch 1
+test cluster::node::tests::a_clean_shutdown_hands_over_without_waiting_for_the_lease ... ok
+2026-12-23 05:20:08.340 UTC LOG waiting for the writer lease: could not connect to the witness at 127.0.0.1:22596: Connection refused (os error 111)
+test cluster::node::tests::the_first_writer_gets_the_lease_and_a_second_is_refused ... ok
+2026-12-23 05:20:08.397 UTC LOG b is the first leader, at epoch 1
+test cluster::witness::tests::a_failed_state_write_grants_nothing ... ok
+2026-12-23 05:20:08.414 UTC LOG a is the first leader, at epoch 7
+test cluster::witness::tests::a_new_cluster_starts_after_the_first_writers_epoch ... ok
+2026-12-23 05:20:08.428 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.433 UTC WARNING could not renew the writer lease of epoch 1: could not connect to the witness at 127.0.0.1:38129: Connection refused (os error 111) (it holds for another 185 ms; writes after that abort the server)
+2026-12-23 05:20:08.444 UTC LOG the lease of leader a has expired: promoting b (flushed 0/9) to lead epoch 2
+2026-12-23 05:20:08.445 UTC WARNING the lease of leader b has expired, but standby c was not synchronous at the leader's last renewal: not promoting it (failover_allow_data_loss is off)
+2026-12-23 05:20:08.446 UTC LOG telling b again to lead epoch 2
+test cluster::witness::tests::a_promoted_standby_that_comes_back_as_a_standby_is_told_again ... ok
+2026-12-23 05:20:08.456 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.467 UTC LOG the lease of leader a has expired: promoting reader r to lead epoch 2
+test cluster::witness::tests::a_reader_is_promoted_before_any_standby ... ok
+2026-12-23 05:20:08.481 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.481 UTC LOG leader a of epoch 1 shut down, its WAL ends at 0/1F4
+2026-12-23 05:20:08.495 UTC LOG the lease of leader a has expired: promoting reader r to lead epoch 2
+test cluster::witness::tests::a_reader_takes_over_from_a_leader_that_shut_down ... ok
+2026-12-23 05:20:08.506 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.507 UTC LOG leader a of epoch 1 shut down, its WAL ends at 0/64
+2026-12-23 05:20:08.507 UTC WARNING leader a shut down with its WAL ending at 0/64, but standby b has flushed only up to 0/5A: not promoting it
+2026-12-23 05:20:08.514 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+2026-12-23 05:20:08.514 UTC LOG leader b of epoch 2 shut down, its WAL ends at 0/C8
+test cluster::witness::tests::a_resigned_leader_is_replaced_at_once_by_a_standby_with_all_its_wal ... ok
+2026-12-23 05:20:08.528 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.529 UTC WARNING the lease of leader a has expired, but standby b was not synchronous at the leader's last renewal: not promoting it (failover_allow_data_loss is off)
+2026-12-23 05:20:08.539 UTC LOG the lease of leader a has expired: promoting b (flushed 0/1) to lead epoch 2
+test cluster::witness::tests::a_restarted_witness_waits_a_full_lease_and_forgets_the_sync_set ... ok
+test cluster::node::tests::waiting_for_an_absent_witness_ends_with_the_stop_flag ... ok
+2026-12-23 05:20:08.553 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.568 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+2026-12-23 05:20:08.568 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.587 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.587 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+2026-12-23 05:20:08.607 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+2026-12-23 05:20:08.610 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.623 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+2026-12-23 05:20:08.629 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.643 UTC LOG the lease of leader a has expired: promoting reader r to lead epoch 2
+2026-12-23 05:20:08.643 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.644 UTC WARNING the lease of leader a has expired, but standby c was not synchronous at the leader's last renewal: not promoting it (failover_allow_data_loss is off)
+2026-12-23 05:20:08.656 UTC LOG the lease of leader r has expired: promoting b (flushed 0/64) to lead epoch 3
+2026-12-23 05:20:08.670 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.670 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+test cluster::witness::tests::a_standby_that_is_gone_or_not_sync_does_not_hold_back_the_others ... ok
+2026-12-23 05:20:08.683 UTC LOG the lease of leader a has expired: promoting reader r to lead epoch 2
+2026-12-23 05:20:08.684 UTC WARNING the lease of leader r has expired, but standby b was not synchronous at the leader's last renewal: not promoting it (failover_allow_data_loss is off)
+test cluster::witness::tests::a_standby_is_promoted_once_the_readers_are_gone ... ok
+2026-12-23 05:20:08.689 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.690 UTC WARNING the lease of leader a has expired, but standby b was not synchronous at the leader's last renewal: not promoting it (failover_allow_data_loss is off)
+test cluster::witness::tests::config_settings ... ok
+2026-12-23 05:20:08.700 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.705 UTC LOG a is the first leader, at epoch 1
+test cluster::witness::tests::first_writer_leads_and_others_are_told ... ok
+test cluster::witness::tests::names_are_one_word ... ok
+2026-12-23 05:20:08.715 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+test cluster::witness::tests::a_standby_that_was_not_sync_is_not_promoted ... ok
+2026-12-23 05:20:08.728 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.744 UTC LOG the lease of leader a has expired: promoting b (flushed 0/64) to lead epoch 2
+test cluster::witness::tests::promotes_a_sync_standby_only_after_lease_and_margin ... ok
+2026-12-23 05:20:08.764 UTC LOG a is the first leader, at epoch 1
+2026-12-23 05:20:08.769 UTC LOG witness state: a leads epoch 1; only its renewals count for the next 350 ms
+2026-12-23 05:20:08.770 UTC LOG witness listening on 127.0.0.1:38129
+test cluster::witness::tests::state_file_roundtrip_and_errors ... ok
+test interrupt::tests::cancel_applies_only_inside_a_span ... ok
+2026-12-23 05:20:08.778 UTC LOG the lease of leader a has expired: promoting c (flushed 0/C8) to lead epoch 2
+test interrupt::tests::deadline_times_out ... ok
+test cluster::witness::tests::the_standby_with_the_most_wal_is_promoted ... ok
+test lock::tests::compatible_modes_share_and_conflicts_time_out ... ok
+test lock::tests::conflict_table_matches_postgres ... ok
+2026-12-23 05:20:08.827 UTC LOG the writer lease is renewed again
+test lock::tests::holder_upgrade_skips_the_queue_without_deadlock ... ok
+test lock::tests::key_lock_deadlocks_are_detected ... ok
+test lock::tests::key_lock_table_is_bounded ... ok
+test interrupt::tests::sleep_wakes_on_cancel_and_timeout ... ok
+test cluster::node::tests::the_lease_runs_out_without_the_witness_and_returns_with_it ... ok
+test lock::tests::key_locks_share_and_conflict_by_value ... ok
+test lock::tests::queued_exclusive_is_not_starved_by_new_shares ... ok
+test lock::tests::reacquire_counts_and_release_all ... ok
+test lock::tests::release_all_visits_only_the_owners_locks_and_forgets_failed_waits ... ok
+test lock::tests::release_wakes_waiter ... ok
+test lock::tests::plain_wait_is_not_a_deadlock ... ok
+test lock::tests::three_way_cycle_through_transaction_locks ... ok
+test lock::tests::two_way_deadlock_is_detected ... ok
+test reader::index::tests::a_commit_that_deletes_a_relation_removes_its_pages ... ok
+test reader::index::tests::a_rebuilding_record_replaces_the_earlier_entries ... ok
+test lock::tests::wait_for_transaction_end ... ok
+test reader::index::tests::pending_is_what_a_copy_lacks ... ok
+test reader::index::tests::trim_drops_what_the_disk_covers ... ok
+2026-12-23 05:20:09.168 UTC LOG reader indexed the WAL from 0/48 to 0/9C on timeline 1
+test reader::index::tests::lazy_replay_builds_the_writers_pages ... ok
+2026-12-23 05:20:09.466 UTC LOG reader indexed the WAL from 0/48 to 0/182 on timeline 1
+2026-12-23 05:20:09.467 UTC LOG reader has snapshots as of 0/20D
+test reader::node::tests::a_listed_transaction_that_ended_before_the_list_is_not_running ... ok
+2026-12-23 05:20:09.510 UTC LOG reader indexed the WAL from 0/48 to 0/6A96 on timeline 1
+test lock::tests::many_threads_mutual_exclusion ... ok
+2026-12-23 05:20:09.556 UTC LOG reader indexed the WAL from 0/48 to 0/9C on timeline 1
+2026-12-23 05:20:09.675 UTC LOG reader indexed the WAL from 0/22FC2 to 0/23016 on timeline 1
+test reader::node::tests::a_checkpoint_trims_the_index ... ok
+2026-12-23 05:20:09.889 UTC LOG reader indexed the WAL from 0/48 to 0/9C on timeline 1
+2026-12-23 05:20:09.890 UTC LOG reader indexed the WAL from 0/C4 to 0/118 on timeline 1
+2026-12-23 05:20:09.892 UTC LOG the WAL at 0/9C is written by the writer of epoch 2
+2026-12-23 05:20:09.895 UTC LOG the WAL at 0/118 is written by the writer of epoch 3
+2026-12-23 05:20:09.896 UTC LOG the WAL at 0/118 is written by the writer of epoch 3
+test reader::node::tests::learns_the_writers_epoch_from_the_control_file_and_the_wal ... ok
+2026-12-23 05:20:09.907 UTC LOG reader indexed the WAL from 0/48 to 0/182 on timeline 1
+test reader::node::tests::follows_a_running_writer_without_writing ... ok
+2026-12-23 05:20:09.951 UTC LOG reader indexed the WAL from 0/1DC to 0/238 on timeline 1
+2026-12-23 05:20:09.952 UTC LOG reader has snapshots as of 0/238
+test reader::node::tests::snapshots_follow_the_writers_transactions ... ok
+2026-12-23 05:20:09.961 UTC LOG reader indexed the WAL from 0/48 to 0/182 on timeline 1
+2026-12-23 05:20:09.962 UTC LOG reader has snapshots as of 0/200
+test reader::node::tests::transactions_lost_in_a_writer_crash_end_as_aborted ... ok
+test reader::replay::tests::a_page_caught_mid_write_is_read_again ... ok
+test reader::replay::tests::a_reader_pool_serves_the_writers_state_without_writing ... ok
+test reader::replay::tests::a_record_removed_from_the_wal_fails_the_load ... ok
+test reader::replay::tests::marking_dirty_or_extending_does_nothing_on_a_reader ... ok
+test reader::replay::tests::resident_pages_follow_the_wal ... ok
+test reader::xids::tests::a_later_list_only_removes_what_it_leaves_out ... ok
+test reader::xids::tests::a_removal_marks_the_snapshots_that_may_need_it ... ok
+test reader::xids::tests::not_ready_until_an_exact_list ... ok
+test reader::xids::tests::oldest_xmin_covers_open_snapshots ... ok
+test reader::xids::tests::records_add_and_outcomes_remove ... ok
+test reader::xids::tests::starts_from_a_list_and_the_commit_log ... ok
+test reader::node::tests::scans_run_while_the_writer_writes ... ok
+2026-12-23 05:20:10.803 UTC LOG replication listening on 127.0.0.1:36247
+2026-12-23 05:20:10.803 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:10.806 UTC LOG reader "r1" at 127.0.0.1:58748 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:10.807 UTC LOG reader attached to the writer at 127.0.0.1:36247 on timeline 1
+2026-12-23 05:20:10.807 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:20:10.809 UTC LOG reader has snapshots as of 0/C0
+2026-12-23 05:20:10.843 UTC WARNING reader "r1" has replayed only up to 0/E69C, a page write needs 0/10E69C (waited 1ms): excluding it
+2026-12-23 05:20:10.858 UTC WARNING the writer excluded this reader (it fell too far behind): attaching again after catching up
+2026-12-23 05:20:10.859 UTC LOG WAL sender for 127.0.0.1:58748 ended: reader excluded
+test reader::node::tests::follows_across_segments ... ok
+2026-12-23 05:20:10.934 UTC LOG reader indexed the WAL from 0/48 to 0/11A on timeline 1
+2026-12-23 05:20:10.935 UTC LOG replication listening on 127.0.0.1:46727
+2026-12-23 05:20:10.991 UTC LOG reader "r1" at 127.0.0.1:47774 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:10.992 UTC LOG reader attached to the writer at 127.0.0.1:46727 on timeline 1
+2026-12-23 05:20:10.993 UTC LOG reader is consistent with the writer's disk at 0/11A
+2026-12-23 05:20:10.996 UTC LOG reader has snapshots as of 0/11A
+test replication::attach::tests::a_frozen_reader_left_behind_never_goes_back ... ok
+2026-12-23 05:20:11.013 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:11.022 UTC LOG replication listening on 127.0.0.1:38155
+2026-12-23 05:20:11.046 UTC LOG reader link: primary: the primary is shutting down; retrying every 50ms
+2026-12-23 05:20:11.047 UTC LOG replication listening on 127.0.0.1:39749
+2026-12-23 05:20:11.078 UTC LOG reader "r1" at 127.0.0.1:51590 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:11.080 UTC LOG reader attached to the writer at 127.0.0.1:38155 on timeline 1
+2026-12-23 05:20:11.080 UTC LOG reader is consistent with the writer's disk at 0/99E0
+2026-12-23 05:20:11.082 UTC LOG reader has snapshots as of 0/99E0
+2026-12-23 05:20:11.102 UTC LOG reader "r1" at 127.0.0.1:39412 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:11.103 UTC LOG reader attached to the writer at 127.0.0.1:39749 on timeline 1
+2026-12-23 05:20:11.103 UTC LOG reader is consistent with the writer's disk at 0/14E
+2026-12-23 05:20:11.132 UTC LOG reader link: primary: the primary is shutting down; retrying every 50ms
+2026-12-23 05:20:11.133 UTC LOG replication listening on 127.0.0.1:36619
+test replication::attach::tests::a_reader_has_snapshots_soon_after_it_attaches ... ok
+2026-12-23 05:20:11.164 UTC LOG replication listening on 127.0.0.1:35379
+2026-12-23 05:20:11.165 UTC LOG reader indexed the WAL from 0/1F88 to 0/1FDC on timeline 1
+2026-12-23 05:20:11.186 UTC LOG reader "r1" at 127.0.0.1:47604 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:11.187 UTC LOG reader attached to the writer at 127.0.0.1:36619 on timeline 1
+2026-12-23 05:20:11.187 UTC LOG reader is consistent with the writer's disk at 0/9A0C
+2026-12-23 05:20:11.218 UTC LOG reader "r1" at 127.0.0.1:56150 attached on timeline 1, needs the WAL from 0/1F88
+2026-12-23 05:20:11.219 UTC LOG reader attached to the writer at 127.0.0.1:35379 on timeline 1
+2026-12-23 05:20:11.220 UTC LOG reader is consistent with the writer's disk at 0/1FDC
+2026-12-23 05:20:11.221 UTC LOG reader has snapshots as of 0/1FDC
+test replication::attach::tests::a_reader_is_safe_once_it_has_replayed_to_the_writers_flush_at_attach ... ok
+2026-12-23 05:20:11.244 UTC LOG replication listening on 127.0.0.1:37201
+2026-12-23 05:20:11.249 UTC LOG WAL sender for 127.0.0.1:59684 ended: reader is on timeline 2, this server on timeline 1
+2026-12-23 05:20:11.278 UTC LOG replication listening on 127.0.0.1:35451
+2026-12-23 05:20:11.302 UTC LOG WAL sender for 127.0.0.1:59696 ended: requested WAL segment 0 has already been removed
+2026-12-23 05:20:11.328 UTC LOG the WAL at 0/2008 is written by the writer of epoch 2
+2026-12-23 05:20:11.351 UTC LOG reader "r1" at 127.0.0.1:59712 attached on timeline 1, needs the WAL from 0/39780
+2026-12-23 05:20:11.381 UTC LOG reader "r1" at 127.0.0.1:56166 attached on timeline 1, needs the WAL from 0/2030
+2026-12-23 05:20:11.383 UTC LOG reader link: the writer at 127.0.0.1:35379 is of epoch 1, but the WAL is written by the writer of epoch 2; retrying every 50ms
+test replication::attach::tests::a_reader_on_another_timeline_or_too_far_behind_is_refused ... ok
+2026-12-23 05:20:11.411 UTC LOG replication listening on 127.0.0.1:40941
+2026-12-23 05:20:11.411 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:11.464 UTC LOG reader "r1" at 127.0.0.1:39768 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:11.465 UTC LOG reader attached to the writer at 127.0.0.1:40941 on timeline 1
+2026-12-23 05:20:11.466 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:20:11.467 UTC LOG reader has snapshots as of 0/248
+2026-12-23 05:20:11.485 UTC LOG reader "r1" at 127.0.0.1:52412 attached on timeline 1, needs the WAL from 0/2030
+2026-12-23 05:20:11.487 UTC LOG reader attached to the writer at 127.0.0.1:35451 on timeline 1
+2026-12-23 05:20:11.487 UTC LOG reader is consistent with the writer's disk at 0/4D24
+2026-12-23 05:20:11.580 UTC FATAL reader replay failed: open mem:WAL segment 000000010000000000000000: entity not found
+test replication::attach::tests::a_reader_whose_wal_was_removed_never_goes_back ... ok
+2026-12-23 05:20:11.629 UTC LOG replication listening on 127.0.0.1:41015
+2026-12-23 05:20:11.630 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:11.685 UTC LOG reader "r1" at 127.0.0.1:55208 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:11.687 UTC LOG reader attached to the writer at 127.0.0.1:41015 on timeline 1
+2026-12-23 05:20:11.688 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:20:11.690 UTC LOG reader has snapshots as of 0/C0
+test replication::attach::tests::a_checkpoint_waits_for_the_readers ... ok
+2026-12-23 05:20:11.777 UTC LOG replication listening on 127.0.0.1:43211
+2026-12-23 05:20:11.777 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:11.831 UTC LOG reader "r1" at 127.0.0.1:46184 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:11.833 UTC LOG reader attached to the writer at 127.0.0.1:43211 on timeline 1
+2026-12-23 05:20:11.834 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:20:11.835 UTC LOG reader has snapshots as of 0/C0
+test replication::attach::tests::a_reader_leaves_a_writer_of_a_past_epoch_for_the_new_one ... ok
+2026-12-23 05:20:11.841 UTC LOG replication listening on 127.0.0.1:39353
+2026-12-23 05:20:11.841 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:25.575 UTC LOG witness connection from 127.0.0.1:37236 ended: Resource temporarily unavailable (os error 11)
+2026-12-23 05:20:25.576 UTC LOG reader link: Resource temporarily unavailable (os error 11); retrying every 50ms
+2026-12-23 05:20:25.578 UTC LOG reader link: terminating the reader link due to timeout; retrying every 50ms
+2026-12-23 05:20:25.579 UTC LOG reader link: primary: terminating WAL sender due to replication timeout; retrying every 50ms
+2026-12-23 05:20:25.580 UTC LOG WAL sender for 127.0.0.1:55208 ended: reader timed out
+2026-12-23 05:20:25.595 UTC LOG WAL sender for 127.0.0.1:57436 ended: failed to fill whole buffer
+2026-12-23 05:20:25.635 UTC FATAL reader replay failed: open mem:WAL segment 000000010000000000000004: entity not found
+2026-12-23 05:20:25.640 UTC LOG reader "r1" at 127.0.0.1:42620 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:25.641 UTC LOG reader attached to the writer at 127.0.0.1:39353 on timeline 1
+2026-12-23 05:20:25.641 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:20:25.642 UTC LOG reader has snapshots as of 0/C0
+2026-12-23 05:20:25.682 UTC FATAL the writer no longer has the WAL this reader needs (requested WAL segment 4 has already been removed): the reader must be started again
+2026-12-23 05:20:25.682 UTC LOG WAL sender for 127.0.0.1:60664 ended: requested WAL segment 4 has already been removed
+2026-12-23 05:20:25.685 UTC LOG reader "r1" at 127.0.0.1:40484 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:25.686 UTC LOG reader attached to the writer at 127.0.0.1:43211 on timeline 1
+2026-12-23 05:20:25.686 UTC LOG reader is consistent with the writer's disk at 0/1332C
+2026-12-23 05:20:25.740 UTC LOG reader link: primary: the primary is shutting down; retrying every 50ms
+test replication::attach::tests::an_attached_reader_reports_its_progress_and_is_never_synchronous ... ok
+2026-12-23 05:20:25.750 UTC WARNING reader "r1" has replayed only up to 0/4D7C, a page write needs 0/104D7C (waited 100ms): excluding it
+2026-12-23 05:20:25.752 UTC WARNING the writer excluded this reader (it fell too far behind): attaching again after catching up
+2026-12-23 05:20:25.753 UTC LOG WAL sender for 127.0.0.1:42620 ended: reader excluded
+test cluster::node::tests::the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease ... FAILED
+2026-12-23 05:20:25.781 UTC LOG replication listening on 127.0.0.1:41779
+2026-12-23 05:20:25.782 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:25.792 UTC LOG reader "r1" at 127.0.0.1:42634 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:25.793 UTC LOG reader attached to the writer at 127.0.0.1:39353 on timeline 1
+2026-12-23 05:20:25.793 UTC LOG reader is consistent with the writer's disk at 0/4D7C
+2026-12-23 05:20:25.836 UTC LOG WAL sender for 127.0.0.1:40068 ended: requested WAL segment 0 has already been removed
+2026-12-23 05:20:25.836 UTC FATAL the writer no longer has the WAL this reader needs (requested WAL segment 0 has already been removed): the reader must be started again
+test replication::attach::tests::an_excluded_reader_attaches_again ... ok
+2026-12-23 05:20:25.849 UTC LOG replication listening on 127.0.0.1:34949
+2026-12-23 05:20:25.850 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+test replication::attach::tests::the_link_fails_when_the_writer_removed_wal_the_reader_needs ... ok
+2026-12-23 05:20:25.889 UTC LOG reader indexed the WAL from 0/48 to 0/C0 on timeline 1
+2026-12-23 05:20:25.890 UTC LOG replication listening on 127.0.0.1:34659
+2026-12-23 05:20:25.905 UTC LOG reader "r1" at 127.0.0.1:51612 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:25.907 UTC LOG reader attached to the writer at 127.0.0.1:34949 on timeline 1
+2026-12-23 05:20:25.908 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:20:25.910 UTC LOG reader has snapshots as of 0/C0
+2026-12-23 05:20:25.943 UTC LOG reader "r1" at 127.0.0.1:47370 attached on timeline 1, needs the WAL from 0/48
+2026-12-23 05:20:25.945 UTC LOG reader attached to the writer at 127.0.0.1:34659 on timeline 1
+2026-12-23 05:20:25.945 UTC LOG reader is consistent with the writer's disk at 0/C0
+2026-12-23 05:20:25.948 UTC LOG reader has snapshots as of 0/C0
+test replication::attach::tests::the_writer_keeps_the_segments_a_reader_needs ... ok
+test replication::auth::tests::a_fake_primary_is_detected ... ok
+test replication::auth::tests::nonces_differ ... ok
+test replication::auth::tests::same_secret_authenticates_both_ways ... ok
+test replication::auth::tests::secret_files ... ok
+test replication::auth::tests::wrong_secret_fails_on_both_sides ... ok
+test replication::protocol::tests::bad_frames ... ok
+test replication::protocol::tests::roundtrip ... ok
+2026-12-23 05:20:26.087 UTC LOG replication listening on 127.0.0.1:22598
+2026-12-23 05:20:26.141 UTC LOG WAL sender for 127.0.0.1:40462 ended: replication authentication failed: the standby's answer is wrong
+2026-12-23 05:20:26.142 UTC LOG WAL receiver: primary: authentication failed; retrying every 50ms
+test replication::attach::tests::the_writers_vacuum_horizon_respects_a_readers_snapshots ... ok
+2026-12-23 05:20:26.154 UTC LOG WAL receiver: could not connect to 127.0.0.1:22599: Connection refused (os error 111); retrying every 50ms
+2026-12-23 05:20:26.241 UTC LOG WAL sender for 127.0.0.1:40474 ended: replication authentication failed: the standby's answer is wrong
+2026-12-23 05:20:26.305 UTC LOG replication listening on 127.0.0.1:22599
+2026-12-23 05:20:26.343 UTC LOG WAL sender for 127.0.0.1:40482 ended: replication authentication failed: the standby's answer is wrong
+2026-12-23 05:20:26.354 UTC WARNING reader "stuck" has replayed only up to 0/C0, a page write needs 0/2270 (waited 600ms): excluding it
+2026-12-23 05:20:26.360 UTC LOG standby "s1" at 127.0.0.1:39614 streaming from 0/20 on timeline 1
+2026-12-23 05:20:26.362 UTC LOG WAL receiver streaming from 127.0.0.1:22599 at 0/20 on timeline 1
+test replication::attach::tests::no_page_newer_than_a_readers_replay_reaches_the_disk ... ok
+2026-12-23 05:20:26.367 UTC LOG replication listening on 127.0.0.1:32823
+2026-12-23 05:20:26.369 UTC LOG standby "s1" at 127.0.0.1:35578 streaming from 0/20 on timeline 1
+test replication::receiver::tests::a_wrong_secret_never_streams ... ok
+2026-12-23 05:20:26.396 UTC LOG replication listening on 127.0.0.1:45891
+2026-12-23 05:20:26.399 UTC LOG standby "s1" at 127.0.0.1:40216 streaming from 0/9C on timeline 1
+test replication::sender::tests::a_connected_standby_holds_segments ... ok
+2026-12-23 05:20:26.473 UTC LOG replication listening on 127.0.0.1:35629
+2026-12-23 05:20:26.514 UTC LOG WAL receiver: primary: the primary is shutting down; retrying every 50ms
+2026-12-23 05:20:26.527 UTC LOG standby "s1" at 127.0.0.1:41598 streaming from 0/1010 on timeline 1
+2026-12-23 05:20:26.530 UTC LOG replication listening on 127.0.0.1:22599
+2026-12-23 05:20:26.579 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:26.587 UTC LOG standby "s1" at 127.0.0.1:39616 streaming from 0/2EB0 on timeline 1
+2026-12-23 05:20:26.590 UTC LOG WAL receiver streaming from 127.0.0.1:22599 at 0/2EB0 on timeline 1
+test replication::receiver::tests::copies_the_primary_log_and_reconnects ... ok
+test replication::sender::tests::addresses ... ok
+2026-12-23 05:20:26.698 UTC LOG replication listening on 127.0.0.1:36163
+2026-12-23 05:20:26.706 UTC LOG WAL sender for 127.0.0.1:40216 ended: standby timed out
+test replication::sender::tests::a_silent_standby_times_out ... ok
+2026-12-23 05:20:26.753 UTC LOG standby "s1" at 127.0.0.1:53116 streaming from 0/20 on timeline 1
+2026-12-23 05:20:26.754 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:26.759 UTC LOG replication listening on 127.0.0.1:34319
+2026-12-23 05:20:26.783 UTC LOG no standby flushed up to 0/2EB0 within sync_timeout; replication is degraded to async until a standby catches up
+2026-12-23 05:20:26.785 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:26.812 UTC LOG WAL sender for 127.0.0.1:57890 ended: replication authentication failed: the standby's answer is wrong
+2026-12-23 05:20:26.836 UTC LOG synchronous standby "s1" is gone; replication is degraded to async until a standby catches up
+test replication::sender::tests::a_standby_dropped_after_sync_timeout_catches_up_again ... ok
+2026-12-23 05:20:26.842 UTC LOG replication listening on 127.0.0.1:45925
+2026-12-23 05:20:26.847 UTC LOG standby "s1" at 127.0.0.1:53858 streaming from 0/9C on timeline 1
+2026-12-23 05:20:26.865 UTC LOG WAL sender for 127.0.0.1:57894 ended: requested timeline 2 is not in this server's history
+2026-12-23 05:20:26.917 UTC LOG WAL sender for 127.0.0.1:57896 ended: requested starting point 0/1018 is ahead of the WAL flush position 0/1010
+test replication::sender::tests::stop_sends_the_rest ... ok
+2026-12-23 05:20:26.923 UTC LOG replication listening on 127.0.0.1:37461
+2026-12-23 05:20:26.928 UTC LOG standby "s1" at 127.0.0.1:52868 streaming from 0/20 on timeline 1
+2026-12-23 05:20:26.968 UTC LOG standby "s1" at 127.0.0.1:57912 streaming from 0/20 on timeline 1
+2026-12-23 05:20:26.974 UTC LOG WAL sender for 127.0.0.1:53116 ended: Broken pipe (os error 32)
+2026-12-23 05:20:26.975 UTC LOG synchronous standby "s1" is gone; replication is degraded to async until a standby catches up
+test replication::sender::tests::commits_wait_for_a_caught_up_standby ... ok
+test server::access::tests::bad_lines ... ok
+test server::access::tests::connection_type ... ok
+test server::access::tests::default_file_parses ... ok
+test server::access::tests::first_match_wins ... ok
+2026-12-23 05:20:27.013 UTC LOG loaded /tmp/.tmpEAcZsK/access.conf
+2026-12-23 05:20:27.014 UTC LOG replication connection from 127.0.0.1:57916 refused: number of standby connections exceeds max_wal_senders
+2026-12-23 05:20:27.016 UTC LOG invalid rule in line 1: /tmp/.tmpEAcZsK/access.conf: all all nonsense (unknown method); keeping the previous access rules
+2026-12-23 05:20:27.017 UTC LOG could not read /tmp/.tmpEAcZsK/access.conf: No such file or directory (os error 2); keeping the previous access rules
+2026-12-23 05:20:27.017 UTC LOG loaded /tmp/.tmpEAcZsK/access.conf
+test server::access::tests::reloads_on_change_and_keeps_rules_on_error ... 2026-12-23 05:20:27.018ok UTC 
+LOG WAL sender for 127.0.0.1:57912 ended: Broken pipe (os error 32)
+test server::config::tests::address_ranges ... ok
+test server::config::tests::archive_settings ... ok
+test server::config::tests::defaults_are_valid_and_the_default_file_changes_nothing ... ok
+test server::config::tests::errors ... ok
+test server::config::tests::file_syntax_and_units ... ok
+test replication::sender::tests::streams_the_stored_wal_and_follows_it ... ok
+test server::config::tests::ssl_settings ... ok
+test server::config::tests::replication_settings ... ok
+test server::config::tests::standby_settings ... ok
+test server::config::tests::witness_settings ... ok
+test server::pidfile::tests::a_left_over_file_does_not_block_and_a_probe_does_not_create_one ... ok
+test server::pidfile::tests::holder_text_round_trips_and_rejects_garbage ... ok
+test server::tls::tests::der_lengths ... ok
+2026-12-23 05:20:27.069 UTC LOG WAL sender for 127.0.0.1:57920 ended: requested WAL segment 0 has already been removed
+test replication::sender::tests::refusals ... ok
+test server::tls::tests::end_point_hash_table ... ok
+test server::tls::tests::loads_only_with_ssl_on ... ok
+test server::tls::tests::refuses_bad_files ... ok
+test sql::copy::tests::csv_quotes_nulls_and_header ... ok
+test sql::copy::tests::malformed_input_fails ... ok
+test sql::copy::tests::options_follow_postgres ... ok
+test sql::copy::tests::output_reads_back ... ok
+test sql::copy::tests::records_span_chunks_and_stop_at_the_end_marker ... ok
+test sql::copy::tests::text_fields_and_escapes ... ok
+test server::pidfile::tests::a_second_lock_on_the_same_directory_is_refused_until_the_first_drops ... ok
+test sql::copy_tests::copy_from_a_client_in_pieces_with_csv ... ok
+test sql::copy_tests::copy_from_errors_name_the_line_and_roll_back ... ok
+test sql::copy_tests::copy_from_inside_a_block_and_unsupported_forms ... ok
+test sql::copy_tests::copy_from_text_inline_with_defaults_and_nulls ... ok
+test sql::copy_tests::copy_to_stdout_from_tables_and_queries ... ok
+test sql::datum::tests::bool_and_float_input ... ok
+test sql::datum::tests::float8_output_matches_postgres ... ok
+test sql::datum::tests::integer_input ... ok
+test sql::datum::tests::numeric_input_and_output ... ok
+test sql::datum::tests::timestamp_roundtrip ... ok
+test sql::datum::tests::value_output ... ok
+test sql::exec::seen_tests::seen_tids_reports_repeats_before_and_after_the_first ... ok
+test sql::copy_tests::copy_with_server_files_needs_a_superuser ... ok
+test sql::explain_tests::explain_analyze_reports_actual_rows_per_node ... ok
+test sql::explain_tests::explain_analyze_runs_changes ... ok
+test sql::explain_tests::explain_of_dml_does_not_run_it ... ok
+test sql::explain_tests::explain_options_other_than_the_plain_form_are_unsupported ... ok
+test sql::explain_tests::explain_shows_scans_with_index_conditions_and_filters ... ok
+test sql::expr::tests::casts ... ok
+test sql::explain_tests::explain_shows_joins_aggregates_sort_and_limit ... ok
+test sql::expr::tests::float_arithmetic ... ok
+test sql::expr::tests::integer_arithmetic_and_errors ... ok
+test sql::expr::tests::like_patterns ... ok
+test sql::expr::tests::three_valued_logic ... ok
+test sql::hot_tests::an_index_built_over_hot_chains_serves_every_snapshot ... ok
+test sql::hot_tests::foreign_keys_follow_hot_chains ... ok
+test sql::params::tests::binary_parameters ... ok
+test sql::params::tests::counts_and_substitutes ... ok
+test server::tls::tests::end_point_hash_follows_the_signature_algorithm ... ok
+test sql::prepared_tests::cached_statements_take_each_transactions_start ... ok
+test sql::prepared_tests::catalog_changes_rebind_cached_statements ... ok
+test sql::prepared_tests::explain_shows_each_executions_parameter_values ... ok
+test sql::prepared_tests::plans_are_reused_with_new_values ... ok
+test sql::prepared_tests::statements_that_depend_on_the_execution_are_not_cached ... ok
+test sql::prepared_tests::the_generic_plan_keeps_the_index_and_bounds_it_per_execution ... ok
+test sql::savepoint_tests::a_failed_block_with_a_savepoint_recovers_with_rollback_to ... ok
+test sql::savepoint_tests::nested_and_released_savepoints ... ok
+test sql::savepoint_tests::rollback_to_undoes_ddl ... ok
+test sql::savepoint_tests::rollback_to_undoes_the_changes_since_the_savepoint ... ok
+test sql::savepoint_tests::savepoints_need_an_explicit_block ... ok
+test sql::prepared_tests::cached_statements_take_their_locks ... ok
+test sql::settings::tests::errors ... ok
+test sql::settings::tests::set_show_reset ... ok
+test sql::subquery_tests::common_table_expressions ... ok
+test sql::savepoint_tests::table_locks_outlive_rollback_to_but_undone_rows_are_free ... ok
+test sql::subquery_tests::correlated_subqueries ... ok
+test sql::subquery_tests::correlated_subqueries_in_dml ... ok
+test sql::hot_tests::updates_that_keep_index_keys_are_hot ... ok
+test sql::subquery_tests::correlated_subqueries_use_indexes_and_show_sub_plans ... ok
+test sql::subquery_tests::explain_lists_init_plans ... ok
+test sql::subquery_tests::exists_and_in_subqueries ... ok
+test sql::subquery_tests::explain_recursive_union ... ok
+test sql::subquery_tests::outer_filters_reach_the_scans_of_subqueries ... ok
+test sql::subquery_tests::prepared_statements_with_subqueries_take_new_values ... ok
+test sql::subquery_tests::prepared_subqueries_use_each_executions_values ... ok
+test sql::subquery_tests::recursive_common_table_expressions ... ok
+test sql::subquery_tests::scalar_subqueries ... ok
+test sql::subquery_tests::subqueries_in_dml ... ok
+2026-12-23 05:20:28.035 UTC LOG reader indexed the WAL from 0/2C14 to 0/2C68 on timeline 1
+test sql::subquery_tests::subqueries_in_from ... ok
+test sql::subquery_tests::union_and_union_all ... ok
+2026-12-23 05:20:28.040 UTC LOG reader has snapshots as of 0/4B68
+2026-12-23 05:20:28.049 UTC LOG reader indexed the WAL from 0/2C14 to 0/2C68 on timeline 1
+2026-12-23 05:20:28.049 UTC LOG reader indexed the WAL from 0/2C14 to 0/2C68 on timeline 1
+test sql::tests::a_reader_answers_queries_as_of_what_it_replayed ... ok
+2026-12-23 05:20:28.056 UTC LOG reader has snapshots as of 0/4A4C
+2026-12-23 05:20:28.063 UTC LOG reader indexed the WAL from 0/2C14 to 0/2C68 on timeline 1
+test sql::tests::a_reader_refuses_to_change_anything ... ok
+2026-12-23 05:20:28.070 UTC LOG reader has snapshots as of 0/4B68
+2026-12-23 05:20:28.077 UTC LOG replay at 0/4BFE removes rows deleted up to transaction 4: 2 snapshot(s) of this reader conflict with it
+test sql::tests::a_reader_snapshot_whose_rows_vacuum_removed_fails_with_a_conflict ... ok2026-12-23 05:20:28.090 UTC LOG reader indexed the WAL from 0/2C14 to 0/2C68 on timeline 1
+
+2026-12-23 05:20:28.108 UTC LOG reader indexed the WAL from 0/2C14 to 0/2C68 on timeline 1
+2026-12-23 05:20:28.120 UTC LOG reader has snapshots as of 0/4586
+2026-12-23 05:20:28.201 UTC LOG reader has snapshots as of 0/E515
+2026-12-23 05:20:28.313 UTC LOG reader has snapshots as of 0/17EF9
+test sql::tests::a_reader_statement_on_a_dropped_table_fails_with_a_conflict ... ok
+test sql::tests::aggregates_and_grouping ... ok
+test sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it ... ok
+test sql::tests::a_reader_that_cannot_vouch_for_its_pages_fails_the_query ... ok
+test sql::tests::autovacuum_threshold ... ok
+2026-12-23 05:20:28.468 UTC WARNING canceling wait for synchronous replication due to user request; the transaction has already committed locally, but might not have been replicated to the standby (commit at 0/43A6)
+test sql::tests::autovacuum_round_vacuums_due_tables_and_skips_locked_ones ... ok
+test sql::tests::cancel_backend_stops_the_running_statement ... ok
+test sql::tests::autovacuum_thread_cleans_up_in_the_background ... ok
+2026-12-23 05:20:28.580 UTC WARNING canceling wait for synchronous replication due to statement timeout; the transaction has already committed locally, but might not have been replicated to the standby (commit at 0/442B)
+test sql::tests::catalog_views ... ok
+2026-12-23 05:20:28.682 UTC WARNING canceling wait for synchronous replication due to statement timeout; the transaction has already committed locally, but might not have been replicated to the standby (commit at 0/44B0)
+test sql::tests::cancel_and_timeout_end_a_commit_waiting_for_a_standby ... ok
+test sql::tests::create_alter_drop_role ... ok
+test sql::tests::constraints_apply_to_rows_recomputed_after_concurrent_updates ... ok
+test sql::tests::cascades_wait_for_and_follow_concurrent_child_updates ... ok
+test sql::tests::create_user_parses_as_create_role_login ... ok
+test sql::tests::create_insert_select ... ok
+test sql::tests::ddl_statements ... ok
+test sql::tests::describe_and_parameters ... ok
+test sql::tests::expression_errors_have_sqlstates ... ok
+test sql::tests::foreign_keys_under_snapshot_isolation ... ok
+test sql::tests::create_index_and_vacuum_can_be_canceled ... ok
+test sql::tests::implicit_transactions ... ok
+test sql::tests::deadlocks_are_detected ... ok
+test sql::tests::joins ... ok
+test sql::tests::joins_use_hash_joins_and_pushed_down_filters ... ok
+test sql::tests::lock_timeout_setting_applies_to_lock_waits ... ok
+test sql::tests::now_is_the_transaction_start ... ok
+test sql::tests::only_superusers_manage_roles ... ok
+test sql::tests::pg_cancel_backend_function ... ok
+test sql::tests::index_scans_are_chosen_and_agree_with_seq_scans ... ok
+test sql::tests::pg_stat_user_tables_view ... ok
+test sql::tests::pg_stat_activity_and_pg_locks ... ok
+test sql::tests::roles_are_transactional ... ok
+test sql::tests::select_without_from ... ok
+test sql::tests::session_functions ... ok
+test sql::tests::set_show_reset ... ok
+test sql::tests::show_tables_and_describe ... ok
+test sql::tests::foreign_keys_wait_on_key_locks ... ok
+test sql::tests::snapshot_isolation_reports_serialization_failures ... ok
+test sql::tests::statement_timeout_ends_lock_waits ... ok
+test sql::tests::statement_timeout_and_pg_sleep ... ok
+test sql::tests::transaction_blocks ... ok
+test sql::tests::transactions_report_table_counts ... ok
+test sql::tests::update_and_delete ... ok
+test sql::tests::vacuum_command_resets_dead_tuple_counts ... ok
+test sql::tests::read_committed_rechecks_concurrent_updates ... ok
+test sql::tests::vacuum_errors ... ok
+test stats::tests::commit_and_abort_follow_pgstat_rules ... ok
+test stats::tests::now_is_after_2020 ... ok
+test stats::tests::vacuum_overwrites_tuple_counts ... ok
+test stats::wait::tests::accumulates_count_total_and_max ... ok
+test storage::aligned::tests::allocation_is_aligned_and_zeroed ... ok
+test sql::tests::wal_functions ... ok
+test sql::tests::tm_wait_events_counts_blocked_waits ... ok
+test storage::aligned::tests::can_move_across_threads ... ok
+test storage::aligned::tests::arena_buffers_are_aligned_zeroed_and_disjoint ... ok
+test storage::aligned::tests::contents_are_writable ... ok
+test storage::aligned::tests::rejects_invalid_sizes ... ok
+test storage::backend::tests::alignment_rules ... ok
+test storage::backend::tests::fence_token_epoch ... ok
+test storage::backend::tests::wal_names ... ok
+test storage::checksum::tests::checksum_ignores_stored_field ... ok
+test storage::checksum::tests::crc32c_known_vector ... ok
+test storage::checksum::tests::new_page_passes ... ok
+test storage::checksum::tests::rejects_wrong_length ... ok
+test storage::checksum::tests::set_then_verify ... ok
+test storage::checksum::tests::wrong_block_is_detected ... ok
+test storage::error::tests::io_error_converts_into_storage_error ... ok
+test storage::local::tests::dev_split ... ok
+test storage::local::tests::reads_disk_and_partition_block_size ... ok
+test storage::page::tests::block_byte_offset ... ok
+test storage::page::tests::decode_rejects_corruption ... ok
+test storage::page::tests::empty_header_layout ... ok
+test storage::local::tests::block_size_policy ... ok
+test storage::page::tests::encode_writes_documented_offsets ... ok
+test storage::page::tests::lsn_text_form ... ok
+test storage::page::tests::new_page_is_detected_and_not_decodable ... ok
+test storage::page::tests::rejects_bad_special_size ... ok
+test storage::page::tests::rejects_wrong_page_length ... ok
+test storage::slotted::tests::add_and_get_items ... ok
+test storage::slotted::tests::compact_preserves_slots_and_reclaims_space ... ok
+test storage::slotted::tests::fills_until_full ... ok
+test storage::slotted::tests::init_empty_page ... ok
+test storage::slotted::tests::line_pointer_roundtrip ... ok
+test storage::checksum::tests::any_bit_flip_is_detected ... ok
+test storage::slotted::tests::open_rejects_corrupt_line_pointers ... ok
+test storage::slotted::tests::ordered_insert_and_remove ... ok
+test storage::slotted::tests::ordered_insert_reports_full_page ... ok
+test storage::page::tests::header_roundtrip ... ok
+test storage::slotted::tests::redirects_and_removed_items ... ok
+test storage::slotted::tests::rejects_bad_item_sizes ... ok
+test storage::slotted::tests::state_transitions ... ok
+test storage::slotted::tests::unused_slot_is_reused ... ok
+test storage::slotted::tests::works_on_aligned_buf ... ok
+test txn::clog::tests::bit_positions ... ok
+test txn::clog::tests::outcome_record_carries_time_and_drops ... ok
+test txn::manager::tests::commit_and_abort ... ok
+test txn::manager::tests::concurrent_commits ... ok
+test txn::manager::tests::outcomes_survive_crash_and_running_becomes_aborted ... ok
+test txn::manager::tests::running_transaction_is_in_progress_whatever_the_bits ... ok
+test txn::manager::tests::torn_clog_page_is_repaired ... ok
+test txn::manager::tests::xids_across_clog_pages ... ok
+test txn::procarray::tests::assign_snapshot_remove ... ok
+test txn::procarray::tests::concurrent_assign_and_snapshots_are_consistent ... ok
+test txn::procarray::tests::oldest_xmin_follows_running_and_registered_snapshots ... ok
+test txn::procarray::tests::oldest_xmin_respects_what_readers_report ... ok
+test txn::procarray::tests::txn_ids_are_unique ... ok
+test txn::running::tests::malformed_records_are_rejected ... ok
+test txn::running::tests::oldest_is_the_first_running_or_the_next_xid ... ok
+test txn::running::tests::record_round_trip ... ok
+test txn::snapshot::tests::running_rules ... ok
+test types::numeric::tests::add_sub_inverse ... ok
+test types::numeric::tests::arithmetic_matches_postgres ... ok
+test types::numeric::tests::binary_format_and_typmod ... ok
+test types::numeric::tests::conversions ... ok
+test types::numeric::tests::div_mod_identity ... ok
+test types::numeric::tests::natural_dscale ... ok
+test types::numeric::tests::order_and_equality_ignore_scale ... ok
+test types::numeric::tests::parse_and_print ... ok
+test types::numeric::tests::rounding_and_typmod ... ok
+test types::numeric::tests::small_values_match_i128 ... ok
+test types::numeric::tests::storage_roundtrip_and_corruption ... ok
+test types::numeric::tests::text_roundtrip ... ok
+test types::tests::decode_errors ... ok
+test types::tests::fixed_encodings ... ok
+test types::tests::numeric_typmod_must_be_applied ... ok
+test types::tests::oids_match_postgres ... ok
+test types::tests::rejects_nul_and_mismatch ... ok
+test types::tests::sequence_roundtrip ... ok
+test types::tests::truncated_input_never_panics ... ok
+test types::tests::varchar_counts_characters ... ok
+test types::varlena::tests::header_forms ... ok
+test types::varlena::tests::rejects_external_and_truncated ... ok
+test types::varlena::tests::roundtrip ... ok
+test wal::archive::tests::put_get_and_timelines ... ok
+test wal::background::tests::checkpoint_on_request ... ok
+test wal::background::tests::checkpoint_on_timeout ... ok
+test storage::slotted::tests::ordered_ops_match_model ... ok
+test wal::background::tests::checkpoint_on_wal_volume ... ok
+test wal::background::tests::stop_returns_promptly ... ok
+test wal::control::tests::both_blocks_bad_is_an_error ... ok
+test wal::control::tests::latest_write_wins ... ok
+test wal::control::tests::recovery_request_roundtrip ... ok
+test wal::control::tests::torn_latest_block_falls_back_to_previous ... ok
+test wal::log::tests::concurrent_inserts_and_flushes ... ok
+test wal::log::tests::empty_log_and_missing_segment ... ok
+test wal::log::tests::floor_keeps_segments ... ok
+test wal::log::tests::holds_are_per_holder ... ok
+test wal::log::tests::insert_flush_read_back ... ok
+test wal::log::tests::partial_block_is_rewritten_not_clobbered ... ok
+test wal::log::tests::raw_bytes_copy_a_log_and_a_reader_follows_it ... ok
+test wal::log::tests::reader_falls_back_to_the_archive_without_restoring ... ok
+test wal::log::tests::reader_prefers_archived_segments ... ok
+test wal::log::tests::reading_follows_the_timeline_history ... ok
+test wal::log::tests::records_cross_segment_boundaries ... ok
+test wal::log::tests::rejects_bad_config ... ok
+test wal::log::tests::reopen_continues_after_last_record ... ok
+test wal::log::tests::stops_at_corruption_and_broken_chain ... ok
+test wal::log::tests::switch_moves_to_the_next_segment ... ok
+test wal::log::tests::unflushed_records_are_not_durable ... ok
+2026-12-23 05:20:33.204 UTC WARNING reader "r1" is 1001 bytes of WAL behind (replayed 0/C8, flushed 0/4B1), more than reader_max_lag: excluding it
+test wal::readers::tests::a_reader_too_far_behind_is_excluded ... ok
+test wal::readers::tests::a_write_waits_for_the_readers ... ok
+test storage::slotted::tests::matches_model ... ok
+test wal::readers::tests::the_slowest_reader_sets_the_limit ... ok
+test wal::record::tests::detects_corruption_and_truncation ... ok
+test wal::record::tests::image_hole_is_omitted ... ok
+test wal::record::tests::rejects_bad_inputs ... ok
+test wal::record::tests::roundtrip ... ok
+test wal::record::tests::roundtrip_with_image_and_data ... ok
+test wal::recovery::tests::a_checkpoint_logs_the_running_transactions_at_its_redo_point ... ok
+test wal::recovery::tests::a_start_under_a_lease_logs_its_epoch ... ok
+2026-12-23 05:20:33.539 UTC WARNING reader "slow" has replayed only up to 0/64, a page write needs 0/1F4 (waited 100ms): excluding it
+test wal::readers::tests::readers_still_behind_after_the_wait_are_excluded ... ok
+test wal::recovery::tests::bootstrap_xid_is_committed ... ok
+test wal::recovery::tests::created_file_is_removed_on_abort ... ok
+test wal::background::tests::running_transactions_are_logged_between_checkpoints ... ok
+test wal::recovery::tests::deletion_is_redone_from_the_commit_record ... ok
+test wal::recovery::tests::dropped_file_is_removed_only_on_commit ... ok
+test wal::recovery::tests::initdb_then_clean_restart ... ok
+test wal::recovery::tests::nothing_is_logged_after_the_shutdown_checkpoint ... ok
+test wal::recovery::tests::oids_are_unique_across_crash_and_checkpoint ... ok
+test wal::recovery::tests::lost_relation_file_is_recreated ... ok
+test wal::recovery::tests::background_threads_then_crash ... ok
+test wal::recovery::tests::pages_written_by_a_failed_recovery_raise_the_consistent_point ... ok
+test wal::recovery::tests::recovers_from_later_checkpoint ... ok
+test wal::recovery::tests::old_segments_are_removed_after_checkpoint ... ok
+test wal::recovery::tests::recovery_follows_the_latest_timeline ... ok
+test wal::recovery::tests::recovery_is_repeatable ... ok
+test wal::recovery::tests::replay_of_a_later_dropped_relation ... ok
+test wal::recovery::tests::savepoint_rollback_keeps_drops_and_removes_creations ... ok
+test wal::recovery::tests::torn_page_is_repaired_from_full_page_image ... ok
+test wal::recovery::tests::recovery_to_an_lsn_forks_a_timeline ... ok
+2026-12-23 05:20:34.398 UTC LOG standby replayed the local WAL up to 0/7324 on timeline 1; consistent at 0/7324
+2026-12-23 05:20:34.414 UTC LOG promotion: replayed the last 252 records up to 0/1A290 in 6 ms
+test wal::recovery::tests::recovers_after_crash_with_evictions ... ok
+2026-12-23 05:20:34.433 UTC LOG standby replayed the local WAL up to 0/7324 on timeline 1; consistent at 0/7324
+2026-12-23 05:20:34.433 UTC LOG standby replayed the local WAL up to 0/7378 on timeline 1; consistent at 0/7378
+test wal::standby::tests::a_fast_promotion_ends_recovery_without_a_checkpoint ... ok
+2026-12-23 05:20:34.434 UTC LOG standby replayed the local WAL up to 0/73CC on timeline 1; consistent at 0/73CC
+test wal::standby::tests::only_a_standby_starts_as_one ... ok
+2026-12-23 05:20:34.443 UTC LOG standby replayed the local WAL up to 0/7324 on timeline 1; consistent at 0/7324
+2026-12-23 05:20:34.451 UTC LOG promotion: replayed the last 0 records up to 0/1A290 in 0 ms
+2026-12-23 05:20:34.461 UTC LOG promotion: replayed the last 0 records up to 0/33908 in 0 ms
+test wal::standby::tests::promotion_ends_on_a_new_timeline ... ok
+2026-12-23 05:20:34.480 UTC LOG standby replayed the local WAL up to 0/7324 on timeline 1; consistent at 0/7324
+2026-12-23 05:20:34.481 UTC LOG replication listening on 127.0.0.1:22600
+test wal::recovery::tests::unreached_target_or_backup_end_is_an_error ... ok
+2026-12-23 05:20:34.497 UTC LOG standby replayed the local WAL up to 0/C7C on timeline 1; consistent at 0/C7C
+2026-12-23 05:20:34.498 UTC LOG restartpoint at 0/C54 (redo 0/C28): 0 pages written, 0 WAL segments removed, 0 ms
+2026-12-23 05:20:34.520 UTC LOG restartpoint at 0/4002C (redo 0/40000): 13 pages written, 4 WAL segments removed, 0 ms
+2026-12-23 05:20:34.537 UTC LOG standby "s" at 127.0.0.1:60760 on timeline 1 was sent the history of timeline 2
+2026-12-23 05:20:34.537 UTC LOG the primary at 127.0.0.1:22600 is on timeline 2; switching from timeline 1
+2026-12-23 05:20:34.545 UTC LOG restartpoint at 0/73A4 (redo 0/7378): 4 pages written, 0 WAL segments removed, 0 ms
+2026-12-23 05:20:34.547 UTC LOG standby follows timeline 2 (was 1)
+2026-12-23 05:20:34.552 UTC LOG standby replayed the local WAL up to 0/EAE4 on timeline 2; consistent at 0/EAE4
+2026-12-23 05:20:34.553 UTC LOG restartpoint at 0/72FC (redo 0/72D0): 12 pages written, 0 WAL segments removed, 1 ms
+2026-12-23 05:20:34.565 UTC LOG standby replayed the local WAL up to 0/23908 on timeline 1; consistent at 0/23908
+2026-12-23 05:20:34.572 UTC LOG standby replayed the local WAL up to 0/40054 on timeline 1; consistent at 0/40054
+2026-12-23 05:20:34.587 UTC LOG standby "s" at 127.0.0.1:60776 streaming from 0/EAE4 on timeline 2
+2026-12-23 05:20:34.587 UTC LOG WAL receiver streaming from 127.0.0.1:22600 at 0/EAE4 on timeline 2
+2026-12-23 05:20:34.620 UTC LOG restartpoint at 0/72FC (redo 0/72D0): 13 pages written, 0 WAL segments removed, 0 ms
+2026-12-23 05:20:34.627 UTC LOG restartpoint at 0/4002C (redo 0/40000): 2 pages written, 0 WAL segments removed, 0 ms
+test wal::standby::tests::restartpoints_move_the_checkpoint_and_remove_segments ... ok
+test wal::syncrep::tests::async_and_degraded_sync_do_not_wait ... ok
+2026-12-23 05:20:34.639 UTC LOG WAL sender for 127.0.0.1:60786 ended: requested starting point 0/34FD8 on timeline 1 is not in this server's history (this server's history forked from timeline 1 at 0/33908)
+test wal::standby::tests::replays_received_wal_across_restarts ... 2026-12-23 05:20:34.640ok UTC 
+LOG WAL receiver: primary: requested starting point 0/34FD8 on timeline 1 is not in this server's history (this server's history forked from timeline 1 at 0/33908); retrying every 50ms
+2026-12-23 05:20:34.686 UTC WARNING canceling wait for synchronous replication due to user request; the transaction has already committed locally, but might not have been replicated to the standby (commit at 0/64)
+2026-12-23 05:20:34.692 UTC WARNING canceling wait for synchronous replication at 0/64 due to shutdown; the transaction has already committed locally, but might not have been replicated to the standby
+2026-12-23 05:20:34.692 UTC WARNING canceling wait for synchronous replication at 0/C8 due to shutdown; the transaction has already committed locally, but might not have been replicated to the standby
+2026-12-23 05:20:34.740 UTC LOG WAL sender for 127.0.0.1:60788 ended: requested starting point 0/34FD8 on timeline 1 is not in this server's history (this server's history forked from timeline 1 at 0/33908)
+2026-12-23 05:20:34.787 UTC WARNING canceling wait for synchronous replication due to statement timeout; the transaction has already committed locally, but might not have been replicated to the standby (commit at 0/64)
+test wal::syncrep::tests::cancel_and_timeout_end_a_strict_wait ... ok
+2026-12-23 05:20:34.794 UTC WARNING canceling wait for synchronous replication at 0/64 due to shutdown; the transaction has already committed locally, but might not have been replicated to the standby
+test wal::syncrep::tests::shutdown_releases_waiting_commits ... ok
+2026-12-23 05:20:34.797 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:34.844 UTC LOG WAL sender for 127.0.0.1:60796 ended: requested starting point 0/34FD8 on timeline 1 is not in this server's history (this server's history forked from timeline 1 at 0/33908)
+2026-12-23 05:20:34.848 UTC LOG synchronous standby "s1" is gone; replication is degraded to async until a standby catches up
+test wal::syncrep::tests::sync_degrades_when_the_last_standby_leaves ... ok
+2026-12-23 05:20:34.852 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:34.933 UTC LOG restartpoint at 0/73A4 (redo 0/7378): 15 pages written, 0 WAL segments removed, 2 ms
+2026-12-23 05:20:34.942 UTC LOG WAL sender for 127.0.0.1:60808 ended: failed to fill whole buffer
+2026-12-23 05:20:34.953 UTC LOG no standby flushed up to 0/64 within sync_timeout; replication is degraded to async until a standby catches up
+2026-12-23 05:20:34.953 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+test wal::syncrep::tests::sync_drops_standbys_that_do_not_flush_in_time ... ok
+2026-12-23 05:20:34.954 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:34.963 UTC LOG restartpoint at 0/33934 (redo 0/33908): 19 pages written, 3 WAL segments removed, 1 ms
+2026-12-23 05:20:34.967 UTC LOG standby replayed the local WAL up to 0/43908 on timeline 2; consistent at 0/43908
+2026-12-23 05:20:34.968 UTC LOG promotion: replayed the last 0 records up to 0/43908 in 0 ms
+2026-12-23 05:20:34.990 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync_strict)
+test wal::standby::tests::a_lagging_standby_follows_the_new_timeline ... ok
+2026-12-23 05:20:34.994 UTC LOG standby "s1" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:34.994 UTC LOG synchronous standby "s1" is gone; replication is degraded to async until a standby catches up
+test wal::syncrep::tests::sync_waits_for_a_caught_up_standbys_flush ... ok
+test wal::timeline::tests::files_in_the_data_directory ... ok
+test wal::timeline::tests::parse_rejects_bad_histories ... ok
+test wal::timeline::tests::text_round_trip_and_lookups ... ok
+test wal::walstats::tests::records_are_counted_by_type_with_their_page_images ... ok
+2026-12-23 05:20:35.147 UTC LOG standby "s2" has caught up; commits wait for its flush (replication_mode = sync)
+2026-12-23 05:20:35.191 UTC LOG synchronous standby "s1" is gone; commits wait until a standby catches up (replication_mode = sync_strict)
+2026-12-23 05:20:35.243 UTC LOG standby "s2" has caught up; commits wait for its flush (replication_mode = sync_strict)
+test wal::syncrep::tests::strict_waits_without_a_standby_and_past_the_timeout ... ok
+2026-12-23 05:20:35.252 UTC LOG no standby flushed up to 0/1E within sync_timeout; replication is degraded to async until a standby catches up
+2026-12-23 05:20:35.452 UTC LOG standby "s3" has caught up; commits wait for its flush (replication_mode = sync)
+test wal::syncrep::tests::with_a_witness_a_degraded_commit_waits_for_its_acknowledgement ... ok
+test replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future has been running for over 60 seconds
+test replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future ... FAILED
+
+failures:
+
+---- cluster::node::tests::the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease stdout ----
+
+thread 'cluster::node::tests::the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease' (155584) panicked at src/cluster/node.rs:657:45:
+called `Result::unwrap()` on an `Err` value: Proto(Io(Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future stdout ----
+
+thread 'replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future' (155746) panicked at src/replication/attach.rs:439:13:
+timed out waiting for replay
+
+
+failures:
+    cluster::node::tests::the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease
+    replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future
+
+test result: FAILED. 574 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 141.19s
+
+error: test failed, to rerun pass `--lib`

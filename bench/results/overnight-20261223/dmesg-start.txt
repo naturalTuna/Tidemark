@@ -1,0 +1,300 @@
+[    2.645624] io scheduler bfq registered
+[    2.656979] atomic64_test: passed for x86-64 platform with CX8 and with SSE
+[    2.662158] shpchp: Standard Hot Plug PCI Controller Driver version: 0.4
+[    2.665378] ACPI: AC: AC Adapter [AC] (on-line)
+[    2.668037] input: Power Button as /devices/platform/LNXPWRBN:00/input/input0
+[    2.668846] ACPI: button: Power Button [PWRF]
+[    2.668846] input: Sleep Button as /devices/platform/LNXSLPBN:00/input/input1
+[    2.668846] ACPI: button: Sleep Button [SLPF]
+[    2.689854] Serial: 8250/16550 driver, 4 ports, IRQ sharing enabled
+[    2.691594] ACPI: battery: Slot [BAT0] (battery present)
+[    2.697270] Non-volatile memory driver v1.3
+[    2.703863] rdac: device handler registered
+[    2.707214] hp_sw: device handler registered
+[    2.709217] emc: device handler registered
+[    2.711465] alua: device handler registered
+[    2.715150] ehci-pci 0000:00:0b.0: EHCI Host Controller
+[    2.718216] ehci-pci 0000:00:0b.0: new USB bus registered, assigned bus number 1
+[    2.723856] ehci-pci 0000:00:0b.0: irq 19, io mem 0xf0840000
+[    2.734571] ehci-pci 0000:00:0b.0: USB 2.0 started, EHCI 1.00
+[    2.735451] usb usb1: New USB device found, idVendor=1d6b, idProduct=0002, bcdDevice= 5.14
+[    2.735451] usb usb1: New USB device strings: Mfr=3, Product=2, SerialNumber=1
+[    2.735451] usb usb1: Product: EHCI Host Controller
+[    2.735451] usb usb1: Manufacturer: Linux 5.14.0-741.22.1.el9_9.x86_64 ehci_hcd
+[    2.735451] usb usb1: SerialNumber: 0000:00:0b.0
+[    2.754729] hub 1-0:1.0: USB hub found
+[    2.757518] hub 1-0:1.0: 12 ports detected
+[    2.761027] ohci-pci 0000:00:06.0: OHCI PCI host controller
+[    2.764243] ohci-pci 0000:00:06.0: new USB bus registered, assigned bus number 2
+[    2.769125] ohci-pci 0000:00:06.0: irq 22, io mem 0xf0804000
+[    2.826720] usb usb2: New USB device found, idVendor=1d6b, idProduct=0001, bcdDevice= 5.14
+[    2.834053] usb usb2: New USB device strings: Mfr=3, Product=2, SerialNumber=1
+[    2.839850] usb usb2: Product: OHCI PCI host controller
+[    2.842664] usb usb2: Manufacturer: Linux 5.14.0-741.22.1.el9_9.x86_64 ohci_hcd
+[    2.849166] usb usb2: SerialNumber: 0000:00:06.0
+[    2.855793] hub 2-0:1.0: USB hub found
+[    2.861364] hub 2-0:1.0: 12 ports detected
+[    2.872539] usbcore: registered new interface driver usbserial_generic
+[    2.876329] usbserial: USB Serial support registered for generic
+[    2.882779] i8042: PNP: PS/2 Controller [PNP0303:PS2K,PNP0f03:PS2M] at 0x60,0x64 irq 1,12
+[    2.894227] serio: i8042 KBD port at 0x60,0x64 irq 1
+[    2.897839] serio: i8042 AUX port at 0x60,0x64 irq 12
+[    2.901903] mousedev: PS/2 mouse device common for all mice
+[    2.912618] rtc_cmos rtc_cmos: registered as rtc0
+[    2.918565] input: AT Translated Set 2 keyboard as /devices/platform/i8042/serio0/input/input2
+[    2.919234] rtc_cmos rtc_cmos: setting system clock to 2026-12-22T07:57:58 UTC (1797926278)
+[    2.929543] rtc_cmos rtc_cmos: alarms up to one day, 114 bytes nvram
+[    2.935427] intel_pstate: CPU model not supported
+[    2.939043] hid: raw HID events driver (C) Jiri Kosina
+[    2.942731] usbcore: registered new interface driver usbhid
+[    2.948351] usbhid: USB HID core driver
+[    2.949172] drop_monitor: Initializing network drop monitor service
+[    2.980389] Initializing XFRM netlink socket
+[    2.986397] NET: Registered PF_INET6 protocol family
+[    3.013697] Segment Routing with IPv6
+[    3.017057] NET: Registered PF_PACKET protocol family
+[    3.022083] mpls_gso: MPLS GSO support
+[    3.031779] IPI shorthand broadcast: enabled
+[    3.036065] AVX2 version of gcm_enc/dec engaged.
+[    3.042101] AES CTR mode by8 optimization enabled
+[    3.045281] sched_clock: Marking stable (2508202213, 536695594)->(3261083166, -216185359)
+[    3.056024] registered taskstats version 1
+[    3.064212] Loading compiled-in X.509 certificates
+[    3.073813] Loaded X.509 cert 'Rocky Enterprise Software Foundation: Rocky Linux kernel signing key: a68ebf3a859f162cfa7a09b460895e3ee5e1f790'
+[    3.080339] Loaded X.509 cert 'Rocky Enterprise Software Foundation: Rocky Linux Driver Signing Cert 101: ce537f0c615c038114acbb01233a5b62b93a1971'
+[    3.086583] Loaded X.509 cert 'Rocky Enterprise Software Foundation: Rocky Linux Kpatch Signing Cert 101: b5ee07c737e57ecbeaed493a51379763b06312c5'
+[    3.093216] Loaded X.509 cert 'Rocky Enterprise Software Foundation: Rocky Linux IMA Intermediate CA: 01'
+[    3.099624] Loaded X.509 cert 'Rocky Enterprise Software Foundation: Nvidia GPU OOT Signing 101: 816ba9c770e6960cefe378020865d4ebbc352a7d'
+[    3.113211] Demotion targets for Node 0: null
+[    3.116695] page_owner is disabled
+[    3.126856] Key type .fscrypt registered
+[    3.131883] Key type fscrypt-provisioning registered
+[    3.137660] Key type big_key registered
+[    3.165614] Key type encrypted registered
+[    3.168579] ima: No TPM chip found, activating TPM-bypass!
+[    3.172674] Loading compiled-in module X.509 certificates
+[    3.176806] Loaded X.509 cert 'Rocky Enterprise Software Foundation: Rocky Linux kernel signing key: a68ebf3a859f162cfa7a09b460895e3ee5e1f790'
+[    3.183344] ima: Allocated hash algorithm: sha256
+[    3.186719] ima: No architecture policies found
+[    3.189633] evm: Initialising EVM extended attributes:
+[    3.192706] evm: security.selinux
+[    3.194957] evm: security.SMACK64 (disabled)
+[    3.197885] evm: security.SMACK64EXEC (disabled)
+[    3.201075] evm: security.SMACK64TRANSMUTE (disabled)
+[    3.204915] evm: security.SMACK64MMAP (disabled)
+[    3.207530] evm: security.apparmor (disabled)
+[    3.210043] evm: security.ima
+[    3.212412] evm: security.capability
+[    3.215658] evm: HMAC attrs: 0x1
+[    3.261341] input: ImExPS/2 Generic Explorer Mouse as /devices/platform/i8042/serio1/input/input4
+[    3.593832] Running certificate verification RSA selftest
+[    3.600459] Loaded X.509 cert 'Certificate verification self-testing key: f58703bb33ce1b73ee02eccdee5b8817518fe3db'
+[    3.606778] Running certificate verification ECDSA selftest
+[    3.616185] Loaded X.509 cert 'Certificate verification ECDSA self-testing key: 2900bcea1deb7bc8479a84a23d758efdfdd2b2d3'
+[    3.639604] PM: hibernation: Checking hibernation image partition /dev/mapper/rlm-swap
+[    3.639830] clk: Disabling unused clocks
+[    3.644381] Freeing unused decrypted memory: 2028K
+[    3.648831] Freeing unused kernel image (initmem) memory: 4232K
+[    3.654735] Write protecting the kernel read-only data: 30720k
+[    3.661190] Freeing unused kernel image (rodata/data gap) memory: 240K
+[    3.689375] x86/mm: Checked W+X mappings: passed, no W+X pages found.
+[    3.698529] Run /init as init process
+[    3.704212]   with arguments:
+[    3.704216]     /init
+[    3.704218]   with environment:
+[    3.704219]     HOME=/
+[    3.704220]     TERM=linux
+[    3.704221]     BOOT_IMAGE=(hd0,msdos1)/vmlinuz-5.14.0-741.22.1.el9_9.x86_64
+[    3.731213] systemd[1]: systemd 252-79.el9_9.rocky.0.1 running in system mode (+PAM +AUDIT +SELINUX -APPARMOR +IMA +SMACK +SECCOMP +GCRYPT +GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN -IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT -QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK +XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)
+[    3.752925] systemd[1]: Detected virtualization oracle.
+[    3.756761] systemd[1]: Detected architecture x86-64.
+[    3.761434] systemd[1]: Running in initrd.
+[    3.777772] systemd[1]: No hostname configured, using default hostname.
+[    3.786558] systemd[1]: Hostname set to <localhost>.
+[    4.050139] systemd[1]: Queued start job for default target Initrd Default Target.
+[    4.069385] systemd[1]: Created slice Slice /system/systemd-hibernate-resume.
+[    4.085155] systemd[1]: Started Dispatch Password Requests to Console Directory Watch.
+[    4.099926] systemd[1]: Reached target Initrd /usr File System.
+[    4.110305] systemd[1]: Reached target Path Units.
+[    4.121635] systemd[1]: Reached target Slice Units.
+[    4.131799] systemd[1]: Reached target Swaps.
+[    4.141898] systemd[1]: Reached target Timer Units.
+[    4.149880] systemd[1]: Listening on D-Bus System Message Bus Socket.
+[    4.164228] systemd[1]: Listening on Journal Socket (/dev/log).
+[    4.176769] systemd[1]: Listening on Journal Socket.
+[    4.188704] systemd[1]: Listening on udev Control Socket.
+[    4.197932] systemd[1]: Listening on udev Kernel Socket.
+[    4.206370] systemd[1]: Reached target Socket Units.
+[    4.233554] systemd[1]: Starting Create List of Static Device Nodes...
+[    4.250734] systemd[1]: Starting Journal Service...
+[    4.264016] systemd[1]: Load Kernel Modules was skipped because no trigger condition checks were met.
+[    4.272416] systemd[1]: Starting Apply Kernel Variables...
+[    4.294684] systemd[1]: Starting Create System Users...
+[    4.304967] systemd[1]: Starting Setup Virtual Console...
+[    4.311188] systemd[1]: Started Journal Service.
+[    5.047225] device-mapper: core: CONFIG_IMA_DISABLE_HTABLE is disabled. Duplicate IMA measurements will not be recorded in the IMA log.
+[    5.054457] device-mapper: uevent: version 1.0.3
+[    5.058110] device-mapper: ioctl: 4.50.0-ioctl (2025-04-28) initialised: dm-devel@lists.linux.dev
+[    5.384032] Warning: Unmaintained driver is detected: e1000
+[    5.395981] ACPI: video: Video Device [GFX0] (multi-head: yes  rom: no  post: no)
+[    5.401043] input: Video Bus as /devices/pci0000:00/LNXVIDEO:00/input/input5
+[    5.402943] Warning: Unmaintained driver is detected: e1000
+[    5.480687] libata version 3.00 loaded.
+[    5.496676] Warning: Unmaintained driver is detected: e1000_init_module
+[    5.500165] e1000: Intel(R) PRO/1000 Network Driver
+[    5.503264] e1000: Copyright (c) 1999-2006 Intel Corporation.
+[    5.506719] ata_piix 0000:00:01.1: version 2.13
+[    5.509640] scsi host0: ata_piix
+[    5.514019] ahci 0000:00:0d.0: version 3.0
+[    5.514068] scsi host1: ata_piix
+[    5.514118] ata1: PATA max UDMA/33 cmd 0x1f0 ctl 0x3f6 bmdma 0xd000 irq 14 lpm-pol 0
+[    5.514121] ata2: PATA max UDMA/33 cmd 0x170 ctl 0x376 bmdma 0xd008 irq 15 lpm-pol 0
+[    5.516532] ahci 0000:00:0d.0: SSS flag set, parallel bus scan disabled
+[    5.517990] ahci 0000:00:0d.0: AHCI vers 0001.0100, 32 command slots, 3 Gbps, SATA mode
+[    5.517994] ahci 0000:00:0d.0: 1/1 ports implemented (port mask 0x1)
+[    5.517995] ahci 0000:00:0d.0: flags: 64bit ncq stag only ccc 
+[    5.520445] scsi host2: ahci
+[    5.521491] ata3: SATA max UDMA/133 abar m8192@0xf0842000 port 0xf0842100 irq 21 lpm-pol 0
+[    5.719717] ata1.00: ATAPI: VBOX CD-ROM, 1.0, max UDMA/133
+[    5.729403] scsi 0:0:0:0: CD-ROM            VBOX     CD-ROM           1.0  PQ: 0 ANSI: 5
+[    6.063401] ata3: SATA link up 3.0 Gbps (SStatus 123 SControl 300)
+[    6.071246] ata3.00: ATA-6: VBOX HARDDISK, 1.0, max UDMA/133
+[    6.073841] ata3.00: 83886080 sectors, multi 128: LBA48 NCQ (depth 32)
+[    6.078825] ata3.00: configured for UDMA/133
+[    6.086085] scsi 2:0:0:0: Direct-Access     ATA      VBOX HARDDISK    1.0  PQ: 0 ANSI: 5
+[    6.126508] scsi 0:0:0:0: Attached scsi generic sg0 type 5
+[    6.134463] scsi 2:0:0:0: Attached scsi generic sg1 type 0
+[    6.167317] sd 2:0:0:0: [sda] 83886080 512-byte logical blocks: (42.9 GB/40.0 GiB)
+[    6.175511] sd 2:0:0:0: [sda] Write Protect is off
+[    6.181350] sd 2:0:0:0: [sda] Mode Sense: 00 3a 00 00
+[    6.185113] sd 2:0:0:0: [sda] Write cache: enabled, read cache: enabled, doesn't support DPO or FUA
+[    6.195939] sd 2:0:0:0: [sda] Preferred minimum I/O size 512 bytes
+[    6.216178]  sda: sda1 sda2
+[    6.218267] sd 2:0:0:0: [sda] Attached SCSI disk
+[    6.236449] sr 0:0:0:0: [sr0] scsi3-mmc drive: 32x/32x xa/form2 tray
+[    6.239688] cdrom: Uniform CD-ROM driver Revision: 3.20
+[    6.299649] sr 0:0:0:0: Attached scsi CD-ROM sr0
+[    6.536994] e1000 0000:00:03.0 eth0: (PCI:33MHz:32-bit) 08:00:27:fe:24:09
+[    6.540015] e1000 0000:00:03.0 eth0: Intel(R) PRO/1000 Network Connection
+[    7.640146] e1000 0000:00:08.0 eth1: (PCI:33MHz:32-bit) 08:00:27:ba:ad:e0
+[    7.643199] e1000 0000:00:08.0 eth1: Intel(R) PRO/1000 Network Connection
+[    7.651994] e1000 0000:00:08.0 enp0s8: renamed from eth1
+[    7.871271] e1000 0000:00:03.0 enp0s3: renamed from eth0
+[    8.742861] PM: hibernation: Configured hibernation resume from disk to 265289729
+[    8.742865] PM: hibernation: Hibernation image partition 253:1 present
+[    8.742866] PM: hibernation: Looking for hibernation image.
+[    8.743671] PM: Image not found (code -22)
+[    8.743678] PM: hibernation: Hibernation image not present or could not be loaded.
+[   11.921034] SGI XFS with ACLs, security attributes, scrub, quota, no debug enabled
+[   11.953535] XFS (dm-0): Mounting V5 Filesystem 8d6d2c9e-6da8-4f8a-aab7-ba7160c91ac0
+[   12.004045] XFS (dm-0): Ending clean mount
+[   12.864011] systemd-journald[262]: Received SIGTERM from PID 1 (systemd).
+[   13.147519] audit: type=1404 audit(1797926288.727:2): enforcing=1 old_enforcing=0 auid=4294967295 ses=4294967295 enabled=1 old-enabled=1 lsm=selinux res=1
+[   13.231447] SELinux:  policy capability network_peer_controls=1
+[   13.236327] SELinux:  policy capability open_perms=1
+[   13.240656] SELinux:  policy capability extended_socket_class=1
+[   13.247348] SELinux:  policy capability always_check_network=0
+[   13.250276] SELinux:  policy capability cgroup_seclabel=1
+[   13.254393] SELinux:  policy capability nnp_nosuid_transition=1
+[   13.258316] SELinux:  policy capability genfs_seclabel_symlinks=1
+[   13.360465] audit: type=1403 audit(1797926288.941:3): auid=4294967295 ses=4294967295 lsm=selinux res=1
+[   13.377715] systemd[1]: Successfully loaded SELinux policy in 232.438ms.
+[   13.489229] systemd[1]: Relabelled /dev, /dev/shm, /run, /sys/fs/cgroup in 55.046ms.
+[   13.507689] systemd[1]: systemd 252-79.el9_9.rocky.0.1 running in system mode (+PAM +AUDIT +SELINUX -APPARMOR +IMA +SMACK +SECCOMP +GCRYPT +GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN -IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT -QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK +XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)
+[   13.534199] systemd[1]: Detected virtualization oracle.
+[   13.541145] systemd[1]: Detected architecture x86-64.
+[   13.860451] systemd-rc-local-generator[617]: /etc/rc.d/rc.local is not marked executable, skipping.
+[   14.323445] systemd[1]: initrd-switch-root.service: Deactivated successfully.
+[   14.330325] systemd[1]: Stopped Switch Root.
+[   14.342104] systemd[1]: systemd-journald.service: Scheduled restart job, restart counter is at 1.
+[   14.354740] systemd[1]: Created slice Slice /system/getty.
+[   14.362771] systemd[1]: Created slice Slice /system/sshd-keygen.
+[   14.370730] systemd[1]: Created slice User and Session Slice.
+[   14.379192] systemd[1]: Started Dispatch Password Requests to Console Directory Watch.
+[   14.399964] systemd[1]: Started Forward Password Requests to Wall Directory Watch.
+[   14.415154] systemd[1]: Set up automount Arbitrary Executable File Formats File System Automount Point.
+[   14.431073] systemd[1]: Reached target Local Encrypted Volumes.
+[   14.445544] systemd[1]: Stopped target Switch Root.
+[   14.452770] systemd[1]: Stopped target Initrd File Systems.
+[   14.462295] systemd[1]: Stopped target Initrd Root File System.
+[   14.471779] systemd[1]: Reached target Local Integrity Protected Volumes.
+[   14.484686] systemd[1]: Reached target Path Units.
+[   14.496411] systemd[1]: Reached target Remote File Systems.
+[   14.510645] systemd[1]: Reached target Slice Units.
+[   14.525592] systemd[1]: Reached target Local Verity Protected Volumes.
+[   14.543336] systemd[1]: Listening on Device-mapper event daemon FIFOs.
+[   14.559554] systemd[1]: Listening on LVM2 poll daemon socket.
+[   14.568857] systemd[1]: Listening on Process Core Dump Socket.
+[   14.579500] systemd[1]: Listening on initctl Compatibility Named Pipe.
+[   14.592640] systemd[1]: Listening on udev Control Socket.
+[   14.603291] systemd[1]: Listening on udev Kernel Socket.
+[   14.620135] systemd[1]: Activating swap /dev/mapper/rlm-swap...
+[   14.628266] systemd[1]: Mounting Huge Pages File System...
+[   14.646479] Adding 4194300k swap on /dev/mapper/rlm-swap.  Priority:-2 extents:1 across:4194300k 
+[   14.648147] systemd[1]: Mounting POSIX Message Queue File System...
+[   14.664428] systemd[1]: Mounting Kernel Debug File System...
+[   14.676181] systemd[1]: Mounting Kernel Trace File System...
+[   14.706454] systemd[1]: Starting Create List of Static Device Nodes...
+[   14.715491] systemd[1]: Starting Monitoring of LVM2 mirrors, snapshots etc. using dmeventd or progress polling...
+[   14.738851] systemd[1]: Starting Load Kernel Module configfs...
+[   14.753419] systemd[1]: Starting Load Kernel Module drm...
+[   14.767393] systemd[1]: Starting Load Kernel Module efi_pstore...
+[   14.778563] systemd[1]: Starting Load Kernel Module fuse...
+[   14.798754] systemd[1]: Starting Read and set NIS domainname from /etc/sysconfig/network...
+[   14.808546] systemd[1]: systemd-fsck-root.service: Deactivated successfully.
+[   14.813256] systemd[1]: Stopped File System Check on Root Device.
+[   14.822565] systemd[1]: Stopped Journal Service.
+[   14.855996] fuse: init (API version 7.37)
+[   14.924371] ACPI: bus type drm_connector registered
+[   14.925574] systemd[1]: Starting Journal Service...
+[   14.939909] systemd[1]: Load Kernel Modules was skipped because no trigger condition checks were met.
+[   14.951428] systemd[1]: Starting Generate network units from Kernel command line...
+[   14.970094] systemd[1]: TPM2 PCR Machine ID Measurement was skipped because of an unmet condition check (ConditionPathExists=/sys/firmware/efi/efivars/StubPcrKernelImage-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f).
+[   15.005915] systemd[1]: Starting Remount Root and Kernel File Systems...
+[   15.019420] systemd[1]: Repartition Root Disk was skipped because no trigger condition checks were met.
+[   15.027626] systemd[1]: Starting Apply Kernel Variables...
+[   15.042320] systemd[1]: Starting Coldplug All udev Devices...
+[   15.056186] systemd[1]: Activated swap /dev/mapper/rlm-swap.
+[   15.069517] systemd[1]: Started Journal Service.
+[   15.314943] systemd-journald[646]: Received client request to flush runtime journal.
+[   16.074812] piix4_smbus 0000:00:07.0: SMBus Host Controller at 0x4100, revision 0
+[   16.098990] input: PC Speaker as /devices/platform/pcspkr/input/input6
+[   16.127335] RAPL PMU: API unit is 2^-32 Joules, 0 fixed counters, 10737418240 ms ovfl timer
+[   16.405730] XFS (sda1): Mounting V5 Filesystem 354d6ce5-7776-43a0-b2cb-b632e04bf969
+[   16.500481] XFS (sda1): Ending clean mount
+[   16.568347] vmwgfx 0000:00:02.0: vgaarb: deactivate vga console
+[   16.571683] intel_rapl_msr: PL4 support detected.
+[   16.737433] Console: switching to colour dummy device 80x25
+[   16.741604] vmwgfx 0000:00:02.0: [drm] FIFO at 0x00000000f0000000 size is 2048 KiB
+[   16.742129] vmwgfx 0000:00:02.0: [drm] VRAM at 0x00000000e0000000 size is 16384 KiB
+[   16.742217] vmwgfx 0000:00:02.0: [drm] Running on SVGA version 2.
+[   16.742265] vmwgfx 0000:00:02.0: [drm] Capabilities: rect copy, cursor, cursor bypass, cursor bypass 2, alpha cursor, extended fifo, pitchlock, irq mask, gmr, traces, gmr2, screen object 2, command buffers, command buffers 2, gbobject, cap2 register, 
+[   16.742311] vmwgfx 0000:00:02.0: [drm] Capabilities2: cursor mob, 
+[   16.742313] vmwgfx 0000:00:02.0: [drm] *ERROR* vmwgfx seems to be running on an unsupported hypervisor.
+[   16.742315] vmwgfx 0000:00:02.0: [drm] *ERROR* This configuration is likely broken.
+[   16.742316] vmwgfx 0000:00:02.0: [drm] *ERROR* Please switch to a supported graphics device to avoid problems.
+[   16.742317] vmwgfx 0000:00:02.0: [drm] DMA map mode: Caching DMA mappings.
+[   16.744222] vmwgfx 0000:00:02.0: [drm] Legacy memory limits: VRAM = 16384 KiB, FIFO = 2048 KiB, surface = 507904 KiB
+[   16.744228] vmwgfx 0000:00:02.0: [drm] MOB limits: max mob size = 1048576 KiB, max mob pages = 262144
+[   16.744231] vmwgfx 0000:00:02.0: [drm] Max GMR ids is 8192
+[   16.744232] vmwgfx 0000:00:02.0: [drm] Max number of GMR pages is 1048576
+[   16.744234] vmwgfx 0000:00:02.0: [drm] Maximum display memory size is 16384 KiB
+[   16.747653] Must use shrinker_alloc() to dynamically allocate the shrinker
+[   16.818520] vmwgfx 0000:00:02.0: [drm] Screen Target display unit initialized
+[   16.819368] vmwgfx 0000:00:02.0: [drm] Fifo max 0x00200000 min 0x00001000 cap 0x00000355
+[   16.819926] vmwgfx 0000:00:02.0: [drm] Using command buffers with DMA pool.
+[   16.819949] vmwgfx 0000:00:02.0: [drm] Available shader model: Legacy.
+[   16.822758] [drm] Initialized vmwgfx 2.21.0 for 0000:00:02.0 on minor 0
+[   16.825402] fbcon: vmwgfxdrmfb (fb0) is primary device
+[   16.828063] Console: switching to colour frame buffer device 160x50
+[   16.840685] vmwgfx 0000:00:02.0: [drm] fb0: vmwgfxdrmfb frame buffer device
+[   20.765657] e1000: enp0s3 NIC Link is Up 1000 Mbps Full Duplex, Flow Control: RX
+[   20.812204] e1000: enp0s8 NIC Link is Up 1000 Mbps Full Duplex, Flow Control: RX
+[   25.571347] block dm-0: the capability attribute has been deprecated.
+[  249.562567] clocksource: Long readout interval, skipping watchdog check: cs_nsec: 1432217147 wd_nsec: 1432216926
+[  286.700267] systemd-rc-local-generator[2357]: /etc/rc.d/rc.local is not marked executable, skipping.
+[  294.368159] systemd-rc-local-generator[4941]: /etc/rc.d/rc.local is not marked executable, skipping.
+[ 3512.510612] clocksource: Long readout interval, skipping watchdog check: cs_nsec: 4158858190 wd_nsec: 4158857534
+[59152.644050] hrtimer: interrupt took 3446353 ns
+[59260.302126] clocksource: Long readout interval, skipping watchdog check: cs_nsec: 18114857879 wd_nsec: 18114855326
+[59472.847225] clocksource: Long readout interval, skipping watchdog check: cs_nsec: 52393229793 wd_nsec: 52393222453

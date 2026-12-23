@@ -276,3 +276,53 @@ fn a_prepared_statement_loses_a_revoked_privilege() {
     ok(&mut s, "ALTER ROLE alice NOSUPERUSER");
     assert_eq!(run(&mut alice), Err(code::INSUFFICIENT_PRIVILEGE));
 }
+
+#[test]
+fn only_owners_change_and_vacuum_a_table() {
+    let (mut s, mut alice, mut bob) = shop();
+    ok(&mut s, "GRANT ALL ON t TO alice; CREATE INDEX t_b ON t (b)");
+    for sql in ["DROP TABLE t", "CREATE INDEX ON t (b)"] {
+        assert_eq!(denied(&mut alice, sql), "must be owner of table t", "{sql}");
+    }
+    assert_eq!(
+        denied(&mut alice, "DROP INDEX t_b"),
+        "must be owner of index t_b"
+    );
+    let skipped = |s: &mut Session, sql: &str| s.execute(sql).unwrap()[0].notices.clone();
+    assert_eq!(
+        skipped(&mut alice, "VACUUM t"),
+        ["WARNING: permission denied to vacuum \"t\", skipping it"]
+    );
+    ok(&mut alice, "CREATE TABLE mine (a int)");
+    // Without a table: a warning for each of others' tables, none for the
+    // system tables.
+    assert_eq!(skipped(&mut alice, "VACUUM").len(), 2);
+    assert_eq!(skipped(&mut s, "VACUUM").len(), 0);
+    assert_eq!(skipped(&mut alice, "VACUUM mine").len(), 0);
+
+    ok(&mut alice, "CREATE INDEX mine_a ON mine (a)");
+    denied(&mut bob, "DROP TABLE IF EXISTS mine");
+    ok(&mut alice, "DROP INDEX mine_a; DROP TABLE mine");
+    ok(&mut s, "ALTER TABLE t OWNER TO alice");
+    ok(&mut alice, "DROP INDEX t_b; CREATE INDEX t_b ON t (b)");
+    ok(&mut alice, "DROP TABLE t");
+}
+
+/// Ownership counts when the lock is granted, not when it was asked for.
+#[test]
+fn a_waiting_drop_sees_the_new_owner() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE USER alice; CREATE USER bob");
+    let mut alice = as_user(&db, "alice");
+    ok(&mut alice, "CREATE TABLE t (a int)");
+    ok(&mut s, "BEGIN; ALTER TABLE t OWNER TO bob");
+    std::thread::scope(|scope| {
+        let h = scope.spawn(|| denied(&mut alice, "DROP TABLE t"));
+        while q(&mut s, "SELECT count(*) FROM pg_locks WHERE NOT granted") != rows(&[&["1"]]) {
+            std::thread::yield_now();
+        }
+        ok(&mut s, "COMMIT");
+        assert_eq!(h.join().unwrap(), "must be owner of table t");
+    });
+}

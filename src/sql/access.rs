@@ -5,6 +5,8 @@
 //! tables; anyone else needs a grant, to them or to PUBLIC. A session whose
 //! role has been dropped keeps what PUBLIC has.
 
+use std::sync::Arc;
+
 use sqlparser::ast;
 
 use super::binder::{Binder, ident, object_name};
@@ -141,7 +143,7 @@ fn privilege(a: &ast::Action) -> Result<Privileges> {
     Ok(p)
 }
 
-/// The role `r` names for the session of `user`.
+/// The role OWNER TO names.
 pub fn new_owner(o: &ast::Owner) -> RoleRef {
     match o {
         ast::Owner::Ident(i) => RoleRef::from_ident(i),
@@ -230,6 +232,7 @@ pub fn user_oid(cat: &Catalog, txn: &mut Transaction, user: &str) -> Result<u32>
     Ok(Actor::new(cat, txn, user)?.known(user)?.oid)
 }
 
+/// The oid of the role `r` names for the session of `user`.
 fn role(cat: &Catalog, txn: &mut Transaction, user: &str, r: &RoleRef) -> Result<u32> {
     let name = match r {
         RoleRef::Public => return Ok(PUBLIC_OID),
@@ -304,6 +307,30 @@ pub fn run_grant(
     Ok(notices)
 }
 
+/// Locks table `name` for a change only its owner may make. Ownership is
+/// checked before the lock too, which would block the table's users, and
+/// again under it, where it no longer changes. `what` is the object the
+/// statement names.
+pub fn lock_owned(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    user: &str,
+    name: &str,
+    what: &str,
+    mode: LockMode,
+) -> Result<Arc<RelationInfo>> {
+    if let Some(t) = cat.lookup_relation(txn, name)?
+        && t.kind == RelKind::Table
+    {
+        user_table(&t)?;
+        Actor::new(cat, txn, user)?.require_owner(&t, what)?;
+    }
+    let t = Binder::new(cat, txn).open_table(name, mode)?;
+    user_table(&t)?;
+    Actor::new(cat, txn, user)?.require_owner(&t, what)?;
+    Ok(t)
+}
+
 /// ALTER TABLE `table` OWNER TO `to`, for `user`. Giving a table away takes
 /// a superuser (PostgreSQL: a member of the new role, and there is no role
 /// membership here). `None` if there is no such table.
@@ -314,18 +341,12 @@ pub fn alter_owner(
     table: &str,
     to: &RoleRef,
 ) -> Result<Option<()>> {
-    // Checked before the lock too, which would block the table's users.
-    match cat.lookup_relation(txn, table)? {
-        None => return Ok(None),
-        Some(t) if t.kind == RelKind::Table => {
-            user_table(&t)?;
-            Actor::new(cat, txn, user)?.require_owner(&t, &format!("table {table}"))?;
-        }
-        Some(_) => {}
+    if cat.lookup_relation(txn, table)?.is_none() {
+        return Ok(None);
     }
-    let t = Binder::new(cat, txn).open_table(table, LockMode::AccessExclusive)?;
+    let what = format!("table {table}");
+    let t = lock_owned(cat, txn, user, table, &what, LockMode::AccessExclusive)?;
     let actor = Actor::new(cat, txn, user)?;
-    actor.require_owner(&t, &format!("table {table}"))?;
     let owner = role(cat, txn, user, to)?;
     if owner == t.owner {
         return Ok(Some(()));

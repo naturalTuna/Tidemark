@@ -1488,8 +1488,21 @@ impl Session {
                 Err(e) => Err(e),
             },
         };
+        let actor = Actor::new(cat, &mut t, &self.user);
         t.abort()?;
+        let actor = actor?;
         for info in targets? {
+            // PostgreSQL's rule: skip the tables of others, with a
+            // warning (not for each system table).
+            if !actor.owns(&info) {
+                if name.is_some() || info.oid >= FIRST_OID {
+                    r = r.with_notice(format!(
+                        "WARNING: permission denied to vacuum \"{}\", skipping it",
+                        info.name
+                    ));
+                }
+                continue;
+            }
             self.db.vacuum_table(&info, false, Some(&self.interrupt))?;
         }
         Ok(r)
@@ -1881,6 +1894,14 @@ impl Session {
                                     format!("\"{name}\" is not a table"),
                                 ));
                             }
+                            access::lock_owned(
+                                cat,
+                                txn,
+                                &self.user,
+                                name,
+                                &format!("table {name}"),
+                                LockMode::AccessExclusive,
+                            )?;
                             cat.drop_table(txn, name)?;
                         }
                     }
@@ -1896,6 +1917,16 @@ impl Session {
             } => {
                 if let Some(t) = cat.lookup_relation(txn, table)? {
                     check_user_relation(t.oid, table)?;
+                    if t.kind == RelKind::Table {
+                        access::lock_owned(
+                            cat,
+                            txn,
+                            &self.user,
+                            table,
+                            &format!("table {table}"),
+                            LockMode::Share,
+                        )?;
+                    }
                 }
                 let name = match name {
                     Some(n) => {
@@ -1931,6 +1962,18 @@ impl Session {
                     match cat.lookup_relation(txn, name)? {
                         Some(info) if info.kind == RelKind::Index => {
                             check_user_relation(info.oid, name)?;
+                            if let Some(t) = cat.index_table(txn, info.oid)?
+                                && let Some(t) = cat.lookup_oid(txn, t)?
+                            {
+                                access::lock_owned(
+                                    cat,
+                                    txn,
+                                    &self.user,
+                                    &t.name,
+                                    &format!("index {name}"),
+                                    LockMode::AccessExclusive,
+                                )?;
+                            }
                             cat.drop_index(txn, name)?;
                         }
                         Some(_) => {

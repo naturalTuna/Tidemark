@@ -6,11 +6,11 @@
 
 | 항목 | 값 |
 |---|---|
-| OS | Red Hat Enterprise Linux 9.8 (EL9 계열, DESIGN의 대상 환경) |
+| OS | Rocky Linux 9.9 (EL9 계열, DESIGN의 대상 환경; 2026-12-22까지는 RHEL 9.8) |
 | 커널 | 5.14.0 (x86_64) |
 | 파일시스템 | XFS (작업 디렉터리와 `target/`이 XFS 위에 있음) |
-| Rust | rustc / cargo 1.100.0 (rustup, stable), edition 2024 |
-| 리소스 | 4 vCPU, 메모리 약 3.5GB |
+| Rust | rustc / cargo 1.100.1 (rustup, stable), edition 2024 |
+| 리소스 | 4 vCPU, 메모리 약 11GB, 디스크 35GB (`target/`은 테스트 빌드 후 약 5GB) |
 
 ## 새 VM 준비
 
@@ -57,6 +57,8 @@ sudo make uninstall
 ## sqllogictest 기대값 생성용 PostgreSQL (DESIGN r11)
 
 `tests/slt/*.slt`의 query 결과는 C locale PostgreSQL이 만든 값이다. `cargo test`는 저장된 기대값으로만 비교하므로 PostgreSQL이 없어도 된다. 테스트 파일을 추가하거나 고칠 때만 아래 환경이 필요하다.
+
+sudo가 되면 도구는 `sudo dnf install -y openssl-devel bison flex m4 perl-FindBin perl-File-Compare perl-File-Copy perl-File-Find perl-Tie-File perl-Time-HiRes`로 한 번에 설치하고 아래 configure부터 하면 된다(2026-12-23).
 
 sudo 없이 홈 디렉터리에 소스 빌드한다 (RHEL 9 기준, 이 VM에서 쓴 방법):
 

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-22 (대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-23 (새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -246,6 +246,11 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    - 하지 않은 것: 분산 체크포인트(PG의 checkpoint_completion_target). 평상시 체크포인트도 더 짧고 굵게 쓴다.
    전체 `cargo test`(vCPU 0,1, -j 2) 653개 통과.
    다음 추천: (1) 점 조회 4 vCPU 재측정(사용자가 정할 때). (2) 대기 사본이 writer epoch를 보지 않는 한계(38번). (3) sd_notify(Type=notify) 같은 운영 항목. (4) 체크포인트 분산 쓰기(평상시 지연 영향 측정 뒤).
+
+29. (2026-12-23) 새 VM으로 이전(Rocky 9.9, VirtualBox, 4 vCPU, 메모리 11GB, 디스크 35GB; 작업 폴더 `~/work/tidemark`). 코드 변경 없음.
+   - 확인: 빌드, clippy, fmt 통과. 전체 `cargo test`(테스트 파일별로 나눠 병렬 실행) 653개 중 652개 통과. PG 18.3을 `~/pg18`에 빌드하고 실제 psql 테스트 3개 통과.
+   - 실패: `tests/fencing.rs`에서 `a_primary_writes_only_under_the_witness_lease`(376행), 재실행에서 `a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts`(1049행)가 각각 1회 "connection closed". 첫 실패 무렵 dmesg에 52초 멈춤("Long readout interval"), 재실행 중 10ms sleep이 최대 3.76초 늦음(lease 2초). 이 VM도 타이머가 늦어 lease가 만료된 것으로 추정. 첫 테스트는 단독 3회 통과, `TIDEMARK_TEST_TIME_SCALE=5`로 fencing 7개 모두 통과했지만 그때는 지연도 최대 0.88초로 작아 확정은 아니다.
+   - 2026-12-22 17:00에 예약한 4 vCPU 측정은 실행되지 않았다: 이전 VM의 디스크가 가득 차 atd가 출력 파일을 만들지 못했다. 결과 없음. 새 VM에서 2026-12-23 12:30으로 다시 예약(`docs/notes.md` "Unattended 4-vCPU run").
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

@@ -6,15 +6,20 @@ moved into `DESIGN.md`.
 
 ## Open
 
-### Overnight 4-vCPU run (2026-12-22, for review on 2026-12-23)
+### Unattended 4-vCPU run (rescheduled to 2026-12-23 12:30)
 
-The VM limits allow all-vCPU load only unattended after hours, with caps
-(user, 2026-12-22). `bench/overnight.sh` runs from a detached worktree
-`../mydb-overnight` (commit fixed at scheduling, so daytime edits in this
-tree do not enter the measured binary), started by `at 17:00` under
-`timeout -k 5m 150m`. Output: `bench/results/overnight-20261222/` in this
-tree (`status.txt` is the timeline, `heartbeat.txt` a line every 5s,
-`dmesg-start/end.txt`, `logs/`), console in `target/bench/overnight.out`.
+The VM limits allow all-vCPU load only unattended, with caps (user,
+2026-12-22; the user chose the 12:30 slot on 2026-12-23). The first try
+(2026-12-22 17:00, on the previous VM) never ran: the disk was full and
+atd could not create the job's output file ("No space left on device"),
+so there are no results from it. `bench/overnight.sh` now runs on the new
+VM from a detached worktree `../tidemark-overnight` (commit fixed at
+scheduling, so edits in this tree do not enter the measured binary),
+started by `at 12:30` under `timeout -k 5m 150m`, and only with at least
+10G free. Do not load the VM while it runs. Output:
+`bench/results/overnight-20261223/` in this tree (`status.txt` is the
+timeline, `heartbeat.txt` a line every 5s, `dmesg-start/end.txt`,
+`logs/`), console in `../tidemark-overnight/target/bench/overnight.out`.
 
 To review:
 1. `status.txt` ends with "all phases done" and "end"; heartbeat gaps over
@@ -31,7 +36,7 @@ To review:
    future-read test (failed twice on 4 vCPUs on 2026-12-16).
 5. `logs/b2-*.log(.gz)`: two full `cargo test` runs on 4 vCPUs.
 Then record the result in `docs/PROGRESS.md`, commit the CSVs and the
-failure logs, and remove the worktree (`git worktree remove ../mydb-overnight`).
+failure logs, and remove the worktree (`git worktree remove --force ../tidemark-overnight`).
 
 ### Telling readers from standbys in pg_stat_replication (step 19)
 

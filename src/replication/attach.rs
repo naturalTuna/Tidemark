@@ -401,6 +401,10 @@ mod tests {
     }
 
     fn senders(e: &Arc<Engine>) -> WalSenders {
+        senders_with(e, Duration::from_secs(5))
+    }
+
+    fn senders_with(e: &Arc<Engine>, timeout: Duration) -> WalSenders {
         WalSenders::start(
             e,
             SenderConfig {
@@ -408,7 +412,7 @@ mod tests {
                 secret: SECRET.to_vec(),
                 max_senders: 2,
                 allowed: Vec::new(),
-                timeout: Duration::from_secs(5),
+                timeout,
                 keepalive: Duration::from_millis(100),
             },
         )
@@ -416,6 +420,10 @@ mod tests {
     }
 
     fn link(r: &Arc<Reader>, ws: &WalSenders) -> ReaderLink {
+        link_with(r, ws, Duration::from_secs(5))
+    }
+
+    fn link_with(r: &Arc<Reader>, ws: &WalSenders, timeout: Duration) -> ReaderLink {
         ReaderLink::start(
             r.clone(),
             ReceiverConfig {
@@ -423,15 +431,16 @@ mod tests {
                 secret: SECRET.to_vec(),
                 name: "r1".into(),
                 retry: Duration::from_millis(50),
-                timeout: Duration::from_secs(5),
+                timeout,
             },
         )
         .unwrap()
     }
 
-    /// How long a page write waits for readers in tests that must not
-    /// exclude a reader that is only slow.
-    const STALL_PROOF_FLUSH_WAIT: Duration = Duration::from_secs(60);
+    /// How long a page write waits for readers, and a link for its peer,
+    /// in tests that must not lose a reader that is only slow. The dev VM
+    /// has stalled for 401 s.
+    const STALL_PROOF: Duration = Duration::from_secs(900);
 
     fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
         let deadline = Instant::now() + crate::test_util::DEADLINE;
@@ -649,7 +658,7 @@ mod tests {
         let (_mem, e) = small_writer(256);
         let readers = e.wal().readers();
         // The fake reader must not be excluded by a stall of its thread.
-        readers.configure(STALL_PROOF_FLUSH_WAIT, 0);
+        readers.configure(STALL_PROOF, 0);
         readers.join(77, "slow", e.wal().flushed_lsn());
         insert(&e, 50);
         let t = {
@@ -673,12 +682,14 @@ mod tests {
     #[test]
     fn an_attached_reader_never_reads_a_page_from_its_future() {
         let (mem, e) = small_writer(16);
-        // The test checks reads, not exclusion: a stalled reader must
-        // stay in the set.
-        e.wal().readers().configure(STALL_PROOF_FLUSH_WAIT, 0);
-        let ws = senders(&e);
+        // The test checks reads, not exclusion or timeouts: a stalled
+        // reader must stay in the set and connected. Once disconnected it
+        // holds no WAL (no slot), and the checkpoints below remove what it
+        // still needs.
+        e.wal().readers().configure(STALL_PROOF, 0);
+        let ws = senders_with(&e, STALL_PROOF);
         let r = Arc::new(Reader::start(mem.clone(), cfg(), 16).unwrap());
-        let l = link(&r, &ws);
+        let l = link_with(&r, &ws, STALL_PROOF);
         wait_until("the reader to attach", || e.wal().readers().count() == 1);
 
         let done = Arc::new(AtomicBool::new(false));
@@ -694,8 +705,7 @@ mod tests {
         };
         // Scans with a small pool: pages come from disk again and again
         // while the writer evicts and checkpoints.
-        // A failed scan has failed twice on 4 vCPUs (2026-12-16) and not
-        // in thousands of runs on 2: its message says where the reader was.
+        // The message of a failed scan says where the reader was.
         let mut scans = 0;
         while !done.load(Ordering::SeqCst) {
             if let (n, Some(err)) = scan_rows(&r) {

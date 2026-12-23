@@ -280,9 +280,10 @@ fn copy_with_server_files_needs_a_superuser() {
     ok(&mut s, "CREATE USER bob");
     let mut bob = db.session();
     bob.set_identity("bob", "tidemark");
+    ok(&mut s, "GRANT SELECT, INSERT ON t TO bob");
     for sql in [format!("COPY t TO '{p}'"), format!("COPY t FROM '{p}'")] {
         assert_eq!(fails(&mut bob, &sql).code, code::INSUFFICIENT_PRIVILEGE);
     }
-    // STDIN and STDOUT need no privilege.
+    // STDIN and STDOUT need only the table's privileges.
     assert_eq!(ok(&mut bob, "COPY t FROM STDIN;\n5\tfive\n\\.\n"), "COPY 1");
 }

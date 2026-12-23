@@ -21,7 +21,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
-use super::access;
+use super::access::{self, Actor};
 use super::activity::{Activity, BackendState};
 use super::binder::{
     Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Rules, Signal,
@@ -47,8 +47,8 @@ use crate::auth::scram::Verifier;
 use crate::backup::{BackupError, BaseBackups};
 use crate::catalog::schema::BOOTSTRAP_USER_OID;
 use crate::catalog::{
-    Catalog, CatalogError, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo,
-    UserChange, UserInfo,
+    Catalog, CatalogError, Column, ConstraintKind, NewConstraint, Privileges, RelKind,
+    RelationInfo, UserChange, UserInfo,
 };
 use crate::interrupt::Interrupt;
 use crate::lock::LockMode;
@@ -1842,6 +1842,20 @@ impl Session {
                 let constraints = self.name_constraints(txn, name, columns, constraints)?;
                 let owner = access::user_oid(cat, txn, &self.user)?;
                 cat.create_table_with(txn, name, columns, &constraints, owner)?;
+                // After the fact, when the referenced tables are locked;
+                // an error undoes the statement.
+                for c in &constraints {
+                    if let ConstraintKind::ForeignKey { parent, .. } = &c.kind
+                        && let Some(p) = cat.lookup_relation(txn, parent)?
+                    {
+                        Actor::new(cat, txn, &self.user)?.require(
+                            cat,
+                            txn,
+                            &p,
+                            Privileges::REFERENCES,
+                        )?;
+                    }
+                }
                 Ok(QueryResult::tag("CREATE TABLE"))
             }
             Utility::DropTable { names, if_exists } => {

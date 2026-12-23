@@ -499,7 +499,9 @@ const TERMINATED: &str = "E 57P01 terminating connection due to administrator co
 fn terminate_backend() {
     let srv = start(|c| c.ssl = true);
     let mut admin = Client::connect(srv.addr);
-    admin.query("CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1)");
+    admin.query(
+        "CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1); GRANT ALL ON t TO alice",
+    );
     let as_alice = [("user", "alice"), ("database", "db1")];
     let kill = |admin: &mut Client| {
         let pids = pids_of(admin, "alice");

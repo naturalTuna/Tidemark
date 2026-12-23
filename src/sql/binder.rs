@@ -9,15 +9,14 @@ use std::sync::Arc;
 
 use sqlparser::ast;
 
-use super::access::{self, GrantStmt, RoleRef};
+use super::access::{self, Actor, GrantStmt, RoleRef};
 use super::datum::parse_value;
 use super::error::{Result, SqlError, code};
 use super::expr::{BinOp, CastMode, Expr, Func, SubKind, SubPlan, cast};
 use super::params::{self, ParamType};
 use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, SortKey};
 use super::sysviews;
-use crate::catalog::schema::SYS_USER;
-use crate::catalog::{Catalog, Column, FkAction, RelKind, RelationInfo};
+use crate::catalog::{Catalog, Column, FkAction, Privileges, RelKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::stats::StatsCollector;
 use crate::storage::backend::RelFileId;
@@ -1564,6 +1563,9 @@ pub struct Binder<'a> {
     /// signal sessions.
     top: bool,
     signals: Vec<Signal>,
+    /// Whether an expression read a column of the outermost query: an
+    /// UPDATE or DELETE that does reads its target table.
+    reads_target: bool,
 }
 
 /// A query enclosing a subquery being bound.
@@ -1742,6 +1744,7 @@ impl<'a> Binder<'a> {
             work_tables: 0,
             top: false,
             signals: Vec::new(),
+            reads_target: false,
         }
     }
 
@@ -1896,22 +1899,16 @@ impl<'a> Binder<'a> {
         ))
     }
 
-    /// sys_user holds password verifiers: only superusers read it (as
-    /// PostgreSQL's pg_authid). Binding without a session (CHECK and
-    /// DEFAULT expressions) reads no tables.
-    fn check_readable(&mut self, t: &RelationInfo, name: &str) -> Result<()> {
-        if t.oid != SYS_USER.0 {
-            return Ok(());
-        }
-        let Some(env) = self.env else {
-            return Ok(());
-        };
-        match self.cat.lookup_user(self.txn, env.user)? {
-            Some(u) if u.superuser => Ok(()),
-            _ => Err(err(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("permission denied for table {name}"),
-            )),
+    /// 42501 unless the session's user holds `need` on `t`. Binding without
+    /// a session (CHECK and DEFAULT expressions) reads no tables. A cached
+    /// plan needs no check of its own: GRANT, REVOKE and role changes
+    /// advance the catalog generation, after which it is bound again.
+    fn require(&mut self, t: &RelationInfo, need: Privileges) -> Result<()> {
+        match self.env {
+            None => Ok(()),
+            Some(env) => {
+                Actor::new(self.cat, self.txn, env.user)?.require(self.cat, self.txn, t, need)
+            }
         }
     }
 
@@ -1941,7 +1938,13 @@ impl<'a> Binder<'a> {
         )))
     }
 
-    fn open_target(&mut self, name: &ast::ObjectName) -> Result<Arc<RelationInfo>> {
+    /// Opens the table a statement writes, which takes the privileges
+    /// `need`.
+    fn open_target(
+        &mut self,
+        name: &ast::ObjectName,
+        need: Privileges,
+    ) -> Result<Arc<RelationInfo>> {
         let name = object_name(name)?;
         let t = self.open_table(&name, LockMode::RowExclusive)?;
         if t.oid < FIRST_USER_OID {
@@ -1950,6 +1953,7 @@ impl<'a> Binder<'a> {
                 format!("permission denied for table {name}"),
             ));
         }
+        self.require(&t, need)?;
         Ok(t)
     }
 
@@ -2072,7 +2076,7 @@ impl<'a> Binder<'a> {
                     return view_factor(&tname, alias.as_ref(), v);
                 }
                 let table = self.open_table(&tname, LockMode::AccessShare)?;
-                self.check_readable(&table, &tname)?;
+                self.require(&table, Privileges::SELECT)?;
                 let (label, names) = aliased(
                     &tname,
                     table.columns.iter().map(|c| c.name.clone()).collect(),
@@ -2878,7 +2882,7 @@ impl<'a> Binder<'a> {
         let ast::TableObject::TableName(name) = &i.table else {
             return Err(SqlError::unsupported(format!("statement {i}")));
         };
-        let table = self.open_target(name)?;
+        let table = self.open_target(name, Privileges::INSERT)?;
         let implicit_targets = i.columns.is_empty();
         let names = i
             .columns
@@ -3012,7 +3016,7 @@ impl<'a> Binder<'a> {
         name: &ast::ObjectName,
         columns: &[ast::Ident],
     ) -> Result<CopyTarget> {
-        let table = self.open_target(name)?;
+        let table = self.open_target(name, Privileges::INSERT)?;
         let names: Vec<String> = columns.iter().map(ident).collect();
         Ok(CopyTarget {
             targets: target_columns(&table, &names)?,
@@ -3129,11 +3133,12 @@ impl<'a> Binder<'a> {
         let ast::TableFactor::Table { name, alias, .. } = &u.table.relation else {
             return Err(SqlError::unsupported(format!("statement {u}")));
         };
-        let table = self.open_target(name)?;
+        let table = self.open_target(name, Privileges::UPDATE)?;
         let label = alias
             .as_ref()
             .map_or(table.name.clone(), |a| ident(&a.name));
         let scope = Self::table_scope(&table, &label);
+        self.reads_target = false;
         let mut assignments: Vec<(usize, Expr)> = Vec::new();
         for a in &u.assignments {
             let ast::AssignmentTarget::ColumnName(cn) = &a.target else {
@@ -3190,6 +3195,10 @@ impl<'a> Binder<'a> {
             Some(w) => Some(self.bind_bool(w, &scope, Clause::Where)?),
             None => None,
         };
+        // As in PostgreSQL, reading the old rows' columns takes SELECT.
+        if self.reads_target {
+            self.require(&table, Privileges::SELECT)?;
+        }
         let rules = self.table_rules(&table)?;
         Ok(Bound::Update {
             scan: Plan::Scan {
@@ -3219,15 +3228,20 @@ impl<'a> Binder<'a> {
         let ast::TableFactor::Table { name, alias, .. } = &from[0].relation else {
             return Err(SqlError::unsupported(format!("statement {d}")));
         };
-        let table = self.open_target(name)?;
+        let table = self.open_target(name, Privileges::DELETE)?;
         let label = alias
             .as_ref()
             .map_or(table.name.clone(), |a| ident(&a.name));
         let scope = Self::table_scope(&table, &label);
+        self.reads_target = false;
         let filter = match &d.selection {
             Some(w) => Some(self.bind_bool(w, &scope, Clause::Where)?),
             None => None,
         };
+        // As in PostgreSQL, reading the old rows' columns takes SELECT.
+        if self.reads_target {
+            self.require(&table, Privileges::SELECT)?;
+        }
         let rules = self.table_rules(&table)?;
         Ok(Bound::Delete {
             scan: Plan::Scan {
@@ -3264,6 +3278,7 @@ impl<'a> Binder<'a> {
         };
         let full = parts.join(".");
         if let Some(i) = find_column(scope, table, name, &full)? {
+            self.reads_target |= self.outer.is_empty();
             return Ok(BExpr::known(Expr::Column(i), scope.cols[i].ty));
         }
         // An enclosing query's column (innermost first): the subqueries in
@@ -3272,6 +3287,7 @@ impl<'a> Binder<'a> {
             let outer = &self.outer[level].scope;
             if let Some(i) = find_column(outer, table, name, &full)? {
                 let ty = outer.cols[i].ty;
+                self.reads_target |= level == 0;
                 let mut e = Expr::Column(i);
                 for q in &mut self.outer[level..] {
                     let k = match q.params.iter().position(|p| *p == e) {

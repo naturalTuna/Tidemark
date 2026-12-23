@@ -145,3 +145,134 @@ fn owners_grant_and_superusers_give_tables_away() {
         .unwrap();
     assert_eq!(r[0].notices.len(), 1);
 }
+
+/// `t` and `u` of the superuser, and sessions of alice and bob.
+fn shop() -> (Session, Session, Session) {
+    let db = db();
+    let mut s = db.session();
+    ok(
+        &mut s,
+        "CREATE USER alice; CREATE USER bob; \
+         CREATE TABLE t (a int PRIMARY KEY, b int); INSERT INTO t VALUES (1, 10), (2, 20); \
+         CREATE TABLE u (a int); INSERT INTO u VALUES (1)",
+    );
+    let (alice, bob) = (as_user(&db, "alice"), as_user(&db, "bob"));
+    (s, alice, bob)
+}
+
+#[test]
+fn each_statement_needs_its_privilege() {
+    let (mut s, mut alice, mut bob) = shop();
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT count(*) FROM t",
+        "INSERT INTO t VALUES (3, 30)",
+        "UPDATE t SET b = 1",
+        "DELETE FROM t",
+        "EXPLAIN SELECT * FROM t",
+        "EXPLAIN ANALYZE DELETE FROM t",
+        "COPY t TO STDOUT",
+        "COPY t FROM STDIN",
+    ] {
+        assert_eq!(
+            denied(&mut alice, sql),
+            "permission denied for table t",
+            "{sql}"
+        );
+    }
+    // Reading a table anywhere in the statement counts.
+    for sql in [
+        "SELECT (SELECT max(a) FROM t)",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM t)",
+        "WITH w AS (SELECT * FROM t) SELECT 1",
+        "SELECT * FROM (SELECT a FROM t) x",
+        "SELECT 1 UNION SELECT a FROM t",
+        "COPY (SELECT a FROM t) TO STDOUT",
+    ] {
+        denied(&mut alice, sql);
+    }
+
+    ok(&mut s, "GRANT INSERT ON t TO alice");
+    ok(&mut alice, "INSERT INTO t VALUES (3, 30)");
+    denied(&mut alice, "SELECT a FROM t");
+    denied(&mut alice, "INSERT INTO t SELECT a + 10, a FROM u");
+
+    // UPDATE and DELETE read their table only if they name its columns.
+    ok(&mut s, "GRANT UPDATE, DELETE ON t TO alice");
+    ok(&mut alice, "UPDATE t SET b = 0");
+    denied(&mut alice, "UPDATE t SET b = b + 1");
+    denied(&mut alice, "UPDATE t SET b = 1 WHERE a = 1");
+    denied(&mut alice, "DELETE FROM t WHERE a = 1");
+    ok(&mut s, "GRANT SELECT ON u TO alice");
+    // ... or a subquery does.
+    denied(
+        &mut alice,
+        "UPDATE t SET b = (SELECT max(u.a) FROM u WHERE u.a = t.a)",
+    );
+    ok(&mut alice, "UPDATE t SET b = (SELECT max(u.a) FROM u)");
+    ok(&mut s, "GRANT SELECT ON t TO alice");
+    ok(&mut alice, "UPDATE t SET b = b + 1 WHERE a = 1");
+    ok(&mut alice, "DELETE FROM t WHERE a = 1");
+
+    // PUBLIC is everyone, and a revoke from alice leaves PUBLIC's.
+    denied(&mut bob, "SELECT * FROM u");
+    ok(&mut s, "GRANT SELECT ON u TO PUBLIC");
+    ok(&mut s, "REVOKE SELECT ON u FROM alice");
+    assert_eq!(q(&mut bob, "SELECT * FROM u"), rows(&[&["1"]]));
+    assert_eq!(q(&mut alice, "SELECT * FROM u"), rows(&[&["1"]]));
+    // The system tables and views stay readable, sys_user does not.
+    ok(&mut bob, "SELECT * FROM sys_class");
+    ok(&mut bob, "SELECT * FROM tm_tables");
+    denied(&mut bob, "SELECT * FROM sys_user");
+    // A superuser needs no grant.
+    ok(&mut s, "ALTER ROLE bob SUPERUSER");
+    ok(&mut bob, "DELETE FROM t");
+}
+
+#[test]
+fn foreign_keys_need_references_and_check_without_select() {
+    let (mut s, mut alice, _) = shop();
+    let create = "CREATE TABLE c (a int REFERENCES t (a))";
+    denied(&mut alice, create);
+    assert_eq!(
+        fails(&mut alice, "SELECT * FROM c").code,
+        code::UNDEFINED_TABLE
+    );
+    ok(&mut s, "GRANT REFERENCES ON t TO alice");
+    ok(&mut alice, create);
+    // The checks run for the constraint, not for alice.
+    ok(&mut alice, "INSERT INTO c VALUES (1)");
+    assert_eq!(
+        fails(&mut alice, "INSERT INTO c VALUES (9)").code,
+        code::FOREIGN_KEY_VIOLATION
+    );
+    ok(
+        &mut alice,
+        "CREATE TABLE tree (a int PRIMARY KEY, up int REFERENCES tree)",
+    );
+}
+
+#[test]
+fn a_prepared_statement_loses_a_revoked_privilege() {
+    use super::params::PlanCache;
+    let (mut s, mut alice, _) = shop();
+    let stmt = super::session::parse("SELECT b FROM t WHERE a = 1")
+        .unwrap()
+        .remove(0);
+    let mut cache = PlanCache::default();
+    let mut run = |s: &mut Session| {
+        s.begin_group(false);
+        let r = s.run_prepared(&stmt, &[], Vec::new(), &mut cache);
+        s.end_group(r.is_ok()).unwrap();
+        r.map(|r| r.rows.len()).map_err(|e| e.code)
+    };
+    assert_eq!(run(&mut alice), Err(code::INSUFFICIENT_PRIVILEGE));
+    ok(&mut s, "GRANT SELECT ON t TO alice");
+    assert_eq!((run(&mut alice), run(&mut alice)), (Ok(1), Ok(1)));
+    ok(&mut s, "REVOKE SELECT ON t FROM alice");
+    assert_eq!(run(&mut alice), Err(code::INSUFFICIENT_PRIVILEGE));
+    ok(&mut s, "ALTER ROLE alice SUPERUSER");
+    assert_eq!(run(&mut alice), Ok(1));
+    ok(&mut s, "ALTER ROLE alice NOSUPERUSER");
+    assert_eq!(run(&mut alice), Err(code::INSUFFICIENT_PRIVILEGE));
+}

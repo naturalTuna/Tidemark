@@ -207,6 +207,11 @@ pub enum Utility {
         names: Vec<String>,
         if_exists: bool,
     },
+    Truncate {
+        names: Vec<String>,
+        /// Also every table that refers to them.
+        cascade: bool,
+    },
     CreateIndex {
         name: Option<String>,
         table: String,
@@ -887,6 +892,20 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                     Utility::DropRole { names, if_exists }
                 }
                 _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
+            }
+        }
+        S::Truncate(t) => {
+            if t.partitions.is_some() || t.if_exists || t.on_cluster.is_some() {
+                return Err(SqlError::unsupported(format!("statement {stmt}")));
+            }
+            // RESTART IDENTITY has nothing to do: there are no sequences.
+            Utility::Truncate {
+                names: t
+                    .table_names
+                    .iter()
+                    .map(|n| object_name(&n.name))
+                    .collect::<Result<_>>()?,
+                cascade: t.cascade == Some(ast::CascadeOption::Cascade),
             }
         }
         S::CreateIndex(ci) => {

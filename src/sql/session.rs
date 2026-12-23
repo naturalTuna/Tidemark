@@ -57,6 +57,7 @@ use crate::reader::{NotServing, Reader};
 use crate::replication::sender::SenderStatusSource;
 use crate::stats::now_micros;
 use crate::stats::{StatsCollector, VacuumReport};
+use crate::storage::backend::RelFileId;
 use crate::txn::{CommandId, Isolation, Transaction, TransactionError, TransactionManager};
 use crate::types::Value;
 use crate::vacuum::{self, VacuumStats};
@@ -128,6 +129,7 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             | Utility::Reset(_) => return None,
             Utility::CreateTable { .. } => "CREATE TABLE",
             Utility::DropTable { .. } => "DROP TABLE",
+            Utility::Truncate { .. } => "TRUNCATE TABLE",
             Utility::CreateIndex { .. } => "CREATE INDEX",
             Utility::DropIndex { .. } => "DROP INDEX",
             Utility::Vacuum { .. } => "VACUUM",
@@ -290,11 +292,12 @@ impl Database {
         if let Some(i) = interrupt {
             t.set_interrupt(i.clone());
         }
-        t.lock_relation(table.rel, LockMode::ShareUpdateExclusive)?;
+        t.lock_relation(RelFileId(table.oid), LockMode::ShareUpdateExclusive)?;
         t.statement_snapshot();
-        if self.catalog.lookup_oid(&mut t, table.oid)?.is_none() {
+        // Read again: a TRUNCATE may have given it another file.
+        let Some(table) = &self.catalog.lookup_oid(&mut t, table.oid)? else {
             return Ok(None);
-        }
+        };
         let stats = if table.oid < FIRST_OID {
             self.catalog.vacuum_system_table(&mut t, table.rel)?
         } else {
@@ -332,11 +335,6 @@ impl Database {
         let r = self.catalog.lookup_user(&mut t, name);
         t.abort()?;
         Ok(r?)
-    }
-
-    #[cfg(test)]
-    pub(super) fn locks(&self) -> &LockManager {
-        &self.locks
     }
 
     pub fn session(self: &Arc<Self>) -> Session {
@@ -1924,6 +1922,7 @@ impl Session {
                 }
                 Ok(r)
             }
+            Utility::Truncate { names, cascade } => self.truncate(txn, names, *cascade),
             Utility::CreateIndex {
                 name,
                 table,
@@ -2767,6 +2766,59 @@ impl Session {
         }
     }
 
+    /// TRUNCATE: every table is locked and checked before any is emptied.
+    fn truncate(
+        &self,
+        txn: &mut Transaction,
+        names: &[String],
+        cascade: bool,
+    ) -> Result<QueryResult> {
+        let cat = &self.db.catalog;
+        let mut result = QueryResult::tag("TRUNCATE TABLE");
+        let mut names: Vec<String> = names.to_vec();
+        let named = names.len();
+        let mut tables: Vec<Arc<RelationInfo>> = Vec::new();
+        let mut next = 0;
+        while let Some(name) = names.get(next).cloned() {
+            next += 1;
+            if tables.iter().any(|t| t.name == name) {
+                continue;
+            }
+            if next > named {
+                result =
+                    result.with_notice(format!("NOTICE: truncate cascades to table \"{name}\""));
+            }
+            let t = access::lock_owned(
+                cat,
+                txn,
+                &self.user,
+                &name,
+                &format!("table {name}"),
+                LockMode::AccessExclusive,
+            )?;
+            for c in cat.referencing(txn, t.oid)? {
+                let Some(child) = cat.lookup_oid(txn, c.table)? else {
+                    continue;
+                };
+                if names.contains(&child.name) {
+                    continue;
+                }
+                if !cascade {
+                    return Err(SqlError::new(
+                        code::FEATURE_NOT_SUPPORTED,
+                        "cannot truncate a table referenced in a foreign key constraint",
+                    ));
+                }
+                names.push(child.name);
+            }
+            tables.push(t);
+        }
+        for t in &tables {
+            cat.truncate_table(txn, t)?;
+        }
+        Ok(result)
+    }
+
     /// UPDATE (with `assignments`) or DELETE of the rows `scan` finds.
     ///
     /// A row changed by a concurrent transaction is waited for; under Read
@@ -3011,6 +3063,7 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
             u,
             Utility::CreateTable { .. }
                 | Utility::DropTable { .. }
+                | Utility::Truncate { .. }
                 | Utility::CreateIndex { .. }
                 | Utility::DropIndex { .. }
                 | Utility::CreateRole { .. }

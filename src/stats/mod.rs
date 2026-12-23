@@ -32,6 +32,9 @@ pub struct RelCounts {
     /// Of `updated`, the HOT updates (no new index entries).
     pub hot_updated: u64,
     pub deleted: u64,
+    /// The transaction's inserts, updates and deletes up to its last
+    /// TRUNCATE of the table, whose tuples went with the old file.
+    pub truncated: Option<(u64, u64, u64)>,
 }
 
 /// A transaction's changes, by table oid.
@@ -88,7 +91,11 @@ impl StatsCollector {
             s.n_tup_upd += c.updated;
             s.n_tup_hot_upd += c.hot_updated;
             s.n_tup_del += c.deleted;
-            if committed {
+            if let (true, Some((i, u, d))) = (committed, c.truncated) {
+                let deleted = c.deleted - d;
+                s.n_live_tup = (c.inserted - i).saturating_sub(deleted);
+                s.n_dead_tup = c.updated - u + deleted;
+            } else if committed {
                 s.n_live_tup = (s.n_live_tup + c.inserted).saturating_sub(c.deleted);
                 s.n_dead_tup += c.updated + c.deleted;
             } else {
@@ -151,6 +158,7 @@ mod tests {
                 updated,
                 hot_updated: 0,
                 deleted,
+                truncated: None,
             },
         )])
     }
@@ -195,5 +203,28 @@ mod tests {
     fn now_is_after_2020() {
         // 2020-01-01 is 20 years (7305 days) after the timestamp epoch.
         assert!(now_micros() > 7_305 * 86_400_000_000);
+    }
+
+    /// After a TRUNCATE only what the transaction did later remains.
+    #[test]
+    fn truncate_resets_the_tuple_estimates() {
+        let st = StatsCollector::new();
+        let c = |inserted, deleted, truncated| {
+            XactCounts::from([(
+                1,
+                RelCounts {
+                    inserted,
+                    deleted,
+                    truncated,
+                    ..Default::default()
+                },
+            )])
+        };
+        st.apply(&c(10, 2, None), true);
+        st.apply(&c(5, 1, Some((3, 1, 1))), false);
+        assert_eq!((st.get(1).n_live_tup, st.get(1).n_dead_tup), (8, 7));
+        st.apply(&c(5, 1, Some((3, 0, 0))), true);
+        assert_eq!((st.get(1).n_live_tup, st.get(1).n_dead_tup), (1, 1));
+        assert_eq!(st.get(1).n_tup_ins, 20);
     }
 }

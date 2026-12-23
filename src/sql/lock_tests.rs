@@ -70,8 +70,8 @@ fn a_locked_row_keeps_writers_and_references_away() {
         answer(&mut b, "UPDATE p SET n = n + 1 WHERE id = 1 RETURNING n"),
         "8"
     );
-    assert_eq!(db.locks().key_locks(), 0);
-    assert!(!db.locks().rows_may_be_locked());
+    assert_eq!(db.lock_manager().key_locks(), 0);
+    assert!(!db.lock_manager().rows_may_be_locked());
 }
 
 /// A child row's reference does not lock its parent against updates that
@@ -100,7 +100,7 @@ fn a_reference_does_not_block_updates_of_the_parent() {
 fn after_commit(a: &mut Session, b: &mut Session, db: &super::Database, sql: &str) -> String {
     std::thread::scope(|s| {
         let h = s.spawn(|| answer(b, sql));
-        while !db.locks().snapshot().iter().any(|l| !l.granted) {
+        while !db.lock_manager().snapshot().iter().any(|l| !l.granted) {
             if h.is_finished() {
                 panic!("did not wait: {}", h.join().unwrap());
             }
@@ -215,5 +215,66 @@ fn read_modify_write_loses_nothing() {
         answer(&mut db.session(), "SELECT n FROM t"),
         (4 * ROUNDS).to_string()
     );
-    assert_eq!(db.locks().key_locks(), 0);
+    assert_eq!(db.lock_manager().key_locks(), 0);
+}
+
+/// TRUNCATE gives the table new files: they go on a rollback, the old ones
+/// on commit, and whoever waited for the table finds the new ones.
+#[test]
+fn truncate_swaps_files() {
+    let db = db();
+    let (mut a, mut b) = (db.session(), db.session());
+    a.execute(
+        "CREATE TABLE p (id INT PRIMARY KEY, n INT);
+         CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE);
+         CREATE INDEX c_p ON c (p);
+         INSERT INTO p VALUES (1, 1), (2, 2); INSERT INTO c VALUES (1, 1), (2, 2)",
+    )
+    .unwrap();
+    let all = "SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c), \
+               (SELECT count(*) FROM p WHERE id = 1)";
+    assert!(answer(&mut a, "TRUNCATE p").starts_with("!0A000"));
+    a.execute("BEGIN").unwrap();
+    let notices = a.execute("TRUNCATE p CASCADE").unwrap()[0].notices.clone();
+    assert_eq!(notices, ["NOTICE: truncate cascades to table \"c\""]);
+    assert_eq!(answer(&mut a, all), "0|0|0");
+    a.execute("INSERT INTO p VALUES (1, 9); ROLLBACK").unwrap();
+    assert_eq!(answer(&mut a, all), "2|2|1");
+
+    // Undone to a savepoint, then done.
+    a.execute("BEGIN; SAVEPOINT s; TRUNCATE p, c; INSERT INTO p VALUES (7, 7); ROLLBACK TO s")
+        .unwrap();
+    assert_eq!(answer(&mut a, all), "2|2|1");
+    a.execute("DELETE FROM p WHERE id = 1; TRUNCATE c").unwrap();
+    // A delete that cascades into c, and a vacuum, wait for its new file.
+    let waited = std::thread::scope(|s| {
+        let h = s.spawn(|| answer(&mut b, "DELETE FROM p WHERE id = 2"));
+        while !db.lock_manager().snapshot().iter().any(|l| !l.granted) {
+            assert!(!h.is_finished());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        a.execute("INSERT INTO c VALUES (5, 2); COMMIT").unwrap();
+        h.join().unwrap()
+    });
+    assert_eq!(waited, "");
+    assert_eq!(answer(&mut a, all), "0|0|0");
+
+    // The new files work and are vacuumed; an old snapshot reads the empty
+    // table, as in PostgreSQL.
+    a.execute("INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)")
+        .unwrap();
+    b.execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1")
+        .unwrap();
+    a.execute("TRUNCATE TABLE ONLY p, c RESTART IDENTITY")
+        .unwrap();
+    assert_eq!(answer(&mut b, all), "0|0|0");
+    b.execute("COMMIT").unwrap();
+    a.execute("INSERT INTO p VALUES (3, 3)").unwrap();
+    a.execute("VACUUM p").unwrap();
+    assert_eq!(answer(&mut a, "SELECT * FROM p WHERE id = 3"), "3|3");
+
+    a.execute("CREATE ROLE w LOGIN; GRANT ALL ON p TO w")
+        .unwrap();
+    b.set_identity("w", "tidemark");
+    assert!(answer(&mut b, "TRUNCATE p").starts_with("!42501"));
 }

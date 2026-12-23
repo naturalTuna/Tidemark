@@ -1171,6 +1171,46 @@ impl Catalog {
         Ok(())
     }
 
+    /// Empties `table`, which the caller has locked AccessExclusive: the
+    /// table and its indexes get new empty files. The old ones are deleted
+    /// at commit, the new ones on a rollback (PostgreSQL's
+    /// RelationSetNewRelfilenumber).
+    pub fn truncate_table(&self, txn: &mut Transaction, table: &RelationInfo) -> Result<()> {
+        txn.write_xid()?;
+        let mut files = vec![(table.oid, table.rel, false)];
+        files.extend(
+            self.indexes_of(txn, table.oid)?
+                .iter()
+                .map(|i| (i.oid, i.rel, true)),
+        );
+        for (oid, old, index) in files {
+            let rel = RelFileId(self.engine()?.allocate_oid()?);
+            let v = self.latest(txn);
+            let rows = self.lookup_in(
+                &v,
+                SYS_CLASS_OID_INDEX,
+                &[DataType::Int8],
+                &[Value::Int8(i64::from(oid))],
+            )?;
+            let [(tid, row)] = rows.as_slice() else {
+                return Err(CatalogError::UndefinedRelation(table.name.clone()));
+            };
+            let mut row = row.clone();
+            row[3] = Value::Int8(i64::from(rel.0));
+            self.delete_row(txn, SYS_CLASS, *tid)?;
+            self.insert_row_checked(txn, SYS_CLASS, &row, &table.name)?;
+            self.engine()?.create_relation(rel)?;
+            txn.drop_on_abort(rel);
+            if index {
+                BTree::create(rel, self.pool.clone())?;
+            }
+            txn.drop_on_commit(old);
+        }
+        txn.count_truncate(table.oid);
+        txn.next_command();
+        Ok(())
+    }
+
     /// Creates index `name` on table `table` over `columns` within `txn`,
     /// indexing the table's existing rows. Takes a Share lock on the table
     /// (writers wait; DESIGN r10). A unique index fails on duplicate data.

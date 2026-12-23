@@ -1278,6 +1278,7 @@ fn autovacuum_round_vacuums_due_tables_and_skips_locked_ones() {
                 updated: 0,
                 hot_updated: 0,
                 deleted: 99,
+                truncated: None,
             },
         )]),
         true,

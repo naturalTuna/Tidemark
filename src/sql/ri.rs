@@ -77,9 +77,9 @@ pub fn foreign_keys(
         let (Some(f), Some(index_oid)) = (&c.foreign, c.index) else {
             continue;
         };
-        let parent = relation(cat, txn, f.parent)?;
+        let mut parent = relation(cat, txn, f.parent)?;
         if parent.oid != table.oid {
-            txn.lock_relation(RelFileId(parent.oid), LockMode::RowShare)?;
+            parent = lock(cat, txn, parent.oid, LockMode::RowShare)?;
         }
         let index = index_of(cat, txn, &parent, index_oid)?;
         out.push(FkOut {
@@ -95,7 +95,7 @@ pub fn foreign_keys(
         let (Some(f), Some(index_oid)) = (&c.foreign, c.index) else {
             continue;
         };
-        let child = relation(cat, txn, c.table)?;
+        let mut child = relation(cat, txn, c.table)?;
         let acts = [f.on_delete, f.on_update];
         let changes_child = acts
             .iter()
@@ -106,7 +106,7 @@ pub fn foreign_keys(
             } else {
                 LockMode::RowShare
             };
-            txn.lock_relation(RelFileId(child.oid), mode)?;
+            child = lock(cat, txn, child.oid, mode)?;
         }
         let index = index_of(cat, txn, table, index_oid)?;
         let child_cols: Vec<usize> = c.columns.iter().map(|&a| usize::from(a) - 1).collect();
@@ -148,6 +148,17 @@ pub fn foreign_keys(
 fn relation(cat: &Catalog, txn: &mut Transaction, oid: u32) -> Result<RelationInfo> {
     cat.lookup_oid(txn, oid)?
         .ok_or_else(|| SqlError::internal("foreign key to a missing table"))
+}
+
+/// Locks relation `oid` and reads it again: a TRUNCATE may have given it
+/// another file while we waited.
+fn lock(cat: &Catalog, txn: &mut Transaction, oid: u32, mode: LockMode) -> Result<RelationInfo> {
+    txn.lock_relation(RelFileId(oid), mode)?;
+    if txn.changed_catalog() {
+        // Then the catalogs are read with the statement's snapshot.
+        txn.statement_snapshot();
+    }
+    relation(cat, txn, oid)
 }
 
 fn index_of(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, oid: u32) -> Result<IndexInfo> {

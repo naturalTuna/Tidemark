@@ -32,6 +32,9 @@ pub(super) struct LockRows {
     wait: RowWait,
 }
 
+/// Key locks held on one row: unique index and key.
+type RowKeys = Vec<(RelFileId, Vec<u8>)>;
+
 /// The outcome for one row.
 enum Locked {
     /// Locked as the scan saw it.
@@ -90,7 +93,7 @@ impl LockRows {
         Ok(free)
     }
 
-    fn unlock(&self, keys: Vec<(RelFileId, Vec<u8>)>) {
+    fn unlock(&self, keys: RowKeys) {
         for (index, key) in keys {
             self.locker.unlock(index, key);
         }
@@ -98,7 +101,7 @@ impl LockRows {
 
     /// Locks `row` under each of its keys: the one UPDATE and DELETE ask
     /// for, and those foreign keys may refer to. `None` if it was not free.
-    fn lock_keys(&self, row: &[Value]) -> Result<Option<Vec<(RelFileId, Vec<u8>)>>> {
+    fn lock_keys(&self, row: &[Value]) -> Result<Option<RowKeys>> {
         let mut held = Vec::new();
         for idx in &self.indexes {
             let null = |&c: &u16| row.get(usize::from(c) - 1).is_none_or(Value::is_null);

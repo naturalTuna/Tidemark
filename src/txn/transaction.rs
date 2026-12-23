@@ -273,6 +273,11 @@ impl Transaction {
     }
 
     /// Changes how later lock waits of this transaction behave.
+    pub fn count_truncate(&mut self, oid: u32) {
+        let c = self.counts.entry(oid).or_default();
+        c.truncated = Some((c.inserted, c.updated, c.deleted));
+    }
+
     pub fn set_policy(&mut self, policy: WaitPolicy) {
         self.policy = policy;
     }
@@ -617,6 +622,7 @@ fn subtract_counts(now: &XactCounts, then: &XactCounts) -> XactCounts {
             updated: c.updated.saturating_sub(t.updated),
             hot_updated: c.hot_updated.saturating_sub(t.hot_updated),
             deleted: c.deleted.saturating_sub(t.deleted),
+            truncated: None, // undone: the table has its old file again
         };
         if d != crate::stats::RelCounts::default() {
             out.insert(oid, d);

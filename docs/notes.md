@@ -155,6 +155,38 @@ user says so.
   until it is complete. DESIGN says "체크포인트 유발 WAL 양". The price is
   more frequent checkpoints and so more full-page images.
 
+### SQL additions of 2026-12-23 (resume point 34)
+
+Decided by recommendation, to move into DESIGN when the user says so.
+
+- Row locks of SELECT FOR UPDATE follow [constraints] (in memory, keyed by
+  unique index and key value, not by TID): Exclusive on every unique key of
+  the row, so that new foreign key references (Share) wait as well. Hence a
+  table without a primary key or a unique index on NOT NULL columns is
+  refused. PostgreSQL writes xmax and needs MultiXact for shared locks;
+  Oracle keeps the lock in the block. Ours dirties no page and logs nothing,
+  but counts against max_key_locks.
+- UPDATE and DELETE take RowShare on the key only for the moment of the
+  change, and only if a counter of row-locking transactions, read under the
+  page latch, is not zero. The locker counts itself, takes the key, then
+  looks at the row under the latch, so one of the two always sees the other.
+- LockRows sits above the sort and below LIMIT, as in PostgreSQL. A row
+  changed meanwhile is re-evaluated in its newest version (40001 under
+  Snapshot Isolation). One table only; no FOR SHARE.
+- ON CONFLICT looks for the conflicting row first. A key inserted between
+  the look and our index entry makes us undo our version (r37's Inserted
+  undo) and look again: PostgreSQL's speculative insertion without its
+  token, so others wait for our transaction instead of the insertion.
+- TRUNCATE gives the table and its indexes new files; relfilenode then
+  differs from the oid. The lock tag stays the oid. As in PostgreSQL an
+  older snapshot sees the table empty. Owner only (no TRUNCATE privilege).
+- INTERSECT/EXCEPT hash the right input; there is no sorted variant.
+- Whether a version counts now (not in a snapshot) must be judged under the
+  page latch, because ROLLBACK TO SAVEPOINT undoes versions of a
+  transaction that later commits. Belongs in [Savepoint].
+- A standby waits at most 10s for each message of a primary up to its first
+  keepalive, whatever wal_receiver_timeout says.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

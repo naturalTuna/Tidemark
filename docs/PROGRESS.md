@@ -301,6 +301,24 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 684개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과. 4 vCPU 반복은 다시 하지 않았다.
    다음 추천: (1) 8 클라이언트 점 조회 TPS 하락의 원인(2 vCPU 안에서 클라이언트 수를 늘려 대기 이벤트와 잠금 확인부터). (2) 기본 설정에서 PG와 지연 분포(p99, 최대) 비교. (3) simple 질의에서 권한 검사 비용 확인.
 
+34. (완료, 2026-12-23) SQL 기능 10단위와 8 클라이언트 점 조회 조사. 설계 제안은 `docs/notes.md` "SQL additions of 2026-12-23"(DESIGN 반영 대기).
+   - 단위 1: 8 클라이언트 점 조회 하락(33번)의 원인 조사. `bench/client_cost.sh`(질의당 CPU를 서버·pgbench·irq로 나눔). vCPU 0,1에서 짧게 측정해 변동이 크다: Tidemark c8은 pgbench `-j8`에서 약 6~9천 TPS, `-j2`에서 약 1.1~2.8만. PG도 같이 떨어진다(각각 약 7~9천, 0.9~2.3만). 잠금 futex 대기는 스레드 표본의 3~6%뿐이고, 스레드를 재우고 깨우는 irq 시간이 질의당 100~200us로 대부분이다. 결론: 2 vCPU에서는 전역 잠금이 아니라 VM의 스레드 깨우기 비용이며 클라이언트 스레드 수에 달렸다. 4 vCPU에서 PG의 약 40%였던 격차가 전부 이것인지는 확인하지 않았다.
+   - 단위 2·3: 문자열·수학·날짜 함수(`sql/funcs.rs`; replace, substring, trim, position, lpad, split_part, floor, ceil, power, greatest, concat, extract, date_trunc 등). numeric의 sqrt/power/exp/ln/log는 0A000.
+   - 단위 4: 집계 `FILTER`, `string_agg`(ORDER BY·DISTINCT 포함), `bool_and`/`bool_or`/`every`.
+   - 단위 5: `INTERSECT`/`EXCEPT` [ALL] (해시, `Plan::SetOp`).
+   - 단위 6: `RETURNING`(INSERT·UPDATE·DELETE). 커밋은 5와 하나(`15a3259`).
+   - 단위 7·8: `ON CONFLICT DO NOTHING` / `DO UPDATE`(대상은 컬럼 목록 또는 제약 이름).
+   - 단위 9: `SELECT ... FOR UPDATE [OF t] [NOWAIT | SKIP LOCKED]`(`sql/lock_rows.rs`). 테이블 하나만.
+   - 단위 10: `TRUNCATE [CASCADE]`. relfilenode가 oid와 달라지는 첫 경우.
+   검증: PG 18과 같은 문장을 실행해 비교하고 그 답을 `sql/func_tests.rs`에 고정. 세션 간 동작은 `sql/lock_tests.rs`. 커밋된 TRUNCATE와 열린 TRUNCATE를 두고 `kill -9` 뒤 복구 확인.
+   찾아서 고친 버그:
+     (a) savepoint(37번) 이후: unique 검사, FK 부모·자식 검사, Read Committed 재확인(`latest_version`)이 복사한 튜플 헤더로 판정했다. 그 사이 상대가 ROLLBACK TO로 그 버전을 되돌리고 커밋하면, 없는 행을 있다고(또는 있는 행을 지워졌다고) 볼 수 있었다. 동시 upsert 테스트의 "tuple not found"로 발견. 이제 페이지 latch 안에서 판정한다(`HeapFile::visit_chain`).
+     (b) `wal_receiver_timeout = 0`인 대기 사본이 멈춘 옛 운영 노드에 다시 붙으면 첫 응답을 끝없이 기다렸다. 첫 keepalive까지는 10초로 제한. 전체 테스트에서 `a_standby_leaves_a_frozen_writer_for_the_promoted_reader`가 1회 실패해 코드를 읽다 발견했다. 증상은 맞지만 그 실패의 로그에 대기 사본 쪽이 없어 같은 원인인지는 확정하지 못했다(반복 16회 재현 안 됨). 이제 실패하면 모든 노드의 로그를 출력한다.
+     (c) VACUUM과 FK 검사가 테이블 잠금을 기다린 뒤 옛 파일 번호를 쓰던 것(TRUNCATE가 생겨 드러남).
+   남은 한계: FOR UPDATE는 PRIMARY KEY나 NOT NULL unique 인덱스가 있는 테이블 하나만(조인, FOR SHARE, UNION 뒤 없음). ON CONFLICT 대상의 WHERE, 표현식 없음. WITH 안의 DML 없음. TRUNCATE 권한 없음(소유자만). UPDATE/DELETE에 더해진 검사의 비용은 측정하지 않았다.
+   전체 테스트 702개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
+   다음 추천: (1) 윈도 함수(row_number, rank, lag/lead, sum over), (2) ALTER TABLE ADD/DROP COLUMN·CONSTRAINT, (3) 시퀀스와 SERIAL/IDENTITY, (4) 기본 설정에서 PG와 지연 분포 비교.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -308,7 +326,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 원인 미확인:
 - (해소, 2026-12-22) TPC-B 동시성(8 클라이언트 PG의 약 1/3): 4 vCPU 재측정에서 재현 안 됨(PG와 같은 수준, 재개 지점 19번). HOT 갱신 전 측정이었다.
 - (해소, 2026-12-20) scale 10 TPC-B 1 클라이언트에서 prepared가 simple보다 느림: 번갈아 재측정하니 차이 없음(재개 지점 17번). 순서 고정 1회 측정과 VM의 fsync 변동 때문이었다.
-- 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). prepared 계획 작업은 generic plan(20번)과 clone 축소(22번), 루트 힌트·실행 할당 축소(23번, 1 클라이언트 약 15~25%)로 줄임. 4 vCPU 재측정(2026-12-23, 재개 지점 33번): 8 클라이언트가 PG의 약 40%이고 4 클라이언트보다도 낮음. 질의당 CPU는 PG와 비슷해 대기·경합 의심, 원인 미확인.
+- 4~8 클라이언트 점 조회가 PG의 57~84%: 4 vCPU에서 질의당 CPU가 PG의 약 1.6배(경합이 아니라 비용). 페이지 열기 검사 축소로 약 20% 줄임(재개 지점 19번). prepared 계획 작업은 generic plan(20번)과 clone 축소(22번), 루트 힌트·실행 할당 축소(23번, 1 클라이언트 약 15~25%)로 줄임. 4 vCPU 재측정(2026-12-23, 재개 지점 33번): 8 클라이언트가 PG의 약 40%이고 4 클라이언트보다도 낮음. 질의당 CPU는 PG와 비슷해 대기·경합 의심. 2 vCPU 조사(재개 지점 34번): 잠금 경합이 아니라 스레드를 깨우는 VM 비용이 대부분이고 PG도 같이 떨어진다. 4 vCPU 격차 전부를 설명하는지는 미확인.
 - fencing reader 승격 테스트 "exited with" 1회(다시 보이면 전체 출력 저장).
 - `tests/crash.rs`의 `kill9_recovery` "worker made no progress" 1회(2026-12-22, worker의 `tree.insert(..).unwrap()` panic, 메시지 잃음). 재현 안 됨(재개 지점 21번). 이제 실패 메시지에 worker stderr가 들어간다.
 - (해소, 2026-12-23: VM 멈춤으로 연결 timeout, 테스트 수정; 재개 지점 33번) `replication::attach::tests::an_attached_reader_never_reads_a_page_from_its_future` 4 vCPU에서 2회 실패(2026-12-16, reader 스캔 읽기 오류, 메시지 미저장). 2026-12-18 재현 시도: vCPU 0,1에 두 인스턴스 동시 9분 2754회 모두 통과. 코드 확인: WAL 보존은 reader index floor 기준(trim 뒤에만 세그먼트 삭제), trim 중 디스크 읽기와 세그먼트 삭제는 floor 비교로 다시 시도, MemBackend 읽기·쓰기는 잠금으로 원자적이라 원인 후보를 못 찾음. 실패 메시지에 reader 재생 위치·index floor·future reads·writer flushed를 남기게 테스트를 바꿈. 4 vCPU 반복은 VM 제한(2 vCPU까지) 때문에 하지 않음.
@@ -319,7 +337,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - (해소, 2026-12-19) 종료 체크포인트 뒤 running-xacts 기록: 서버는 종료 체크포인트를 쓴 뒤에 WAL sender를 멈추므로, 그 사이 붙은 reader 때문에 sender가 체크포인트 뒤에 레코드를 쓰고 flush했다(재현: 종료 뒤 `log_running_xacts`가 성공). 기동은 WAL 끝까지 재생하므로 덮어쓰기는 없었지만, rewind의 로컬 소스는 "정상 종료한 WAL은 종료 체크포인트에서 끝난다"고 가정하고, 종료 뒤 체크포인트(base backup)는 control을 다시 InProduction으로 바꿀 수 있었다. 수정: 종료 체크포인트 레코드를 넣는 것과 같은 잠금(`Engine::closed`, checkpoint_lock과 별개)에서 WAL을 닫고, 그 뒤의 running-xacts와 체크포인트는 `RecoveryError::ShutDown`으로 거절(PG는 종료 뒤 삽입이 PANIC). sender는 이 오류를 조용히 건너뜀. 종료 control 쓰기도 한 번으로 줄임. 테스트 `wal::recovery::tests::nothing_is_logged_after_the_shutdown_checkpoint`. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
 
 기능 한계(SQL·운영):
-- 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, INTERSECT/EXCEPT, 윈도 함수, LATERAL 없음.
+- 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, 윈도 함수, LATERAL 없음. (INTERSECT/EXCEPT는 재개 지점 34번에서 해소)
 - information_schema/pg_catalog 없음(psql `\d`, GUI 도구, pg_dump 불가).
 - SASLprep, VALID UNTIL, 접속 수 제한 없음. 권한은 테이블 단위만(컬럼 권한, WITH GRANT OPTION, 역할 멤버십 없음). (테이블 권한 GRANT는 재개 지점 32번, pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
 
@@ -636,7 +654,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 크래시 당시 진행 중이던 CREATE의 파일은 고아로 남는다 (PG와 같은 한계).
 - unique 오류 후 트랜잭션은 abort해야 한다 (넣은 heap 행이 남음). (37번에서 완화) savepoint가 있으면 ROLLBACK TO로 되돌리고 블록을 이어 간다.
 - (9단계에서 해소) SQL DDL.
-- SQL 미지원: 서브쿼리, CTE, 윈도 함수, UNION, RIGHT/FULL JOIN, USING/NATURAL, RETURNING, EXPLAIN.
+- SQL 미지원: 윈도 함수, RIGHT/FULL JOIN, USING/NATURAL. (서브쿼리·CTE·UNION·EXPLAIN은 r35, RETURNING은 재개 지점 34번에서 해소)
 - 제약: ALTER TABLE ADD/DROP CONSTRAINT 없음 (r12). CHECK/DEFAULT는 문장마다 텍스트를 다시 파싱·바인딩한다 (캐시 없음). 이름 길이 63바이트 절단 없음. UNIQUE NULLS NOT DISTINCT 미지원.
 - 열 목록 없는 `INSERT INTO t SELECT * FROM 더 좁은 테이블`은 PG와 달리 오류 (VALUES와 명시적 select 목록은 PG처럼 앞 컬럼만 채움).
 - FK: NO ACTION도 행 단위 즉시 검사 (PG는 문장 끝 검사라 `UPDATE p SET id = id + 1`처럼 키를 밀어내는 문장이 PG에서는 되고 여기서는 실패할 수 있음, r13). 자식 쪽 검사도 행 단위라 한 INSERT 안에서 뒤 행을 참조하는 앞 행은 실패. MATCH FULL, DEFERRABLE, ALTER TABLE로 FK 추가 없음. 자식 인덱스가 없으면 부모 삭제마다 자식 전체 스캔.
@@ -646,7 +664,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - autovacuum: 스레드 하나가 테이블을 순서대로 처리, 실행 중 충돌 lock 요청이 와도 스스로 취소하지 않음 (DDL이 기다림). 삽입 기반 autovacuum과 테이블별 설정 없음. 설정은 구조체로만 받음 (13단계에서 노출). 오류는 stderr.
 - 플래너 통계 없음: 규칙 기반 플래너 유지 (r14). 부모의 다른 컬럼만 바꾸는 UPDATE는 키 잠금을 잡지 않는다 (PG의 FOR NO KEY UPDATE와 같은 효과).
 - 커밋 `e05041c`(DESIGN r13 문서 커밋)에 키 잠금 코드가 함께 들어갔다 (다음 커밋 `a48db1b`가 그 설명).
-- NUMERIC(r31, 23번): DETAIL 줄 없음(SqlError에 DETAIL 필드가 없다). 입력의 `0x`/`0o`/`0b` 접두사 없음. 수만 자리끼리의 나눗셈은 느리다(digit마다 이진 탐색). 함수는 abs/round/trunc만 (sqrt, power, ln, exp, ceil, floor, div, mod() 함수형, to_char 없음). `round(x)`/`trunc(x)`의 정수·unknown 인자는 PG처럼 float8 버전.
+- NUMERIC(r31, 23번): DETAIL 줄 없음(SqlError에 DETAIL 필드가 없다). 입력의 `0x`/`0o`/`0b` 접두사 없음. 수만 자리끼리의 나눗셈은 느리다(digit마다 이진 탐색). numeric 함수는 abs/round/trunc/ceil/floor/sign/mod (sqrt, power, ln, exp, div, to_char 없음). `round(x)`/`trunc(x)`의 정수·unknown 인자는 PG처럼 float8 버전.
 - SI 트랜잭션의 첫 스냅샷은 테이블 lock 대기 전에 잡힌다 (PG는 lock 후).
 - 인덱스 스캔은 시작할 때 범위의 TID를 모두 모은다. hash join/집계/정렬/nested loop의 내부 입력은 전부 메모리 (r11).
 - 결과는 문장 단위로 모두 모은 뒤 반환한다 (extended의 max_rows도 다 실행한 결과를 나눠 보냄).

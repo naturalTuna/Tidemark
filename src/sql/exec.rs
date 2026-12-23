@@ -513,6 +513,16 @@ enum Acc {
         n: i64,
     },
     MinMax(Option<Value>),
+    Bool(Option<bool>),
+    /// Value, separator and sort keys of each row.
+    Strings(Vec<Piece>),
+}
+
+#[derive(Debug, Clone)]
+struct Piece {
+    text: String,
+    separator: String,
+    keys: Row,
 }
 
 fn acc_init(call: &AggCall) -> Acc {
@@ -531,6 +541,8 @@ fn acc_init(call: &AggCall) -> Acc {
             _ => Acc::Avg { sum: 0.0, n: 0 },
         },
         AggFunc::Min | AggFunc::Max => Acc::MinMax(None),
+        AggFunc::BoolAnd | AggFunc::BoolOr => Acc::Bool(None),
+        AggFunc::StringAgg => Acc::Strings(Vec::new()),
     }
 }
 
@@ -599,6 +611,17 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
             *sum = sum.add(&as_numeric(v)?)?;
             *n += 1;
         }
+        Acc::Bool(cur) => {
+            let Value::Bool(b) = v else {
+                return Err(SqlError::internal("bool_and of a non-boolean"));
+            };
+            *cur = Some(match (*cur, func) {
+                (None, _) => b,
+                (Some(c), AggFunc::BoolAnd) => c && b,
+                (Some(c), _) => c || b,
+            });
+        }
+        Acc::Strings(_) => return Err(SqlError::internal("string_agg without a separator")),
         Acc::MinMax(cur) => {
             let replace = match cur {
                 None => true,
@@ -619,8 +642,35 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
     Ok(())
 }
 
-fn acc_result(acc: Acc) -> Result<Value> {
+/// Joins the strings of a string_agg in the order asked for; each but the
+/// first is preceded by its own row's separator, as in PostgreSQL.
+fn join_strings(mut pieces: Vec<Piece>, order: &[SortKey], distinct: bool) -> Value {
+    if !order.is_empty() {
+        pieces.sort_by(|a, b| compare_keys(&a.keys, &b.keys, order));
+    } else if distinct {
+        // PostgreSQL finds duplicates by sorting, which shows here.
+        pieces.sort_by(|a, b| {
+            (a.text.as_bytes(), a.separator.as_bytes())
+                .cmp(&(b.text.as_bytes(), b.separator.as_bytes()))
+        });
+    }
+    if pieces.is_empty() {
+        return Value::Null;
+    }
+    let mut out = String::new();
+    for (i, p) in pieces.iter().enumerate() {
+        if i > 0 {
+            out.push_str(&p.separator);
+        }
+        out.push_str(&p.text);
+    }
+    Value::Text(out)
+}
+
+fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
     Ok(match acc {
+        Acc::Bool(b) => b.map_or(Value::Null, Value::Bool),
+        Acc::Strings(p) => join_strings(p, &call.order, call.distinct),
         Acc::Count(n) => Value::Int8(n),
         Acc::SumInt(s) => s.map_or(Value::Null, Value::Int8),
         Acc::SumFloat(s) => s.map_or(Value::Null, Value::Float8),
@@ -675,8 +725,15 @@ impl Aggregate {
             };
             let g = &mut groups[gi];
             for (i, call) in self.aggs.iter().enumerate() {
+                if !passes(&call.filter, &row)? {
+                    continue;
+                }
                 let v = match &call.arg {
                     Some(a) => a.eval(&row)?,
+                    None => Value::Null,
+                };
+                let separator = match &call.separator {
+                    Some(s) => s.eval(&row)?,
                     None => Value::Null,
                 };
                 if call.distinct {
@@ -685,9 +742,29 @@ impl Aggregate {
                     }
                     let mut dk = Vec::new();
                     group_key(std::slice::from_ref(&v), &mut dk);
+                    if call.separator.is_some() {
+                        group_key(std::slice::from_ref(&separator), &mut dk);
+                    }
                     if !g.seen[i].insert(dk) {
                         continue;
                     }
+                }
+                if let Acc::Strings(pieces) = &mut g.accs[i] {
+                    if let Value::Text(text) = v {
+                        pieces.push(Piece {
+                            text,
+                            separator: match separator {
+                                Value::Text(s) => s,
+                                _ => String::new(),
+                            },
+                            keys: call
+                                .order
+                                .iter()
+                                .map(|k| k.expr.eval(&row))
+                                .collect::<Result<_>>()?,
+                        });
+                    }
+                    continue;
                 }
                 acc_add(&mut g.accs[i], call.func, v)?;
             }
@@ -696,8 +773,8 @@ impl Aggregate {
             .into_iter()
             .map(|g| {
                 let mut r = g.keys;
-                for acc in g.accs {
-                    r.push(acc_result(acc)?);
+                for (acc, call) in g.accs.into_iter().zip(&self.aggs) {
+                    r.push(acc_result(acc, call)?);
                 }
                 Ok(r)
             })
@@ -721,6 +798,37 @@ struct Sort {
     out: std::vec::IntoIter<Row>,
 }
 
+/// Orders two rows' sort key values.
+fn compare_keys(a: &[Value], b: &[Value], keys: &[SortKey]) -> Ordering {
+    for (k, (x, y)) in keys.iter().zip(a.iter().zip(b)) {
+        let o = match (x.is_null(), y.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => {
+                if k.nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (false, true) => {
+                if k.nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (false, false) => {
+                let o = compare_nulls_last(x, y);
+                if k.desc { o.reverse() } else { o }
+            }
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
 fn sort_rows(rows: Vec<Row>, keys: &[SortKey]) -> Result<Vec<Row>> {
     let mut keyed = rows
         .into_iter()
@@ -733,35 +841,7 @@ fn sort_rows(rows: Vec<Row>, keys: &[SortKey]) -> Result<Vec<Row>> {
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    keyed.sort_by(|(a, _), (b, _)| {
-        for (k, (x, y)) in keys.iter().zip(a.iter().zip(b)) {
-            let o = match (x.is_null(), y.is_null()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => {
-                    if k.nulls_first {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }
-                (false, true) => {
-                    if k.nulls_first {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-                (false, false) => {
-                    let o = compare_nulls_last(x, y);
-                    if k.desc { o.reverse() } else { o }
-                }
-            };
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        Ordering::Equal
-    });
+    keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, keys));
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
 }
 

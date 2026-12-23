@@ -182,3 +182,83 @@ fn functions_over_columns_parameters_and_names() {
     // Exact numeric results do not exist yet: refused, not approximated.
     assert!(answer(&mut s, "SELECT sqrt(n) FROM f").starts_with("!0A000"));
 }
+
+#[test]
+fn aggregates_filter_order_and_join_strings_as_postgres() {
+    let db = db();
+    let mut s = db.session();
+    s.execute(
+        "create table g (id int primary key, a int, b text, f boolean);
+insert into g values (1,10,'x',true),(2,20,'yy',false),(3,20,null,null),(4,null,'x',true),(5,10,'ab',false);
+create table h (id int primary key, v text);
+insert into h values (1,'one'),(2,'two'),(9,'nine');",
+    ).unwrap();
+    let cases: &[(&str, &str)] = &[
+        (
+            "select string_agg(b, ',' order by id), string_agg(b, ',' order by b desc, id), string_agg(distinct b, ','), string_agg(distinct b, ',' order by b desc) from g",
+            "x,yy,x,ab|yy,x,x,ab|ab,x,yy|yy,x,ab",
+        ),
+        (
+            "select string_agg(b, null order by id), string_agg(b, a::text order by id), string_agg(b,',') filter (where false) from g",
+            "xyyxab|x20yyx10ab|NULL",
+        ),
+        (
+            "select a, count(*) filter (where f), sum(id) filter (where b is not null), max(b) filter (where id > 2) from g group by a order by a",
+            "10|1|6|ab
+20|0|2|NULL
+NULL|1|4|x",
+        ),
+        (
+            "select count(*) filter (where a > 10), count(distinct a) filter (where id < 3), bool_and(f), bool_or(f), every(id > 0), bool_and(null) from g",
+            "2|2|f|t|t|NULL",
+        ),
+        (
+            "select a, string_agg(b, '-' order by id desc) from g group by a having string_agg(b, '-') is not null order by a",
+            "10|ab-x
+20|yy
+NULL|x",
+        ),
+        (
+            "select string_agg(distinct b, ',' order by id) from g",
+            "!42P10: in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
+        ),
+        (
+            "select lower(b) filter (where true) from g",
+            "!42809: FILTER specified, but lower is not an aggregate function",
+        ),
+        (
+            "select count(*) filter (where count(*) > 1) from g",
+            "!42803: aggregate functions are not allowed in FILTER",
+        ),
+        (
+            "select sum(a) filter (where a) from g",
+            "!42804: argument of FILTER must be type boolean, not type integer",
+        ),
+        ("select sum(id order by b) from g", "15"),
+        (
+            "select a, count(*) filter (where id > (select min(id) from h)) from g group by a order by a",
+            "10|1
+20|2
+NULL|1",
+        ),
+        (
+            "select string_agg(b, ',' order by id nulls first, b) || '!' from g",
+            "x,yy,x,ab!",
+        ),
+        (
+            "select (select string_agg(h.v, ',' order by h.id) from h where h.id <= g.id) from g order by id",
+            "one
+one,two
+one,two
+one,two
+one,two",
+        ),
+        (
+            "select bool_and(a) from g",
+            "!42883: function bool_and(integer) does not exist",
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&mut s, sql), *expected, "{sql}");
+    }
+}

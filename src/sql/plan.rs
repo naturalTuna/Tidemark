@@ -36,6 +36,11 @@ pub enum AggFunc {
     Avg,
     Min,
     Max,
+    /// bool_and() and every(); bool_or().
+    BoolAnd,
+    BoolOr,
+    /// string_agg(text, separator)
+    StringAgg,
 }
 
 /// One aggregate computed per group.
@@ -47,6 +52,23 @@ pub struct AggCall {
     pub distinct: bool,
     /// Result type.
     pub ty: DataType,
+    /// string_agg's separator, over the same row.
+    pub separator: Option<Expr>,
+    /// FILTER (WHERE ...): only rows for which it is true are aggregated.
+    pub filter: Option<Expr>,
+    /// ORDER BY inside the call, where the order shows (string_agg).
+    pub order: Vec<SortKey>,
+}
+
+impl AggCall {
+    /// Every expression of the call, over the aggregate's input row.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.arg
+            .iter()
+            .chain(&self.separator)
+            .chain(self.order.iter().map(|k| &k.expr))
+            .chain(&self.filter)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,6 +292,11 @@ impl Plan {
                 group_by.iter_mut().try_for_each(&mut *f)?;
                 for a in aggs {
                     opt(&mut a.arg, f)?;
+                    opt(&mut a.separator, f)?;
+                    opt(&mut a.filter, f)?;
+                    for k in &mut a.order {
+                        f(&mut k.expr)?;
+                    }
                 }
                 input.for_each_expr(f)
             }

@@ -258,6 +258,15 @@ pub struct CopyTarget {
     pub rules: Rules,
 }
 
+/// An aggregate call as written.
+struct AggArgs<'a> {
+    star: bool,
+    distinct: bool,
+    args: &'a [&'a ast::Expr],
+    order: &'a [ast::OrderByExpr],
+    filter: Option<&'a ast::Expr>,
+}
+
 /// The type of a bound expression before coercion.
 #[derive(Debug, Clone, PartialEq)]
 enum Ty {
@@ -1499,6 +1508,8 @@ enum Clause {
     Limit,
     Check,
     Default,
+    /// FILTER of an aggregate.
+    Filter,
     /// SELECT list, HAVING, ORDER BY: aggregates allowed.
     Select,
 }
@@ -1514,6 +1525,7 @@ impl Clause {
             Clause::Limit => "LIMIT",
             Clause::Check => "check constraints",
             Clause::Default => "DEFAULT expressions",
+            Clause::Filter => "FILTER",
             Clause::Select => "SELECT",
         }
     }
@@ -2318,17 +2330,7 @@ impl<'a> Binder<'a> {
         }
         let mut keys = Vec::new();
         for o in order {
-            if o.with_fill.is_some() {
-                return Err(SqlError::unsupported("WITH FILL"));
-            }
-            let desc = match o.options.sort {
-                None | Some(ast::OrderBySort::Asc) => false,
-                Some(ast::OrderBySort::Desc) => true,
-                Some(ast::OrderBySort::Using(_)) => {
-                    return Err(SqlError::unsupported("ORDER BY USING"));
-                }
-            };
-            let nulls_first = o.options.nulls_first.unwrap_or(desc);
+            let (desc, nulls_first) = sort_options(o)?;
             let col = match &o.expr {
                 ast::Expr::Value(v) => match &v.value {
                     ast::Value::Number(n, _) => ordinal(n, columns.len(), "ORDER BY")?,
@@ -2662,17 +2664,7 @@ impl<'a> Binder<'a> {
         }
         let mut keys = Vec::new();
         for o in order {
-            if o.with_fill.is_some() {
-                return Err(SqlError::unsupported("WITH FILL"));
-            }
-            let desc = match o.options.sort {
-                None | Some(ast::OrderBySort::Asc) => false,
-                Some(ast::OrderBySort::Desc) => true,
-                Some(ast::OrderBySort::Using(_)) => {
-                    return Err(SqlError::unsupported("ORDER BY USING"));
-                }
-            };
-            let nulls_first = o.options.nulls_first.unwrap_or(desc);
+            let (desc, nulls_first) = sort_options(o)?;
             let key = match self.order_ref(&o.expr, &items)? {
                 Some(i) if items[i].signal => return Err(signal_place()),
                 Some(i) => Key::Out(i),
@@ -3794,7 +3786,25 @@ impl<'a> Binder<'a> {
             };
             return Ok(BExpr::known(Expr::Const(v), ty));
         }
-        if f.filter.is_some() || f.over.is_some() || !f.within_group.is_empty() {
+        let aggregate = matches!(
+            name.as_str(),
+            "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "string_agg"
+                | "bool_and"
+                | "bool_or"
+                | "every"
+        );
+        if f.filter.is_some() && !aggregate {
+            return Err(err(
+                code::WRONG_OBJECT_TYPE,
+                format!("FILTER specified, but {name} is not an aggregate function"),
+            ));
+        }
+        if f.over.is_some() || !f.within_group.is_empty() {
             return Err(SqlError::unsupported(format!("function call {f}")));
         }
         if name == "pg_cancel_backend" || name == "pg_terminate_backend" {
@@ -3803,9 +3813,11 @@ impl<'a> Binder<'a> {
         let ast::FunctionArguments::List(list) = &f.args else {
             return Err(SqlError::unsupported(format!("function call {f}")));
         };
-        if !list.clauses.is_empty() {
-            return Err(SqlError::unsupported(format!("function call {f}")));
-        }
+        let order: &[ast::OrderByExpr] = match list.clauses.as_slice() {
+            [] => &[],
+            [ast::FunctionArgumentClause::OrderBy(o)] if aggregate => o,
+            _ => return Err(SqlError::unsupported(format!("function call {f}"))),
+        };
         let distinct = matches!(
             list.duplicate_treatment,
             Some(ast::DuplicateTreatment::Distinct)
@@ -3823,8 +3835,15 @@ impl<'a> Binder<'a> {
                 }
             }
         }
-        if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
-            return self.bind_aggregate(&name, star, distinct, &arg_asts, scope, clause);
+        if aggregate {
+            let args = AggArgs {
+                star,
+                distinct,
+                args: &arg_asts,
+                order,
+                filter: f.filter.as_deref(),
+            };
+            return self.bind_aggregate(&name, &args, scope, clause);
         }
         if star || distinct {
             return Err(err(
@@ -4029,15 +4048,38 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// ORDER BY inside an aggregate call: expressions over its input row
+    /// (no output names or positions).
+    fn agg_order(&mut self, order: &[ast::OrderByExpr], scope: &Scope) -> Result<Vec<SortKey>> {
+        order
+            .iter()
+            .map(|o| {
+                let (desc, nulls_first) = sort_options(o)?;
+                let b = self.bind_expr(&o.expr, scope, Clause::Select)?;
+                let ty = known(&b.ty)?;
+                Ok(SortKey {
+                    expr: coerce(b, ty, Coercion::Implicit)?,
+                    desc,
+                    nulls_first,
+                })
+            })
+            .collect()
+    }
+
     fn bind_aggregate(
         &mut self,
         name: &str,
-        star: bool,
-        distinct: bool,
-        args: &[&ast::Expr],
+        a: &AggArgs<'_>,
         scope: &Scope,
         clause: Clause,
     ) -> Result<BExpr> {
+        let &AggArgs {
+            star,
+            distinct,
+            args,
+            order,
+            filter,
+        } = a;
         if clause != Clause::Select {
             return Err(err(
                 code::GROUPING_ERROR,
@@ -4050,7 +4092,11 @@ impl<'a> Binder<'a> {
                 "aggregate function calls cannot be nested",
             ));
         }
-        let call = if star {
+        let filter = match filter {
+            Some(f) => Some(self.bind_bool(f, scope, Clause::Filter)?),
+            None => None,
+        };
+        let mut call = if star {
             if name != "count" {
                 return Err(err(
                     code::UNDEFINED_FUNCTION,
@@ -4062,23 +4108,42 @@ impl<'a> Binder<'a> {
                 arg: None,
                 distinct: false,
                 ty: DataType::Int8,
+                separator: None,
+                filter,
+                order: Vec::new(),
             }
         } else {
-            let [a] = args else {
-                return Err(err(
-                    code::UNDEFINED_FUNCTION,
-                    format!(
-                        "function {name} with {} arguments does not exist",
-                        args.len()
-                    ),
-                ));
+            let (a, separator) = match args {
+                [a] if name != "string_agg" => (a, None),
+                [a, s] if name == "string_agg" => {
+                    self.in_agg = true;
+                    let s = self.bind_expr(s, scope, Clause::Select);
+                    self.in_agg = false;
+                    let s = s?;
+                    if matches!(s.ty, Ty::Known(t) if !is_text(t)) {
+                        return Err(err(
+                            code::UNDEFINED_FUNCTION,
+                            format!("function string_agg(text, {}) does not exist", s.ty.name()),
+                        ));
+                    }
+                    (a, Some(coerce(s, DataType::Text, Coercion::Implicit)?))
+                }
+                _ => {
+                    return Err(err(
+                        code::UNDEFINED_FUNCTION,
+                        format!(
+                            "function {name} with {} arguments does not exist",
+                            args.len()
+                        ),
+                    ));
+                }
             };
             self.in_agg = true;
             let b = self.bind_expr(a, scope, Clause::Select);
             self.in_agg = false;
             let b = b?;
             let arg_ty = match &b.ty {
-                Ty::Unknown if name == "count" => DataType::Text,
+                Ty::Unknown if matches!(name, "bool_and" | "bool_or" | "every") => DataType::Bool,
                 Ty::Unknown => DataType::Text,
                 t => known(t)?,
             };
@@ -4119,6 +4184,11 @@ impl<'a> Binder<'a> {
                     };
                     (f, ty)
                 }
+                "bool_and" | "every" if arg_ty == DataType::Bool => {
+                    (AggFunc::BoolAnd, DataType::Bool)
+                }
+                "bool_or" if arg_ty == DataType::Bool => (AggFunc::BoolOr, DataType::Bool),
+                "string_agg" if is_text(arg_ty) => (AggFunc::StringAgg, DataType::Text),
                 _ => return Err(no_func()),
             };
             AggCall {
@@ -4126,8 +4196,29 @@ impl<'a> Binder<'a> {
                 arg: Some(coerce(b, arg_ty, Coercion::Implicit)?),
                 distinct,
                 ty,
+                separator,
+                filter,
+                order: Vec::new(),
             }
         };
+        self.in_agg = true;
+        let order = self.agg_order(order, scope);
+        self.in_agg = false;
+        let order = order?;
+        if distinct
+            && order.iter().any(|k| {
+                Some(&k.expr) != call.arg.as_ref() && Some(&k.expr) != call.separator.as_ref()
+            })
+        {
+            return Err(err(
+                code::INVALID_COLUMN_REFERENCE,
+                "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
+            ));
+        }
+        // The order of the rows shows in no other aggregate's result.
+        if call.func == AggFunc::StringAgg {
+            call.order = order;
+        }
         let ty = call.ty;
         let i = match self.aggs.iter().position(|c| *c == call) {
             Some(i) => i,
@@ -4260,6 +4351,21 @@ fn merge_scopes(mut a: Scope, b: Scope) -> Result<Scope> {
     }
     a.cols.extend(b.cols);
     Ok(a)
+}
+
+/// Whether an ORDER BY entry is descending and puts NULLs first.
+fn sort_options(o: &ast::OrderByExpr) -> Result<(bool, bool)> {
+    if o.with_fill.is_some() {
+        return Err(SqlError::unsupported("WITH FILL"));
+    }
+    let desc = match o.options.sort {
+        None | Some(ast::OrderBySort::Asc) => false,
+        Some(ast::OrderBySort::Desc) => true,
+        Some(ast::OrderBySort::Using(_)) => {
+            return Err(SqlError::unsupported("ORDER BY USING"));
+        }
+    };
+    Ok((desc, o.options.nulls_first.unwrap_or(desc)))
 }
 
 /// The function trim() stands for.

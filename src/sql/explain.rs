@@ -20,7 +20,7 @@ use super::binder::Bound;
 use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
 use super::expr::{Expr, SubKind, SubPlan, SubResult};
-use super::plan::{AggCall, AggFunc, JoinKind, Plan};
+use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey};
 use super::planner;
 use crate::types::Value;
 
@@ -232,7 +232,7 @@ fn own_exprs(plan: &Plan) -> Vec<&Expr> {
             .collect(),
         Plan::Aggregate { group_by, aggs, .. } => group_by
             .iter()
-            .chain(aggs.iter().filter_map(|a| a.arg.as_ref()))
+            .chain(aggs.iter().flat_map(AggCall::exprs))
             .collect(),
         Plan::Sort { keys, .. } => keys.iter().map(|k| &k.expr).collect(),
         Plan::Distinct { .. }
@@ -401,24 +401,7 @@ fn node_with<'p>(
         }
         Plan::Sort { input, keys } => {
             let l = labels(input, q);
-            let keys: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    let mut s = expr(&k.expr, &l);
-                    if k.desc {
-                        s.push_str(" DESC");
-                    }
-                    // Only the non-default NULLS order is shown.
-                    if k.nulls_first != k.desc {
-                        s.push_str(if k.nulls_first {
-                            " NULLS FIRST"
-                        } else {
-                            " NULLS LAST"
-                        });
-                    }
-                    s
-                })
-                .collect();
+            let keys: Vec<String> = keys.iter().map(|k| sort_key(k, &l)).collect();
             details.push(format!("Sort Key: {}", keys.join(", ")));
             inputs.push(input);
             "Sort".to_owned()
@@ -519,16 +502,50 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
 
 fn agg(a: &AggCall, l: &[String]) -> String {
     let name = match a.func {
-        AggFunc::CountStar => return "count(*)".to_owned(),
+        AggFunc::CountStar => "count",
         AggFunc::Count => "count",
         AggFunc::Sum => "sum",
         AggFunc::Avg => "avg",
         AggFunc::Min => "min",
         AggFunc::Max => "max",
+        AggFunc::BoolAnd => "bool_and",
+        AggFunc::BoolOr => "bool_or",
+        AggFunc::StringAgg => "string_agg",
     };
-    let arg = a.arg.as_ref().map(|e| expr(e, l)).unwrap_or_default();
+    let mut args = match &a.arg {
+        Some(e) => expr(e, l),
+        None => "*".to_owned(),
+    };
+    if let Some(s) = &a.separator {
+        args.push_str(&format!(", {}", expr(s, l)));
+    }
+    if !a.order.is_empty() {
+        let keys: Vec<String> = a.order.iter().map(|k| sort_key(k, l)).collect();
+        args.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+    }
     let distinct = if a.distinct { "DISTINCT " } else { "" };
-    format!("{name}({distinct}{arg})")
+    let filter = match &a.filter {
+        Some(f) => format!(" FILTER (WHERE {})", expr(f, l)),
+        None => String::new(),
+    };
+    format!("{name}({distinct}{args}){filter}")
+}
+
+/// A sort key as written in ORDER BY (only a non-default NULLS order is
+/// shown).
+fn sort_key(k: &SortKey, l: &[String]) -> String {
+    let mut s = expr(&k.expr, l);
+    if k.desc {
+        s.push_str(" DESC");
+    }
+    if k.nulls_first != k.desc {
+        s.push_str(if k.nulls_first {
+            " NULLS FIRST"
+        } else {
+            " NULLS LAST"
+        });
+    }
+    s
 }
 
 /// Conjuncts joined with AND (one without parentheses around the list).

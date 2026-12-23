@@ -59,6 +59,7 @@ use tidemark::replication::sender::{SenderConfig, WalSenders};
 use tidemark::server::access::{ACCESS_FILE, Access, Method};
 use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
+use tidemark::server::notify;
 use tidemark::server::pidfile::{self, DataDirLock};
 use tidemark::server::{Server, socket_addrs};
 use tidemark::sql::{Autovacuum, Database, DbOptions};
@@ -485,9 +486,11 @@ fn witness(dir: &Path, opts: &[String]) -> Result<(), String> {
             }
         ),
     );
+    notify::ready("witness ready");
     while !STOP.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
     }
+    notify::stopping();
     w.stop();
     log("LOG", None, "witness shut down");
     Ok(())
@@ -878,6 +881,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let server = Server::bind(db.clone(), cfg, access)
         .map_err(|e| e.to_string())?
         .with_tls(tls);
+    notify::ready("reader node: following the writer");
     let halt = AtomicBool::new(false);
     let end = std::thread::scope(|s| {
         let watcher = s.spawn(|| {
@@ -993,6 +997,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     }
     drop(beats);
     log("LOG", None, "shutting down");
+    notify::stopping();
     if let Some(l) = link {
         l.stop();
     }
@@ -1246,6 +1251,7 @@ fn primary(
         return Ok(());
     };
     log("LOG", None, "starting (recovering from WAL if needed)");
+    notify::status("recovering from WAL if needed");
     // Relative paths in the settings are under the data directory.
     let archive = match &cfg.archive_dir {
         Some(d) if cfg.archive_mode => Some(
@@ -1364,8 +1370,10 @@ fn primary(
         .map_err(|e| e.to_string())?
         .with_tls(tls);
     log("LOG", None, "ready to accept connections");
+    notify::ready("ready to accept connections");
     server.run(&STOP).map_err(|e| e.to_string())?;
     log("LOG", None, "shutting down");
+    notify::stopping();
     drop(autovacuum);
     if let Some(a) = archiver {
         // Switches to a new segment and archives the last one.
@@ -1484,6 +1492,8 @@ fn standby(
     let server = Server::bind_standby(cfg.clone())
         .map_err(|e| e.to_string())?
         .with_tls(load_tls(dir, cfg)?);
+    // Up as a standby is up: a promotion later sends READY again.
+    notify::ready("standby: following the primary");
     // In ha mode the witness decides promotions: the standby tells it
     // that it is alive and how much WAL it has (DESIGN r25).
     let mut witness = witness_client(dir, cfg)?;
@@ -1619,6 +1629,7 @@ fn standby(
         return Ok(StandbyRun::Switched(timeline));
     }
     log("LOG", None, "shutting down");
+    notify::stopping();
     receiver.stop();
     // A last restartpoint, so that a restart replays little.
     let stopped = standby.stop();

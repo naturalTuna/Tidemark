@@ -900,8 +900,25 @@ fn binary_initdb_server_and_sigterm() {
     assert!(!again.status.success());
 
     let port = common::free_port();
+    // The service manager's side of sd_notify.
+    let notify_path = dir.path().join("notify");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    notify.set_read_timeout(Some(common::DEADLINE)).unwrap();
+    let notified = |what: &str| {
+        let mut buf = [0u8; 256];
+        loop {
+            let n = notify.recv(&mut buf).unwrap();
+            let m = String::from_utf8_lossy(&buf[..n]).into_owned();
+            // STATUS alone reports progress.
+            if !m.starts_with("STATUS=") {
+                assert!(m.starts_with(what), "{m}");
+                return;
+            }
+        }
+    };
     let run = |sql: &[&str], while_running: &dyn Fn()| -> Vec<Vec<String>> {
         let child = Command::new(bin)
+            .env("NOTIFY_SOCKET", &notify_path)
             .args(["server", "-D"])
             .arg(&data)
             .args([
@@ -923,11 +940,8 @@ fn binary_initdb_server_and_sigterm() {
         }
         let mut child = Reap(child);
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let deadline = std::time::Instant::now() + common::DEADLINE;
-        while TcpStream::connect(addr).is_err() {
-            assert!(std::time::Instant::now() < deadline, "server did not start");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // READY means that a client can connect at once.
+        notified("READY=1");
         let mut c = Client::connect(addr);
         let out = sql.iter().map(|q| show(&c.query(q))).collect();
         while_running();
@@ -941,6 +955,7 @@ fn binary_initdb_server_and_sigterm() {
             ["E 57P01 terminating connection due to administrator command"]
         );
         assert!(child.0.wait().unwrap().success());
+        notified("STOPPING=1");
         out
     };
     // While a server runs, the data directory lock refuses a second one

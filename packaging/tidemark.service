@@ -15,7 +15,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# The server reports when recovery is done and connections are accepted
+# (sd_notify); units ordered after this one start then.
+Type=notify
 User=tidemark
 Group=tidemark
 ExecStart=@BINDIR@/tidemark server -D /var/lib/tidemark/data
@@ -23,6 +25,8 @@ ExecStart=@BINDIR@/tidemark server -D /var/lib/tidemark/data
 KillSignal=SIGTERM
 KillMode=mixed
 TimeoutStopSec=60
+# Crash recovery may take long: no start limit (a failed start exits).
+TimeoutStartSec=infinity
 # Logs go to stderr (journald).
 StandardError=journal
 Restart=on-failure

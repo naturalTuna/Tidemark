@@ -24,8 +24,8 @@ use sqlparser::tokenizer::Token;
 use super::access::{self, Actor};
 use super::activity::{Activity, BackendState};
 use super::binder::{
-    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, Returning, Rules,
-    Signal, Utility, classify, parse_expr,
+    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, OnConflict,
+    Returning, Rules, Signal, Utility, classify, parse_expr,
 };
 use super::copy;
 use super::datum::{format_value, parse_value};
@@ -38,11 +38,11 @@ use super::plan::{OutCol, Plan};
 use super::planner;
 use super::settings::{self, ServerSetting, Settings};
 use super::sysviews;
-use super::writer::Writer;
+use super::writer::{TableWriter, Writer};
 use crate::access::btree::BTree;
 use crate::access::heap::{HeapError, HeapFile, TmResult};
-use crate::access::tuple::deform_tuple;
-use crate::access::visibility::Me;
+use crate::access::tuple::{TupleHeader, deform_tuple};
+use crate::access::visibility::{Me, satisfies_mvcc};
 use crate::auth::scram::Verifier;
 use crate::backup::{BackupError, BaseBackups};
 use crate::catalog::schema::BOOTSTRAP_USER_OID;
@@ -57,7 +57,7 @@ use crate::reader::{NotServing, Reader};
 use crate::replication::sender::SenderStatusSource;
 use crate::stats::now_micros;
 use crate::stats::{StatsCollector, VacuumReport};
-use crate::txn::{Isolation, Transaction, TransactionError, TransactionManager};
+use crate::txn::{CommandId, Isolation, Transaction, TransactionError, TransactionManager};
 use crate::types::Value;
 use crate::vacuum::{self, VacuumStats};
 use crate::wal::Engine;
@@ -2631,15 +2631,26 @@ impl Session {
                 table,
                 source,
                 rules,
+                conflict,
                 returning,
             } => {
                 let rows = run(txn, source, ins)?;
                 let mut w = Writer::new(&self.db.catalog);
                 let tw = w.table(txn, table, Some(rules.clone()))?;
                 let mut out = Written::new(returning);
+                let first_cid = txn.command_id();
                 for row in &rows {
-                    w.insert(txn, &tw, row)?;
-                    out.add(row)?;
+                    match conflict {
+                        None => {
+                            w.insert(txn, &tw, row)?;
+                            out.add(row)?;
+                        }
+                        Some(c) => {
+                            if let Some(r) = self.upsert(txn, &mut w, &tw, c, row, first_cid)? {
+                                out.add(&r)?;
+                            }
+                        }
+                    }
                 }
                 out.outcome()
             }
@@ -2678,6 +2689,76 @@ impl Session {
         );
         *plan = self.optimize(txn, taken)?;
         Ok(bound)
+    }
+
+    /// Inserts `row` or does what ON CONFLICT says with the row in its way.
+    /// Returns the row written, if any. `first_cid`: the statement's first
+    /// command id.
+    fn upsert(
+        &self,
+        txn: &mut Transaction,
+        w: &mut Writer<'_>,
+        tw: &TableWriter,
+        c: &OnConflict,
+        row: &[Value],
+        first_cid: CommandId,
+    ) -> Result<Option<exec::Row>> {
+        let arbiters: Vec<u32> = c.arbiters.iter().map(|a| a.0).collect();
+        let again = || {
+            SqlError::new(
+                code::CARDINALITY_VIOLATION,
+                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            )
+        };
+        loop {
+            let Some((tid, tuple)) = w.insert_unless_conflict(txn, tw, &arbiters, row)? else {
+                return Ok(Some(row.to_vec()));
+            };
+            let h = TupleHeader::decode(&tuple)?;
+            let own = Some(h.xmin) == txn.xid();
+            // The conflicting row may be newer than our snapshot. Read
+            // Committed goes on with it; a snapshot transaction must not
+            // act on a row it cannot see.
+            if !own && txn.isolation() == Isolation::SnapshotIsolation {
+                let snap = txn.snapshot();
+                let me = Me {
+                    xid: txn.xid(),
+                    cid: txn.command_id(),
+                };
+                if !satisfies_mvcc(&h, &snap, &me, txn.tm())?.visible {
+                    return Err(SqlError::new(
+                        code::SERIALIZATION_FAILURE,
+                        "could not serialize access due to concurrent update",
+                    ));
+                }
+            }
+            let Some(u) = &c.update else {
+                return Ok(None);
+            };
+            if own && h.cmin >= first_cid {
+                return Err(again());
+            }
+            let old = deform_tuple(&tw.table.desc(), &tuple)?;
+            let both: exec::Row = old.iter().chain(row).cloned().collect();
+            if let Some(f) = &u.filter
+                && !is_true(&f.eval(&both)?)
+            {
+                return Ok(None);
+            }
+            let mut new = old.clone();
+            for (col, e) in &u.assignments {
+                new[*col] = e.eval(&both)?;
+            }
+            match w.update(txn, tw, tid, &old, &new)? {
+                TmResult::Ok(_) => return Ok(Some(new)),
+                // Changed since we read it: look for a conflict again.
+                TmResult::Updated { .. } | TmResult::Deleted { .. } => {}
+                TmResult::SelfModified | TmResult::Invisible => return Err(again()),
+                TmResult::BeingModified(_) => {
+                    return Err(SqlError::internal("row still being modified after waiting"));
+                }
+            }
+        }
     }
 
     /// UPDATE (with `assignments`) or DELETE of the rows `scan` finds.

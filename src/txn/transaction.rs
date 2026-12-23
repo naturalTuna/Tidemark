@@ -382,6 +382,14 @@ impl Transaction {
         }
     }
 
+    /// Forgets the change noted last if it is `entry`: the heap has undone
+    /// it, and its slot may be reused before a rollback to a savepoint.
+    pub fn forget_undo(&mut self, entry: &UndoEntry) {
+        if self.undo.last() == Some(entry) {
+            self.undo.pop();
+        }
+    }
+
     /// Whether any savepoint is open.
     pub fn has_savepoints(&self) -> bool {
         !self.savepoints.is_empty()

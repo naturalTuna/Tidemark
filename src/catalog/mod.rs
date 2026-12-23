@@ -19,7 +19,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::access::btree::key::{KeyError, encode_key};
-use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint};
+use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint, UniqueCheck};
 use crate::access::heap::TmResult;
 use crate::access::heap::{HeapError, HeapFile};
 use crate::access::tuple::{Tid, TupleDesc, TupleError, deform_tuple, form_tuple};
@@ -1437,6 +1437,52 @@ impl Catalog {
                     return Err(CatalogError::UniqueViolation(idx.name.clone()));
                 }
                 InsertOutcome::Wait(x) => txn.wait_for(x)?,
+            }
+        }
+    }
+
+    /// The live row (version and tuple) that would make `row` a duplicate
+    /// in unique index `idx`, waiting for transactions that have not
+    /// decided yet; `None` if `row` could be inserted now.
+    pub fn find_duplicate(
+        &self,
+        txn: &mut Transaction,
+        table: &RelationInfo,
+        idx: &IndexInfo,
+        tree: &BTree,
+        heap: &HeapFile,
+        row: &[Value],
+    ) -> Result<Option<(Tid, Vec<u8>)>> {
+        if idx
+            .columns
+            .iter()
+            .any(|&c| row.get(usize::from(c) - 1).is_some_and(Value::is_null))
+        {
+            return Ok(None);
+        }
+        let key = Self::index_key(table, idx, row)?;
+        let desc = table.desc();
+        let matches = |t: &[u8]| {
+            deform_tuple(&desc, t)
+                .map_err(CatalogError::from)
+                .and_then(|r| Self::index_key(table, idx, &r))
+                .map_or(true, |k| k == key)
+        };
+        loop {
+            let mut wait = None;
+            for e in tree.scan(Bound::Included(key.clone()), Bound::Included(key.clone()))? {
+                match heap.unique_match(e?.1, txn.xid(), txn.tm(), &matches)? {
+                    Some((UniqueCheck::Live, tid, t)) => return Ok(Some((tid, t))),
+                    Some((UniqueCheck::Wait(x), ..)) => {
+                        wait = Some(x);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match wait {
+                Some(x) => txn.wait_for(x)?,
+                None => return Ok(None),
             }
         }
     }

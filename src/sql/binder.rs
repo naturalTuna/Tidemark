@@ -35,6 +35,24 @@ pub struct Returning {
     pub columns: Vec<OutCol>,
 }
 
+/// ON CONFLICT: what to do with a row whose key exists.
+#[derive(Debug, Clone)]
+pub struct OnConflict {
+    /// Unique indexes in which a duplicate counts, oid and name (all of
+    /// them if the statement names none).
+    pub arbiters: Vec<(u32, String)>,
+    /// `None`: DO NOTHING.
+    pub update: Option<DoUpdate>,
+}
+
+/// DO UPDATE: expressions over the existing row followed by the row
+/// proposed for insertion (EXCLUDED).
+#[derive(Debug, Clone)]
+pub struct DoUpdate {
+    pub assignments: Vec<(usize, Expr)>,
+    pub filter: Option<Expr>,
+}
+
 impl Bound {
     /// The result columns (`None`: the statement returns no rows).
     pub fn columns(&self) -> Option<&[OutCol]> {
@@ -46,6 +64,37 @@ impl Bound {
         }
     }
 
+    /// The statement's expressions outside its plan (as
+    /// [`Bound::parts_mut`]).
+    pub fn own_exprs(&self) -> Vec<&Expr> {
+        let mut exprs = Vec::new();
+        let returning = match self {
+            Bound::Query { .. } | Bound::Explain { .. } => None,
+            Bound::Insert {
+                conflict,
+                returning,
+                ..
+            } => {
+                if let Some(u) = conflict.as_ref().and_then(|c| c.update.as_ref()) {
+                    exprs.extend(u.assignments.iter().map(|(_, e)| e));
+                    exprs.extend(&u.filter);
+                }
+                returning.as_ref()
+            }
+            Bound::Update {
+                assignments,
+                returning,
+                ..
+            } => {
+                exprs.extend(assignments.iter().map(|(_, e)| e));
+                returning.as_ref()
+            }
+            Bound::Delete { returning, .. } => returning.as_ref(),
+        };
+        exprs.extend(returning.into_iter().flat_map(|r| &r.exprs));
+        exprs
+    }
+
     /// The statement's plan and its expressions outside the plan (SET,
     /// RETURNING). `None` for EXPLAIN, whose statement is inside.
     pub fn parts_mut(&mut self) -> Option<(&mut Plan, Vec<&mut Expr>)> {
@@ -53,8 +102,17 @@ impl Bound {
         let (plan, returning) = match self {
             Bound::Query { plan, .. } => (plan, None),
             Bound::Insert {
-                source, returning, ..
-            } => (source, returning.as_mut()),
+                source,
+                conflict,
+                returning,
+                ..
+            } => {
+                if let Some(u) = conflict.as_mut().and_then(|c| c.update.as_mut()) {
+                    exprs.extend(u.assignments.iter_mut().map(|(_, e)| e));
+                    exprs.extend(&mut u.filter);
+                }
+                (source, returning.as_mut())
+            }
             Bound::Update {
                 scan,
                 assignments,
@@ -87,6 +145,7 @@ pub enum Bound {
         table: Arc<RelationInfo>,
         source: Plan,
         rules: Rules,
+        conflict: Option<OnConflict>,
         returning: Option<Returning>,
     },
     /// `scan` is a scan of `table` with the WHERE clause as its filter;
@@ -2967,7 +3026,6 @@ impl<'a> Binder<'a> {
             || !i.assignments.is_empty()
             || i.partitioned.is_some()
             || !i.after_columns.is_empty()
-            || i.on.is_some()
             || i.by_name
             || i.overriding.is_some()
         {
@@ -2992,6 +3050,11 @@ impl<'a> Binder<'a> {
             .map_or(table.name.clone(), |a| ident(&a.alias));
         let scope = Self::table_scope(&table, &label);
         self.reads_target = false;
+        let conflict = match &i.on {
+            None => None,
+            Some(ast::OnInsert::OnConflict(c)) => Some(self.bind_conflict(&table, c, &scope)?),
+            Some(_) => return Err(SqlError::unsupported(format!("statement {i}"))),
+        };
         let returning = self.bind_returning(&i.returning, &scope)?;
         if self.reads_target {
             self.require(&table, Privileges::SELECT)?;
@@ -3005,6 +3068,7 @@ impl<'a> Binder<'a> {
                 },
                 table,
                 rules,
+                conflict,
                 returning,
             });
         };
@@ -3111,6 +3175,7 @@ impl<'a> Binder<'a> {
             table,
             source,
             rules,
+            conflict,
             returning,
         })
     }
@@ -3251,26 +3316,15 @@ impl<'a> Binder<'a> {
         Ok(Some(r))
     }
 
-    fn bind_update(&mut self, u: &ast::Update) -> Result<Bound> {
-        if u.from.is_some()
-            || !u.table.joins.is_empty()
-            || u.or.is_some()
-            || !u.order_by.is_empty()
-            || u.limit.is_some()
-        {
-            return Err(SqlError::unsupported(format!("statement {u}")));
-        }
-        let ast::TableFactor::Table { name, alias, .. } = &u.table.relation else {
-            return Err(SqlError::unsupported(format!("statement {u}")));
-        };
-        let table = self.open_target(name, Privileges::UPDATE)?;
-        let label = alias
-            .as_ref()
-            .map_or(table.name.clone(), |a| ident(&a.name));
-        let scope = Self::table_scope(&table, &label);
-        self.reads_target = false;
+    /// The assignments of SET: columns of `table`, expressions over `scope`.
+    fn bind_assignments(
+        &mut self,
+        table: &RelationInfo,
+        list: &[ast::Assignment],
+        scope: &Scope,
+    ) -> Result<Vec<(usize, Expr)>> {
         let mut assignments: Vec<(usize, Expr)> = Vec::new();
-        for a in &u.assignments {
+        for a in list {
             let ast::AssignmentTarget::ColumnName(cn) = &a.target else {
                 return Err(SqlError::unsupported("multi-column assignment"));
             };
@@ -3303,7 +3357,7 @@ impl<'a> Binder<'a> {
                 assignments.push((col, e));
                 continue;
             }
-            let b = self.bind_expr(&a.value, &scope, Clause::Update)?;
+            let b = self.bind_expr(&a.value, scope, Clause::Update)?;
             let c = &table.columns[col];
             let found = b.ty.name();
             let e = coerce(b, c.ty, Coercion::Assignment).map_err(|e| {
@@ -3321,6 +3375,128 @@ impl<'a> Binder<'a> {
             })?;
             assignments.push((col, e));
         }
+        Ok(assignments)
+    }
+
+    /// ON CONFLICT of an INSERT into `table`, seen as `scope`.
+    fn bind_conflict(
+        &mut self,
+        table: &RelationInfo,
+        c: &ast::OnConflict,
+        scope: &Scope,
+    ) -> Result<OnConflict> {
+        let unique: Vec<_> = self
+            .cat
+            .indexes_of(self.txn, table.oid)?
+            .into_iter()
+            .filter(|i| i.unique)
+            .collect();
+        let arbiters: Vec<(u32, String)> = match &c.conflict_target {
+            None => unique.into_iter().map(|i| (i.oid, i.name)).collect(),
+            Some(ast::ConflictTarget::Columns {
+                predicate: Some(_), ..
+            }) => {
+                return Err(SqlError::unsupported("ON CONFLICT with a predicate"));
+            }
+            Some(ast::ConflictTarget::Columns { columns, .. }) => {
+                let mut want = Vec::new();
+                for n in columns.iter().map(ident) {
+                    let i = table.columns.iter().position(|c| c.name == n);
+                    let i = i.ok_or_else(|| {
+                        err(
+                            code::UNDEFINED_COLUMN,
+                            format!("column \"{n}\" does not exist"),
+                        )
+                    })?;
+                    want.push(i as u16 + 1);
+                }
+                want.sort_unstable();
+                want.dedup();
+                let found: Vec<(u32, String)> = unique
+                    .into_iter()
+                    .filter(|i| {
+                        let mut have = i.columns.clone();
+                        have.sort_unstable();
+                        have == want
+                    })
+                    .map(|i| (i.oid, i.name))
+                    .collect();
+                if found.is_empty() {
+                    return Err(err(
+                        code::INVALID_COLUMN_REFERENCE,
+                        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+                    ));
+                }
+                found
+            }
+            Some(ast::ConflictTarget::OnConstraint(n)) => {
+                let n = object_name(n)?;
+                let constraints = self.cat.constraints_of(self.txn, table.oid)?;
+                let Some(con) = constraints.into_iter().find(|c| c.name == n) else {
+                    return Err(err(
+                        code::UNDEFINED_OBJECT,
+                        format!(
+                            "constraint \"{n}\" for table \"{}\" does not exist",
+                            table.name
+                        ),
+                    ));
+                };
+                match con.index {
+                    Some(oid) if con.foreign.is_none() => vec![(oid, con.name)],
+                    _ => {
+                        return Err(err(
+                            code::WRONG_OBJECT_TYPE,
+                            "constraint in ON CONFLICT clause has no associated index",
+                        ));
+                    }
+                }
+            }
+        };
+        // Finding the conflicting row reads its key.
+        self.reads_target |= c.conflict_target.is_some();
+        let update = match &c.action {
+            ast::OnConflictAction::DoNothing => None,
+            ast::OnConflictAction::DoUpdate(_) if c.conflict_target.is_none() => {
+                return Err(err(
+                    code::SYNTAX_ERROR,
+                    "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                ));
+            }
+            ast::OnConflictAction::DoUpdate(u) => {
+                self.require(table, Privileges::UPDATE)?;
+                let mut both = scope.clone();
+                both.cols.extend(Self::table_scope(table, "excluded").cols);
+                Some(DoUpdate {
+                    assignments: self.bind_assignments(table, &u.assignments, &both)?,
+                    filter: match &u.selection {
+                        Some(w) => Some(self.bind_bool(w, &both, Clause::Where)?),
+                        None => None,
+                    },
+                })
+            }
+        };
+        Ok(OnConflict { arbiters, update })
+    }
+
+    fn bind_update(&mut self, u: &ast::Update) -> Result<Bound> {
+        if u.from.is_some()
+            || !u.table.joins.is_empty()
+            || u.or.is_some()
+            || !u.order_by.is_empty()
+            || u.limit.is_some()
+        {
+            return Err(SqlError::unsupported(format!("statement {u}")));
+        }
+        let ast::TableFactor::Table { name, alias, .. } = &u.table.relation else {
+            return Err(SqlError::unsupported(format!("statement {u}")));
+        };
+        let table = self.open_target(name, Privileges::UPDATE)?;
+        let label = alias
+            .as_ref()
+            .map_or(table.name.clone(), |a| ident(&a.name));
+        let scope = Self::table_scope(&table, &label);
+        self.reads_target = false;
+        let assignments = self.bind_assignments(&table, &u.assignments, &scope)?;
         let filter = match &u.selection {
             Some(w) => Some(self.bind_bool(w, &scope, Clause::Where)?),
             None => None,

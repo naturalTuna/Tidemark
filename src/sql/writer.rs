@@ -14,7 +14,7 @@ use crate::access::btree::BTree;
 use crate::access::heap::{HeapFile, TmResult};
 use crate::access::tuple::{Tid, deform_tuple, form_tuple};
 use crate::buffer::BufferPool;
-use crate::catalog::{Catalog, FkAction, IndexInfo, RelationInfo};
+use crate::catalog::{Catalog, CatalogError, FkAction, IndexInfo, RelationInfo};
 use crate::txn::Transaction;
 use crate::types::Value;
 
@@ -96,6 +96,60 @@ impl<'a> Writer<'a> {
             ri::check_reference(&self.pool, txn, &tw.table, fk, row)?;
         }
         Ok(tid)
+    }
+
+    /// Inserts `row` unless a row with the same key exists in one of the
+    /// unique indexes `arbiters` (ON CONFLICT); returns that row's version.
+    /// Other unique indexes fail as in a plain INSERT.
+    ///
+    /// Looking first avoids writing a version for every conflict. Another
+    /// transaction can still insert the key between the look and our index
+    /// entry; then our version is taken back and the search repeated
+    /// (PostgreSQL's speculative insertion). PostgreSQL also lets others
+    /// wait for just the speculative insertion; here they wait for our
+    /// transaction, as after any insertion.
+    pub fn insert_unless_conflict(
+        &mut self,
+        txn: &mut Transaction,
+        tw: &TableWriter,
+        arbiters: &[u32],
+        row: &[Value],
+    ) -> Result<Option<(Tid, Vec<u8>)>> {
+        check_row(&tw.table, &tw.rules, row)?;
+        let desc = tw.table.desc();
+        'again: loop {
+            txn.check_interrupt()?;
+            for (idx, tree) in &tw.indexes {
+                if arbiters.contains(&idx.oid)
+                    && let Some(found) = self
+                        .cat
+                        .find_duplicate(txn, &tw.table, idx, tree, &tw.heap, row)?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            let xid = txn.write_xid()?;
+            let t = form_tuple(&desc, row, xid, txn.command_id())?;
+            let tid = tw.heap.insert_for(&t, txn)?;
+            for (idx, tree) in &tw.indexes {
+                match self
+                    .cat
+                    .insert_entry(txn, &tw.table, idx, tree, &tw.heap, row, tid)
+                {
+                    Ok(()) => {}
+                    Err(CatalogError::UniqueViolation(_)) if arbiters.contains(&idx.oid) => {
+                        tw.heap.undo_insert(tid, txn)?;
+                        continue 'again;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            txn.count_insert(tw.table.oid);
+            for fk in &tw.rules.fk_out {
+                ri::check_reference(&self.pool, txn, &tw.table, fk, row)?;
+            }
+            return Ok(None);
+        }
     }
 
     /// Replaces the version at `tid` (whose values are `old`) by `new`,

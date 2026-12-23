@@ -70,10 +70,23 @@ pub fn lines(bound: &Bound, analysis: Option<&Analysis>) -> Vec<String> {
             })
         });
         out.push(format!("{head}{}", actual.unwrap_or_default()));
-        if let Bound::Update { assignments, .. } = bound {
-            let subs: Vec<&SubPlan> = assignments.iter().flat_map(|(_, e)| subplans(e)).collect();
-            init_plans(&subs, &ctx, 2, &mut out);
+        if let Bound::Insert {
+            conflict: Some(c), ..
+        } = bound
+        {
+            let what = if c.update.is_some() {
+                "UPDATE"
+            } else {
+                "NOTHING"
+            };
+            out.push(format!("  Conflict Resolution: {what}"));
+            if !c.arbiters.is_empty() {
+                let names: Vec<&str> = c.arbiters.iter().map(|a| a.1.as_str()).collect();
+                out.push(format!("  Conflict Arbiter Indexes: {}", names.join(", ")));
+            }
         }
+        let subs: Vec<&SubPlan> = bound.own_exprs().into_iter().flat_map(subplans).collect();
+        init_plans(&subs, &ctx, 2, &mut out);
         node(plan, &ctx.with(plan), 2, true, &mut out);
     }
     if let Some(a) = analysis {

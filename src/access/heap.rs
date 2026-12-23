@@ -226,6 +226,16 @@ impl HeapFile {
         Ok(tid)
     }
 
+    /// Takes back the version [`HeapFile::insert_for`] has just inserted,
+    /// before anything else changed: it was never there for anyone
+    /// (PostgreSQL's heap_abort_speculative).
+    pub fn undo_insert(&self, tid: Tid, txn: &mut Transaction) -> Result<()> {
+        let xid = txn.write_xid()?;
+        self.undo(tid.blk, xid, &[(tid.slot, UNDO_KILL)])?;
+        txn.forget_undo(&self.undo_entry(tid, UndoKind::Inserted));
+        Ok(())
+    }
+
     fn undo_entry(&self, tid: Tid, kind: UndoKind) -> UndoEntry {
         UndoEntry {
             rel: self.rel,
@@ -520,17 +530,30 @@ impl HeapFile {
         tm: &dyn TransactionManager,
         matches: &dyn Fn(&[u8]) -> bool,
     ) -> Result<crate::access::btree::UniqueCheck> {
-        use crate::access::btree::UniqueCheck;
-        for (_, t) in self.chain(tid)? {
+        Ok(self
+            .unique_match(tid, me, tm, matches)?
+            .map_or(crate::access::btree::UniqueCheck::Ignore, |(c, ..)| c))
+    }
+
+    /// As [`HeapFile::unique_check`], with the version found; `None` if
+    /// none counts (or all are pruned).
+    pub fn unique_match(
+        &self,
+        tid: Tid,
+        me: Option<Xid>,
+        tm: &dyn TransactionManager,
+        matches: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Option<(crate::access::btree::UniqueCheck, Tid, Vec<u8>)>> {
+        for (at, t) in self.chain(tid)? {
             if !matches(&t) {
                 continue;
             }
             match unique_state(&TupleHeader::decode(&t)?, me, tm)? {
-                UniqueCheck::Ignore => {}
-                other => return Ok(other),
+                crate::access::btree::UniqueCheck::Ignore => {}
+                other => return Ok(Some((other, at, t))),
             }
         }
-        Ok(UniqueCheck::Ignore) // pruned, or no version counts
+        Ok(None)
     }
 
     /// Every version of the HOT chain that starts at `tid` (through a

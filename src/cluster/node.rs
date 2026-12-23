@@ -13,7 +13,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -383,6 +383,8 @@ pub struct Promotion {
 struct BeatShared {
     stop: AtomicBool,
     promotion: Mutex<Option<Promotion>>,
+    /// The highest epoch the witness has named.
+    epoch: AtomicU64,
 }
 
 /// A standby's heartbeats to the witness. They end with the order to
@@ -435,7 +437,10 @@ impl Heartbeats {
                     let mut failing = false;
                     while !shared.stop.load(Ordering::SeqCst) {
                         match beat(&mut client, &name) {
-                            Ok(Heartbeat::Leader { .. }) => failing = false,
+                            Ok(Heartbeat::Leader { epoch, .. }) => {
+                                shared.epoch.fetch_max(epoch, Ordering::SeqCst);
+                                failing = false;
+                            }
                             Ok(Heartbeat::Promote {
                                 epoch,
                                 requested,
@@ -473,6 +478,12 @@ impl Heartbeats {
             shared,
             thread: Some(thread),
         })
+    }
+
+    /// The epoch of the present leader as far as the witness has said (0:
+    /// not yet, or nobody has led).
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.load(Ordering::SeqCst)
     }
 
     /// The order to promote, once the witness has given it.

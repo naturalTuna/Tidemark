@@ -787,7 +787,16 @@ fn announce_running(engine: &Engine, peer: &Peer) {
 fn stream_wal(shared: &Shared, id: u64, peer: &Peer, s: &mut TcpStream) -> Result<(), SendError> {
     let wal = shared.engine.wal();
     let cfg = &shared.cfg;
+    // Before any WAL: a standby that knows a newer writer takes nothing
+    // from this one.
     let epoch = shared.engine.control_data().epoch;
+    write_msg(
+        s,
+        &Msg::Keepalive {
+            flushed: wal.flushed_lsn(),
+            epoch,
+        },
+    )?;
     let mut last_send = Instant::now();
     loop {
         let stopping = shared.stop.load(Ordering::SeqCst);

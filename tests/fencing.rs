@@ -1065,6 +1065,18 @@ fn a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts() {
 /// promoted with every commit of both writers.
 #[test]
 fn a_standby_follows_the_promoted_reader_without_a_timeline_switch() {
+    standby_beside_shared_storage(false);
+}
+
+/// The same with a writer that freezes: its connection to the standby
+/// stays open and says nothing (and wal_receiver_timeout is off), but the
+/// witness names the new epoch.
+#[test]
+fn a_standby_leaves_a_frozen_writer_for_the_promoted_reader() {
+    standby_beside_shared_storage(true);
+}
+
+fn standby_beside_shared_storage(freeze: bool) {
     let cl = SharedCluster::new();
     let (ap, rp) = (SharedCluster::ports(), SharedCluster::ports());
     let (sport, srepl) = SharedCluster::ports();
@@ -1107,6 +1119,7 @@ fn a_standby_follows_the_promoted_reader_without_a_timeline_switch() {
             na.repl, nr.repl
         ),
         "wal_retrieve_retry_interval=100ms".to_owned(),
+        "wal_receiver_timeout=0".to_owned(),
     ];
     let mut s = Proc::spawn("server", &sdir, sport, &sopts);
     s.wait_log("consistent recovery state reached", 1);
@@ -1122,8 +1135,14 @@ fn a_standby_follows_the_promoted_reader_without_a_timeline_switch() {
     std::thread::sleep(common::scaled(Duration::from_millis(300)));
     ca.try_query("BEGIN").unwrap();
     insert(&mut ca, 100..150);
-    drop(ca);
-    a.kill();
+    let frozen = if freeze {
+        a.signal(libc::SIGSTOP);
+        Some((a, ca))
+    } else {
+        drop(ca);
+        a.kill();
+        None
+    };
     r.wait_log("the witness orders this reader to lead epoch 2", 1);
     r.wait_log(READY, 1);
     assert_eq!(epoch(&cl.shared), 2);
@@ -1136,6 +1155,14 @@ fn a_standby_follows_the_promoted_reader_without_a_timeline_switch() {
         &format!("WAL receiver streaming from 127.0.0.1:{}", nr.repl),
         1,
     );
+    if let Some((mut a, mut ca)) = frozen {
+        s.wait_log("is of epoch 1, but epoch 2 has begun", 1);
+        // Awake again, the old writer aborts and the standby stays where
+        // it is.
+        a.signal(libc::SIGCONT);
+        let _ = ca.try_query("COMMIT");
+        assert_eq!(a.wait_exit().signal(), Some(libc::SIGABRT));
+    }
     insert(&mut cw, 40..70);
     std::thread::sleep(common::scaled(Duration::from_millis(300)));
     let log = s.log_text();

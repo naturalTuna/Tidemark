@@ -81,6 +81,7 @@ pub struct Standby {
     fence: Arc<dyn FenceSource>,
     wal: Arc<Wal>,
     shared: Arc<Shared>,
+    replay: Arc<ReplayFlush>,
     /// Replay has reached this point (the base backup's end), so the data
     /// files are consistent from here on.
     consistent: Lsn,
@@ -327,7 +328,7 @@ impl Standby {
         let mut replayer = Replayer {
             disk,
             pool,
-            replay,
+            replay: replay.clone(),
             fence: fence.clone(),
             rd: reader(redo)?,
             max_oid,
@@ -387,6 +388,7 @@ impl Standby {
             fence,
             wal,
             shared,
+            replay,
             consistent,
             handle: Some(handle),
         })
@@ -400,6 +402,12 @@ impl Standby {
     /// End of the last record replayed.
     pub fn replayed(&self) -> Lsn {
         self.shared.progress.lock().replayed
+    }
+
+    /// The epoch of the newest writer the control file or the replayed
+    /// WAL shows (0 without fencing).
+    pub fn epoch(&self) -> u64 {
+        self.replay.control.lock().1.epoch
     }
 
     /// Whether the data files are consistent (replay passed the base
@@ -642,6 +650,43 @@ mod tests {
             s.wal().flush_all();
             at = Lsn(at.0 + c.len() as u64);
         }
+    }
+
+    /// The writer's epoch comes with the WAL, and a restartpoint keeps it.
+    #[test]
+    fn learns_the_writers_epoch_from_the_wal() {
+        let pm = Arc::new(MemBackend::default());
+        initdb(pm.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let start = |epoch| {
+            Engine::start_with(
+                pm.clone(),
+                Arc::new(SingleModeFlush::new(FENCE)),
+                cfg(),
+                32,
+                StartOptions {
+                    epoch,
+                    keep_wal: true,
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let p = start(None);
+        p.create_relation(HEAP).unwrap();
+        insert(&p, 0, 10);
+        let m = make_standby(&p);
+        drop(p);
+        let s = standby(&m);
+        assert_eq!(s.epoch(), 0);
+        let p = start(Some(3));
+        ship(&p, &s);
+        let end = p.wal().flushed_lsn();
+        assert_eq!(s.wait_replayed(end, crate::test_util::DEADLINE), end);
+        assert_eq!(s.epoch(), 3);
+        // The end-of-recovery checkpoint makes the stop a restartpoint.
+        s.stop().unwrap();
+        assert_eq!(ControlFile::read(m.as_ref()).unwrap().epoch, 3);
+        assert_eq!(standby(&m).epoch(), 3);
     }
 
     /// The standby replays what it receives, survives restarts as a

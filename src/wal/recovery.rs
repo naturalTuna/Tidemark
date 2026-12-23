@@ -727,6 +727,13 @@ pub(super) fn replay_record(
             .map_err(|_| RecoveryError::BadRecord(start))?;
         *max_oid = (*max_oid).max(u32::from_le_bytes(b));
     }
+    if let Some(epoch) = record_epoch(rec) {
+        // The newest writer this WAL knows of: what a standby follows, and
+        // what a node that goes on from this WAL counts from. Reaches the
+        // file with the next control file write.
+        let mut c = replay.control.lock();
+        c.1.epoch = c.1.epoch.max(epoch);
+    }
     apply(disk, pool, rec, start, end, fence)?;
     let dropped = crate::txn::clog::dropped_rels(rec);
     if !dropped.is_empty() {

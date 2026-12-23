@@ -14,6 +14,12 @@
 //! and reports it ([`WalReceiver::timeline_switch`]); the standby switches
 //! timelines and starts a new receiver.
 //!
+//! In ha mode a primary's keepalives carry the epoch it leads (the first
+//! one comes before any WAL). Once a newer epoch is known, from the WAL or
+//! from the witness ([`WalReceiver::saw_epoch`]), the receiver leaves a
+//! primary of an older one, also a frozen one that says nothing, and goes
+//! on to the next address.
+//!
 //! Replay is not done here: the replay loop follows the flushed position
 //! of the local WAL and reports its progress with
 //! [`WalReceiver::set_replayed`].
@@ -81,11 +87,30 @@ struct Shared {
     /// The primary's newer timeline and its history file, once received:
     /// the receiver has ended and the standby must switch (DESIGN r22).
     switch: Mutex<Option<(u32, String)>>,
+    /// The newest writer epoch known (0 without fencing).
+    newest: AtomicU64,
+    /// The address and epoch of the primary connected to, once it has
+    /// said so.
+    writer: Mutex<Option<(String, u64)>>,
     /// The current connection, to wake a blocked read at stop.
     stream: Mutex<Option<TcpStream>>,
     /// Wakes the retry pause at stop.
     pause: Mutex<()>,
     pause_cv: Condvar,
+}
+
+impl Shared {
+    /// Why the primary connected to must be left, if it is one of a past
+    /// epoch.
+    fn stale(&self) -> Option<RecvError> {
+        let newest = self.newest.load(Ordering::SeqCst);
+        match &*self.writer.lock() {
+            Some((addr, epoch)) if *epoch < newest => Some(RecvError::Other(format!(
+                "the primary at {addr} is of epoch {epoch}, but epoch {newest} has begun"
+            ))),
+            _ => None,
+        }
+    }
 }
 
 /// The running WAL receiver.
@@ -119,6 +144,18 @@ impl WalReceiver {
     /// Records the replay position, sent with the next feedback.
     pub fn set_replayed(&self, lsn: Lsn) {
         self.shared.replayed.fetch_max(lsn.0, Ordering::SeqCst);
+    }
+
+    /// A writer of `epoch` has begun: no primary of an older epoch is
+    /// followed any more. Ends the connection to one, even if it is frozen
+    /// and the receiver waits for it.
+    pub fn saw_epoch(&self, epoch: u64) {
+        if self.shared.newest.fetch_max(epoch, Ordering::SeqCst) < epoch
+            && self.shared.stale().is_some()
+            && let Some(s) = self.shared.stream.lock().as_ref()
+        {
+            let _ = s.shutdown(Shutdown::Both);
+        }
     }
 
     /// Whether the receiver is streaming from the primary now.
@@ -163,7 +200,12 @@ impl Drop for WalReceiver {
 fn run(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) {
     let mut last_error = None;
     while !shared.stop.load(Ordering::SeqCst) {
-        let r = stream(wal, cfg, shared);
+        let mut r = stream(wal, cfg, shared);
+        // The reason, when saw_epoch ended the connection.
+        if let Some(e) = shared.stale() {
+            r = Err(e);
+        }
+        *shared.writer.lock() = None;
         // The next attempt starts with the next address.
         shared.turn.fetch_add(1, Ordering::SeqCst);
         shared.connected.store(false, Ordering::SeqCst);
@@ -275,7 +317,13 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
                 wal.append_raw(start, &data)?;
                 wal.flush_all();
             }
-            Msg::Keepalive { .. } => {
+            Msg::Keepalive { epoch, .. } => {
+                // Set before `newest` is read, which saw_epoch changes
+                // before it looks here: one of the two sees the other.
+                *shared.writer.lock() = Some((primary.clone(), epoch));
+                if let Some(e) = shared.stale() {
+                    return Err(e);
+                }
                 shared.connected.store(true, Ordering::SeqCst);
             }
             Msg::History {
@@ -468,6 +516,74 @@ mod tests {
         assert_eq!(bytes(&sw, end), bytes(p.wal(), end));
         rx.stop();
         wait_until("the sender to end", || ws.status().is_empty());
+    }
+
+    /// A primary of a past epoch is left, and nothing is taken from it,
+    /// once a newer epoch is known; the next address leads to the new one.
+    #[test]
+    fn leaves_a_primary_of_a_past_epoch() {
+        let mem = Arc::new(MemBackend::default());
+        initdb(mem.clone(), Arc::new(FixedFence(FENCE)), wal_cfg()).unwrap();
+        let start = |epoch| {
+            let e = Engine::start_with(
+                mem.clone(),
+                Arc::new(SingleModeFlush::new(FENCE)),
+                wal_cfg(),
+                64,
+                StartOptions {
+                    epoch: Some(epoch),
+                    keep_wal: true,
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+            Arc::new(e)
+        };
+        let old = start(1);
+        old.create_relation(HEAP).unwrap();
+        insert(&old, 20);
+        let old_port = free_port();
+        let ws_old = senders(&old, old_port);
+        let sw = standby_wal();
+        let rx = receiver(&sw, old_port, SECRET);
+        let end = old.wal().flushed_lsn();
+        wait_until("the old primary's WAL", || sw.flushed_lsn() == end);
+        rx.saw_epoch(1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(rx.connected(), "its own epoch changes nothing");
+
+        // Another node takes over on the same WAL. The old one still
+        // answers, but is not followed.
+        rx.saw_epoch(2);
+        wait_until("the old primary to be left", || !rx.connected());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!rx.connected());
+        assert_eq!(sw.flushed_lsn(), end);
+        rx.stop();
+
+        let new = start(2);
+        insert(&new, 20);
+        let new_port = free_port();
+        let ws_new = senders(&new, new_port);
+        let rx = WalReceiver::start(
+            sw.clone(),
+            ReceiverConfig {
+                primary: format!("127.0.0.1:{old_port},127.0.0.1:{new_port}"),
+                secret: SECRET.to_vec(),
+                name: "s1".into(),
+                retry: Duration::from_millis(50),
+                timeout: Duration::from_secs(5),
+            },
+            FIRST_LSN,
+        )
+        .unwrap();
+        rx.saw_epoch(2);
+        let end = new.wal().flushed_lsn();
+        wait_until("the new primary's WAL", || sw.flushed_lsn() == end);
+        assert_eq!(bytes(&sw, end), bytes(new.wal(), end));
+        assert!(rx.connected());
+        rx.stop();
+        drop((ws_old, ws_new));
     }
 
     #[test]

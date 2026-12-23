@@ -1632,6 +1632,10 @@ fn standby(
                 }
                 let at = standby.replayed();
                 receiver.set_replayed(at);
+                // The newest writer: from its WAL, or from the witness,
+                // which knows of a failover before any WAL shows it.
+                let led = beats.as_ref().map_or(0, Heartbeats::epoch);
+                receiver.saw_epoch(standby.epoch().max(led));
                 if !consistent && standby.consistent() {
                     consistent = true;
                     log(

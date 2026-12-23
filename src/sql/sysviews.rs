@@ -40,6 +40,7 @@ pub fn view(
         "pg_stat_replication" => stat_replication(env),
         "pg_stat_ssl" => stat_ssl(env),
         "tm_wait_events" => tm_wait_events(env),
+        "tm_settings" => tm_settings(env),
         "tm_tables" => tm_tables(cat, txn)?,
         "tm_columns" => tm_columns(cat, txn)?,
         "tm_indexes" => tm_indexes(cat, txn)?,
@@ -54,7 +55,7 @@ pub fn view(
 }
 
 /// Names of the system views, which no table or index may take.
-pub const VIEW_NAMES: [&str; 11] = [
+pub const VIEW_NAMES: [&str; 12] = [
     "pg_stat_user_tables",
     "pg_stat_activity",
     "pg_stat_ssl",
@@ -66,6 +67,7 @@ pub const VIEW_NAMES: [&str; 11] = [
     "tm_constraints",
     "tm_users",
     "tm_wait_events",
+    "tm_settings",
 ];
 
 /// Whether `name` is a system view.
@@ -144,6 +146,35 @@ fn stat_ssl(env: Option<Env<'_>>) -> ViewRows {
                     Value::Null,
                 ],
             }
+        })
+        .collect();
+    ViewRows { columns, rows }
+}
+
+/// The server's settings, from tidemark.conf and `-c` (PostgreSQL's
+/// pg_settings, with fewer columns). What a session has SET is not here:
+/// SHOW tells that.
+fn tm_settings(env: Option<Env<'_>>) -> ViewRows {
+    use DataType::{Bool, Text};
+    let columns = vec![
+        ("name", Text),
+        ("setting", Text),
+        ("boot_val", Text),
+        ("context", Text),
+        ("pending_restart", Bool),
+    ];
+    let rows = env
+        .map(|e| e.settings.lock().clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            vec![
+                text(s.name),
+                text(&s.value),
+                text(&s.default),
+                text(if s.reload { "reload" } else { "restart" }),
+                Value::Bool(s.pending_restart),
+            ]
         })
         .collect();
     ViewRows { columns, rows }

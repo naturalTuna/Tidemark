@@ -35,7 +35,7 @@ use super::expr::{Expr, is_true};
 use super::params::{self, CachedPlan, ParamType, PlanCache};
 use super::plan::{OutCol, Plan};
 use super::planner;
-use super::settings::{self, Settings};
+use super::settings::{self, ServerSetting, Settings};
 use super::sysviews;
 use super::writer::Writer;
 use crate::access::btree::BTree;
@@ -69,6 +69,10 @@ pub struct Database {
     locks: Arc<LockManager>,
     /// What sessions start with, and follow unless they SET it.
     defaults: Mutex<SessionDefaults>,
+    /// The server's settings (tm_settings).
+    server_settings: Mutex<Vec<ServerSetting>>,
+    /// Asks the server for a reload (pg_reload_conf), if there is one.
+    reload: OnceLock<fn()>,
     /// Counts the changes of `defaults`.
     generation: AtomicU64,
     stats: Arc<StatsCollector>,
@@ -127,7 +131,9 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::DropIndex { .. } => "DROP INDEX",
             Utility::Vacuum { .. } => "VACUUM",
             Utility::SwitchWal { .. } => "pg_switch_wal()",
-            Utility::Sleep { .. } | Utility::SignalBackend { .. } => return None,
+            Utility::Sleep { .. } | Utility::SignalBackend { .. } | Utility::ReloadConf { .. } => {
+                return None;
+            }
             Utility::BaseBackup { .. } => "tidemark_base_backup()",
             Utility::CreateRole { .. } => "CREATE ROLE",
             Utility::AlterRole { .. } => "ALTER ROLE",
@@ -204,6 +210,8 @@ impl Database {
                 statement_timeout: opts.statement_timeout,
                 idle_in_transaction_session_timeout: opts.idle_in_transaction_session_timeout,
             }),
+            server_settings: Mutex::new(Vec::new()),
+            reload: OnceLock::new(),
             generation: AtomicU64::new(0),
             stats: Arc::new(StatsCollector::new()),
             max_connections: opts.max_connections,
@@ -397,6 +405,17 @@ impl Database {
         s.statement_timeout = d.statement_timeout;
         s.idle_in_transaction_session_timeout = d.idle_in_transaction_session_timeout;
         s
+    }
+
+    /// Shows `settings` in tm_settings.
+    pub fn set_server_settings(&self, settings: Vec<ServerSetting>) {
+        *self.server_settings.lock() = settings;
+    }
+
+    /// What pg_reload_conf() calls to ask for a reload. Only the first
+    /// call has an effect.
+    pub fn on_reload_request(&self, ask: fn()) {
+        let _ = self.reload.set(ask);
     }
 
     /// Changes the settings sessions start with (a configuration reload).
@@ -764,6 +783,7 @@ impl Session {
             },
             replication: self.db.replication.get(),
             pool: self.db.catalog.pool(),
+            settings: &self.db.server_settings,
         }
     }
 
@@ -931,7 +951,9 @@ impl Session {
             Kind::Utility(Utility::Sleep { column, .. }) => {
                 return Ok(Some(text_columns([column])));
             }
-            Kind::Utility(Utility::SignalBackend { column, .. }) => {
+            Kind::Utility(
+                Utility::SignalBackend { column, .. } | Utility::ReloadConf { column },
+            ) => {
                 return Ok(Some(vec![OutCol {
                     name: column,
                     ty: crate::types::DataType::Bool,
@@ -1376,6 +1398,15 @@ impl Session {
                 }
                 r
             }
+            (state, Kind::Utility(Utility::ReloadConf { column })) => {
+                // Not transactional, like pg_switch_wal().
+                self.state = state;
+                let r = self.reload_conf(column);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r
+            }
             (State::Block(t), Kind::Utility(Utility::BaseBackup { .. })) => {
                 self.state = State::Block(t);
                 self.fail()?;
@@ -1539,6 +1570,21 @@ impl Session {
             }
         };
         Ok(bool_result(column, done))
+    }
+
+    /// pg_reload_conf(): asks the server to read its configuration files
+    /// again, as SIGHUP does. True once asked: what came of it is in the
+    /// server log and in tm_settings.
+    fn reload_conf(&self, column: String) -> Result<QueryResult> {
+        self.require_superuser_for("pg_reload_conf")?;
+        let Some(ask) = self.db.reload.get() else {
+            return Err(SqlError::new(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "there is no server configuration to reload",
+            ));
+        };
+        ask();
+        Ok(bool_result(column, true))
     }
 
     /// tidemark_base_backup(label) (DESIGN r16).
@@ -1959,6 +2005,7 @@ impl Session {
             | Utility::SwitchWal { .. }
             | Utility::Sleep { .. }
             | Utility::SignalBackend { .. }
+            | Utility::ReloadConf { .. }
             | Utility::BaseBackup { .. }
             | Utility::Set { .. }
             | Utility::Show(_)

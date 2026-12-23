@@ -128,6 +128,10 @@ pub enum Utility {
         terminate: bool,
         column: String,
     },
+    /// `SELECT pg_reload_conf()`.
+    ReloadConf {
+        column: String,
+    },
     /// `SELECT tidemark_base_backup('label')` or `SELECT ... FROM
     /// tidemark_base_backup('label')` (DESIGN r16). `columns`: (index in
     /// [`BACKUP_COLUMNS`], output name).
@@ -1010,6 +1014,13 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
             }
             _ => Err(no_func("pg_switch_wal")),
         },
+        "pg_reload_conf" => match args {
+            Some([]) if !in_from => Ok(Some(Utility::ReloadConf {
+                column: select.unwrap_or(name),
+            })),
+            Some([]) => Err(SqlError::unsupported("pg_reload_conf() in FROM")),
+            _ => Err(no_func("pg_reload_conf")),
+        },
         "pg_sleep" => match args {
             Some([arg]) if !in_from => match number_arg(arg) {
                 Some(seconds) => Ok(Some(Utility::Sleep {
@@ -1634,6 +1645,8 @@ pub struct Env<'a> {
     pub replication: Option<&'a crate::replication::sender::SenderStatusSource>,
     /// The node's buffer pool, and through it its WAL (tm_wait_events).
     pub pool: &'a crate::buffer::BufferPool,
+    /// The server's settings (tm_settings; none without a server).
+    pub settings: &'a parking_lot::Mutex<Vec<super::settings::ServerSetting>>,
 }
 
 impl<'a> Binder<'a> {

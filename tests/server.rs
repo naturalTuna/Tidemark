@@ -1472,6 +1472,31 @@ fn reload_on_sighup() {
     );
     assert_eq!(show_value(&mut open, "statement_timeout"), "D 9s");
 
+    // The same from SQL, and what is in effect in tm_settings. Only a
+    // superuser may ask.
+    let setting = |c: &mut Client, name: &str| {
+        show(&c.query(&format!(
+            "SELECT setting, boot_val, context, pending_restart FROM tm_settings \
+             WHERE name = '{name}'"
+        )))[1]
+            .clone()
+    };
+    assert_eq!(setting(&mut open, "statement_timeout"), "D 9s|0|reload|f");
+    assert_eq!(setting(&mut open, "max_connections"), "D 100|100|restart|t");
+    std::fs::write(&conf, format!("{base}statement_timeout = 11s\n")).unwrap();
+    assert_eq!(show(&open.query("SELECT pg_reload_conf()"))[1], "D t");
+    wait("pg_reload_conf", &mut || {
+        setting(&mut open, "statement_timeout") == "D 11s|0|reload|f"
+    });
+    assert_eq!(setting(&mut open, "max_connections"), "D 100|100|restart|f");
+    assert_eq!(show_value(&mut open, "statement_timeout"), "D 11s");
+    open.query("CREATE USER alice");
+    let (mut alice, _) = Client::connect_with(addr, &[("user", "alice")], 0);
+    assert_eq!(
+        show(&alice.query("SELECT pg_reload_conf()"))[0],
+        "E 42501 permission denied for function pg_reload_conf"
+    );
+
     // TLS on; then a new certificate under the same name, for new
     // connections (the open one goes on).
     let ca = common::write_tls_files(&data);

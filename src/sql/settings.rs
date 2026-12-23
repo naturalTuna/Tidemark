@@ -19,6 +19,19 @@ pub fn version_string() -> String {
     )
 }
 
+/// One setting of the server (tm_settings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSetting {
+    pub name: &'static str,
+    /// The value in effect.
+    pub value: String,
+    pub default: String,
+    /// Whether a change takes effect at a reload (else at a restart).
+    pub reload: bool,
+    /// Changed in the configuration, waiting for a restart.
+    pub pending_restart: bool,
+}
+
 /// One session's settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {

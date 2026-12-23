@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use super::config::Config;
 use super::log::log;
+use crate::sql::settings::ServerSetting;
 
 /// The settings of `path` (none if it does not exist) and then `opts`.
 pub fn read_config(path: &Path, opts: &[String]) -> Result<Config, String> {
@@ -57,6 +58,22 @@ impl Reloader {
     /// The settings that wait for a restart.
     pub fn pending(&self) -> &[&'static str] {
         &self.pending
+    }
+
+    /// Every setting, for tm_settings.
+    pub fn rows(&self) -> Vec<ServerSetting> {
+        self.running
+            .settings()
+            .into_iter()
+            .zip(Config::default().settings())
+            .map(|(s, default)| ServerSetting {
+                pending_restart: self.pending.contains(&s.name),
+                name: s.name,
+                value: s.value,
+                default: default.value,
+                reload: s.reload,
+            })
+            .collect()
     }
 
     /// Reads the settings again and logs what changed. False, with
@@ -125,6 +142,17 @@ mod tests {
         assert!(r.reload());
         assert_eq!(r.running().port, 6000);
         assert_eq!(r.pending(), ["port"]);
+        let rows = r.rows();
+        let row = |n: &str| rows.iter().find(|s| s.name == n).unwrap().clone();
+        let port = row("port");
+        assert_eq!(
+            (port.value.as_str(), port.default.as_str()),
+            ("6000", "5432")
+        );
+        assert!(port.pending_restart && !port.reload);
+        let st = row("statement_timeout");
+        assert_eq!((st.value.as_str(), st.default.as_str()), ("5s", "0"));
+        assert!(!st.pending_restart && st.reload);
         assert_eq!(r.running().statement_timeout, Some(Duration::from_secs(5)));
         assert_eq!(r.running().lock_timeout, None);
         assert_eq!(r.running().sync_timeout, Duration::from_secs(3));

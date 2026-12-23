@@ -1903,6 +1903,17 @@ fn pg_cancel_backend_function() {
 }
 
 #[test]
+fn reload_conf_without_a_server() {
+    let db = db();
+    let mut s = db.session();
+    assert_eq!(
+        fails(&mut s, "SELECT pg_reload_conf()").code,
+        code::OBJECT_NOT_IN_PREREQUISITE_STATE
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM tm_settings"), rows(&[]));
+}
+
+#[test]
 fn now_is_the_transaction_start() {
     let db = db();
     let mut s = db.session();

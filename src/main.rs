@@ -523,6 +523,13 @@ fn session_defaults(cfg: &Config) -> SessionDefaults {
     }
 }
 
+/// Shows the server's settings in tm_settings and lets pg_reload_conf()
+/// ask for a reload.
+fn offer_reload(db: &Database, reloader: &Reloader) {
+    db.set_server_settings(reloader.rows());
+    db.on_reload_request(|| RELOAD.store(true, Ordering::SeqCst));
+}
+
 /// Serves a reload request, if there is one: reads the settings and the
 /// certificate again and passes them to the sessions, the listener, and
 /// `apply` (what else the node runs).
@@ -536,7 +543,9 @@ fn serve_reload(
     if !RELOAD.swap(false, Ordering::SeqCst) {
         return;
     }
-    if !reloader.reload() {
+    let applied = reloader.reload();
+    db.set_server_settings(reloader.rows());
+    if !applied {
         return;
     }
     let cfg = reloader.running();
@@ -936,6 +945,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         },
     )
     .map_err(|e| format!("reader: {e}"))?;
+    offer_reload(&db, &reloader);
     let tls = load_tls(dir, &cfg)?;
     let server = Server::bind(db.clone(), cfg, access)
         .map_err(|e| e.to_string())?
@@ -1435,6 +1445,7 @@ fn primary(
     }
     let tls = load_tls(dir, &cfg)?;
     let mut reloader = Reloader::new(origin.config, origin.opts, cfg.clone());
+    offer_reload(&db, &reloader);
     let server = Server::bind(db.clone(), cfg, access)
         .map_err(|e| e.to_string())?
         .with_tls(tls);

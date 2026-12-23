@@ -21,6 +21,9 @@ Type=notify
 User=tidemark
 Group=tidemark
 ExecStart=@BINDIR@/tidemark server -D /var/lib/tidemark/data
+# SIGHUP: read tidemark.conf and the TLS files again (settings that need a
+# restart are logged and wait for one).
+ExecReload=/bin/kill -HUP $MAINPID
 # SIGTERM: sessions get 57P01, a checkpoint is written, the process exits.
 KillSignal=SIGTERM
 KillMode=mixed

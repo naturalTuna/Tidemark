@@ -54,6 +54,8 @@ const CHECKPOINTER_POLL: Duration = Duration::from_millis(50);
 #[derive(Debug, Default)]
 struct StopSignal {
     stop: AtomicBool,
+    /// Read by the threads on every round.
+    cfg: Mutex<BackgroundConfig>,
     lock: Mutex<()>,
     cv: Condvar,
 }
@@ -79,23 +81,35 @@ pub struct Background {
 impl Background {
     /// Starts the checkpointer and the background writer.
     pub fn start(engine: &Arc<Engine>, cfg: BackgroundConfig) -> std::io::Result<Self> {
-        let signal = Arc::new(StopSignal::default());
+        let signal = Arc::new(StopSignal {
+            cfg: Mutex::new(cfg),
+            ..StopSignal::default()
+        });
         let ckpt = {
             let (engine, signal) = (engine.clone(), signal.clone());
             std::thread::Builder::new()
                 .name("checkpointer".into())
-                .spawn(move || checkpointer(&engine, &signal, cfg))?
+                .spawn(move || checkpointer(&engine, &signal))?
         };
         let bgw = {
             let (engine, signal) = (engine.clone(), signal.clone());
             std::thread::Builder::new()
                 .name("bgwriter".into())
-                .spawn(move || bgwriter(&engine, &signal, cfg))?
+                .spawn(move || bgwriter(&engine, &signal))?
         };
         Ok(Self {
             signal,
             handles: vec![ckpt, bgw],
         })
+    }
+
+    /// Changes the settings of the running threads.
+    pub fn configure(&self, cfg: BackgroundConfig) {
+        *self.signal.cfg.lock() = cfg;
+        // Ends a sleep under a longer bgwriter_delay; an early round does
+        // no harm.
+        let _g = self.signal.lock.lock();
+        self.signal.cv.notify_all();
     }
 
     /// Wakes the threads, asks them to finish, and waits for them.
@@ -111,10 +125,11 @@ impl Background {
     }
 }
 
-fn checkpointer(engine: &Engine, signal: &StopSignal, cfg: BackgroundConfig) {
+fn checkpointer(engine: &Engine, signal: &StopSignal) {
     let mut last = Instant::now();
     let mut last_running = Instant::now();
     while !signal.sleep(CHECKPOINTER_POLL) {
+        let cfg = *signal.cfg.lock();
         let wal = engine.wal();
         let since_redo = wal.insert_lsn().0.saturating_sub(wal.redo_ptr().0);
         if last.elapsed() < cfg.checkpoint_timeout
@@ -143,9 +158,14 @@ fn checkpointer(engine: &Engine, signal: &StopSignal, cfg: BackgroundConfig) {
     }
 }
 
-fn bgwriter(engine: &Engine, signal: &StopSignal, cfg: BackgroundConfig) {
-    while !signal.sleep(cfg.bgwriter_delay) {
-        if let Err(e) = engine.pool().bgwriter_pass(cfg.bgwriter_max_pages) {
+fn bgwriter(engine: &Engine, signal: &StopSignal) {
+    loop {
+        let delay = signal.cfg.lock().bgwriter_delay;
+        if signal.sleep(delay) {
+            return;
+        }
+        let max_pages = signal.cfg.lock().bgwriter_max_pages;
+        if let Err(e) = engine.pool().bgwriter_pass(max_pages) {
             eprintln!("background writer failed: {e}");
         }
     }
@@ -207,6 +227,26 @@ mod tests {
             },
         )
         .unwrap();
+        wait_for(|| e.control_data().redo > redo);
+        bg.stop();
+    }
+
+    #[test]
+    fn new_settings_reach_the_running_threads() {
+        let e = engine();
+        let redo = e.control_data().redo;
+        let cfg = BackgroundConfig {
+            checkpoint_timeout: Duration::from_secs(3600),
+            bgwriter_delay: Duration::from_secs(3600),
+            ..BackgroundConfig::default()
+        };
+        let bg = Background::start(&e, cfg).unwrap();
+        std::thread::sleep(CHECKPOINTER_POLL * 3);
+        assert_eq!(e.control_data().redo, redo, "no trigger yet");
+        bg.configure(BackgroundConfig {
+            checkpoint_timeout: Duration::from_millis(20),
+            ..cfg
+        });
         wait_for(|| e.control_data().redo > redo);
         bg.stop();
     }

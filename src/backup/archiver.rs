@@ -35,6 +35,8 @@ const POLL: Duration = Duration::from_millis(500);
 #[derive(Debug, Default)]
 struct Signal {
     stop: AtomicBool,
+    /// archive_timeout, read on every pass.
+    timeout: Mutex<Duration>,
     lock: Mutex<()>,
     cv: Condvar,
 }
@@ -53,17 +55,25 @@ impl Archiver {
     /// long; zero disables it. The engine must have been started with
     /// `keep_wal` so that nothing was removed before the first pass.
     pub fn start(engine: &Arc<Engine>, archive: ArchiveDir, timeout: Duration) -> io::Result<Self> {
-        let signal = Arc::new(Signal::default());
+        let signal = Arc::new(Signal {
+            timeout: Mutex::new(timeout),
+            ..Signal::default()
+        });
         let handle = {
             let (engine, signal) = (engine.clone(), signal.clone());
             std::thread::Builder::new()
                 .name("archiver".into())
-                .spawn(move || run(&engine, &archive, &signal, timeout))?
+                .spawn(move || run(&engine, &archive, &signal))?
         };
         Ok(Self {
             signal,
             handle: Some(handle),
         })
+    }
+
+    /// Changes archive_timeout (from the next pass on).
+    pub fn set_timeout(&self, timeout: Duration) {
+        *self.signal.timeout.lock() = timeout;
     }
 
     /// Switches to a new segment so the last records are archived, does a
@@ -90,7 +100,7 @@ impl Drop for Archiver {
     }
 }
 
-fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration) {
+fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal) {
     let mut since = Instant::now();
     let mut done = 0;
     let mut histories_done = false;
@@ -106,6 +116,7 @@ fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration
         let wal = engine.wal();
         let seg = wal.config().segment_size;
         let pending = !wal.insert_lsn().0.is_multiple_of(seg);
+        let timeout = *signal.timeout.lock();
         let due = stopping || (!timeout.is_zero() && since.elapsed() >= timeout);
         if pending
             && due

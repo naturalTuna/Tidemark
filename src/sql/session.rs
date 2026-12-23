@@ -10,9 +10,11 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use sqlparser::ast;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
@@ -65,9 +67,10 @@ use crate::wal::recovery::FIRST_OID;
 pub struct Database {
     catalog: Catalog,
     locks: Arc<LockManager>,
-    policy: WaitPolicy,
-    statement_timeout: Option<Duration>,
-    idle_in_transaction_session_timeout: Option<Duration>,
+    /// What sessions start with, and follow unless they SET it.
+    defaults: Mutex<SessionDefaults>,
+    /// Counts the changes of `defaults`.
+    generation: AtomicU64,
     stats: Arc<StatsCollector>,
     max_connections: usize,
     activity: Activity,
@@ -133,6 +136,14 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
     })
 }
 
+/// The session settings the server's configuration gives.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionDefaults {
+    pub policy: WaitPolicy,
+    pub statement_timeout: Option<Duration>,
+    pub idle_in_transaction_session_timeout: Option<Duration>,
+}
+
 /// Settings of a database instance.
 #[derive(Debug, Clone)]
 pub struct DbOptions {
@@ -188,9 +199,12 @@ impl Database {
             catalog,
             reader,
             locks: Arc::new(LockManager::with_key_limit(opts.max_key_locks)),
-            policy: opts.policy,
-            statement_timeout: opts.statement_timeout,
-            idle_in_transaction_session_timeout: opts.idle_in_transaction_session_timeout,
+            defaults: Mutex::new(SessionDefaults {
+                policy: opts.policy,
+                statement_timeout: opts.statement_timeout,
+                idle_in_transaction_session_timeout: opts.idle_in_transaction_session_timeout,
+            }),
+            generation: AtomicU64::new(0),
             stats: Arc::new(StatsCollector::new()),
             max_connections: opts.max_connections,
             activity: Activity::default(),
@@ -252,10 +266,10 @@ impl Database {
         let policy = if auto {
             WaitPolicy {
                 lock_timeout: Some(Duration::ZERO),
-                ..self.policy
+                ..self.defaults.lock().policy
             }
         } else {
-            self.policy
+            self.defaults.lock().policy
         };
         let pool = self.engine()?.pool().clone();
         let tm = self.catalog.txn_manager().clone();
@@ -300,7 +314,8 @@ impl Database {
 
     /// The user `name` as of now (connection authentication).
     pub fn lookup_user(&self, name: &str) -> Result<Option<UserInfo>> {
-        let mut t = self.begin(Isolation::ReadCommitted, self.policy);
+        let policy = self.defaults.lock().policy;
+        let mut t = self.begin(Isolation::ReadCommitted, policy);
         t.statement_snapshot();
         let r = self.catalog.lookup_user(&mut t, name);
         t.abort()?;
@@ -316,6 +331,8 @@ impl Database {
         Session {
             db: self.clone(),
             state: State::Idle,
+            // Read before the settings: a change in between is seen again.
+            generation: self.generation.load(Ordering::SeqCst),
             settings: self.default_settings(),
             user: "tidemark".to_owned(),
             database: "tidemark".to_owned(),
@@ -375,10 +392,19 @@ impl Database {
 
     /// Settings a new session starts with.
     pub fn default_settings(&self) -> Settings {
-        let mut s = Settings::new(self.policy.lock_timeout, self.policy.deadlock_timeout);
-        s.statement_timeout = self.statement_timeout;
-        s.idle_in_transaction_session_timeout = self.idle_in_transaction_session_timeout;
+        let d = *self.defaults.lock();
+        let mut s = Settings::new(d.policy.lock_timeout, d.policy.deadlock_timeout);
+        s.statement_timeout = d.statement_timeout;
+        s.idle_in_transaction_session_timeout = d.idle_in_transaction_session_timeout;
         s
+    }
+
+    /// Changes the settings sessions start with (a configuration reload).
+    /// Open sessions follow at their next statement, except for what they
+    /// have SET; an open transaction keeps its lock_timeout.
+    pub fn set_defaults(&self, d: SessionDefaults) {
+        *self.defaults.lock() = d;
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn begin(&self, isolation: Isolation, policy: WaitPolicy) -> Transaction {
@@ -492,6 +518,8 @@ pub struct Session {
     db: Arc<Database>,
     state: State,
     settings: Settings,
+    /// The database's `generation` that `settings` follows.
+    generation: u64,
     user: String,
     database: String,
     /// The session's number (pg_stat_activity.pid, BackendKeyData).
@@ -677,7 +705,12 @@ impl Session {
     }
 
     /// Marks the session active running `query` (pg_stat_activity).
-    pub fn begin_statement(&self, query: &str) {
+    pub fn begin_statement(&mut self, query: &str) {
+        let generation = self.db.generation.load(Ordering::SeqCst);
+        if generation != self.generation {
+            self.generation = generation;
+            self.settings.adopt(&self.db.default_settings());
+        }
         // From here to end_statement a cancel request applies.
         self.interrupt.begin();
         let in_block = self.status() != 'I';

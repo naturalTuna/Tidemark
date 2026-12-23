@@ -100,6 +100,12 @@ impl Cidr {
     }
 }
 
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 /// `::ffff:a.b.c.d` as `a.b.c.d`.
 pub fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
@@ -211,6 +217,13 @@ impl TlsVersion {
             _ => None,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tls12 => "TLSv1.2",
+            Self::Tls13 => "TLSv1.3",
+        }
+    }
 }
 
 impl Default for Config {
@@ -251,6 +264,184 @@ impl Default for Config {
             ssl_key_file: "server.key".to_owned(),
             ssl_min_protocol_version: TlsVersion::Tls12,
         }
+    }
+}
+
+/// One setting as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    pub name: &'static str,
+    /// In the form the settings file takes.
+    pub value: String,
+    /// Whether a change takes effect at a reload; otherwise it needs a
+    /// restart.
+    pub reload: bool,
+}
+
+fn on_off(b: bool) -> String {
+    if b { "on" } else { "off" }.to_owned()
+}
+
+/// A time with the largest unit that divides it (zero: `0`).
+fn show_time(d: Duration) -> String {
+    match d {
+        Duration::ZERO => "0".to_owned(),
+        d if d.subsec_nanos() % 1_000_000 != 0 => format!("{}us", d.as_micros()),
+        d => crate::sql::settings::format_ms(Some(d)),
+    }
+}
+
+fn show_limit(d: Option<Duration>) -> String {
+    show_time(d.unwrap_or_default())
+}
+
+/// A size with the largest unit that divides it (zero: `0`).
+fn show_bytes(n: u64) -> String {
+    if n == 0 {
+        return "0".to_owned();
+    }
+    for (unit, size) in [
+        ("TB", 1 << 40),
+        ("GB", 1 << 30),
+        ("MB", 1 << 20),
+        ("kB", 1 << 10),
+    ] {
+        if n.is_multiple_of(size) {
+            return format!("{}{unit}", n / size);
+        }
+    }
+    format!("{n}B")
+}
+
+impl Config {
+    /// Every setting, by name, always in the same order. The ones marked
+    /// `reload` are those [`Config::reload_from`] takes over.
+    pub fn settings(&self) -> Vec<Setting> {
+        let (live, fixed) = (true, false);
+        let opt = |s: &Option<String>| s.clone().unwrap_or_default();
+        let bg = &self.background;
+        let av = &self.autovacuum_config;
+        let standbys: Vec<String> = self.allowed_standbys.iter().map(Cidr::to_string).collect();
+        [
+            ("allowed_standbys", standbys.join(", "), fixed),
+            ("archive_dir", opt(&self.archive_dir), fixed),
+            ("archive_mode", on_off(self.archive_mode), fixed),
+            ("archive_timeout", show_time(self.archive_timeout), live),
+            ("autovacuum", on_off(self.autovacuum), live),
+            ("autovacuum_naptime", show_time(av.naptime), live),
+            (
+                "autovacuum_vacuum_scale_factor",
+                av.scale_factor.to_string(),
+                live,
+            ),
+            (
+                "autovacuum_vacuum_threshold",
+                av.threshold.to_string(),
+                live,
+            ),
+            ("backup_directory", opt(&self.backup_directory), fixed),
+            ("bgwriter_delay", show_time(bg.bgwriter_delay), live),
+            (
+                "bgwriter_lru_maxpages",
+                bg.bgwriter_max_pages.to_string(),
+                live,
+            ),
+            ("checkpoint_timeout", show_time(bg.checkpoint_timeout), live),
+            ("cluster_name", opt(&self.cluster_name), fixed),
+            ("deadlock_timeout", show_time(self.deadlock_timeout), live),
+            (
+                "idle_in_transaction_session_timeout",
+                show_limit(self.idle_in_transaction_session_timeout),
+                live,
+            ),
+            ("listen_addresses", self.listen_addresses.join(", "), fixed),
+            ("lock_timeout", show_limit(self.lock_timeout), live),
+            ("max_connections", self.max_connections.to_string(), fixed),
+            ("max_key_locks", self.max_key_locks.to_string(), fixed),
+            ("max_wal_senders", self.max_wal_senders.to_string(), fixed),
+            ("max_wal_size", show_bytes(bg.checkpoint_wal_bytes), live),
+            ("port", self.port.to_string(), fixed),
+            ("primary_address", opt(&self.primary_address), fixed),
+            (
+                "reader_flush_timeout",
+                show_time(self.reader_flush_timeout),
+                live,
+            ),
+            ("reader_max_lag", show_bytes(self.reader_max_lag), live),
+            (
+                "replication_mode",
+                self.replication_mode.as_str().to_owned(),
+                fixed,
+            ),
+            ("replication_port", self.replication_port.to_string(), fixed),
+            (
+                "replication_secret_file",
+                opt(&self.replication_secret_file),
+                fixed,
+            ),
+            (
+                "shared_buffers",
+                show_bytes((self.shared_buffers * PAGE_SIZE) as u64),
+                fixed,
+            ),
+            ("ssl", on_off(self.ssl), live),
+            ("ssl_cert_file", self.ssl_cert_file.clone(), live),
+            ("ssl_key_file", self.ssl_key_file.clone(), live),
+            (
+                "ssl_min_protocol_version",
+                self.ssl_min_protocol_version.as_str().to_owned(),
+                live,
+            ),
+            (
+                "statement_timeout",
+                show_limit(self.statement_timeout),
+                live,
+            ),
+            ("sync_timeout", show_time(self.sync_timeout), live),
+            (
+                "wal_receiver_timeout",
+                show_time(self.wal_receiver_timeout),
+                fixed,
+            ),
+            (
+                "wal_retrieve_retry_interval",
+                show_time(self.wal_retrieve_retry_interval),
+                fixed,
+            ),
+            (
+                "wal_sender_timeout",
+                show_time(self.wal_sender_timeout),
+                fixed,
+            ),
+            ("witness_address", opt(&self.witness_address), fixed),
+        ]
+        .into_iter()
+        .map(|(name, value, reload)| Setting {
+            name,
+            value,
+            reload,
+        })
+        .collect()
+    }
+
+    /// Takes over from `new` the settings that can change while the
+    /// server runs.
+    pub fn reload_from(&mut self, new: &Config) {
+        self.archive_timeout = new.archive_timeout;
+        self.autovacuum = new.autovacuum;
+        self.autovacuum_config = new.autovacuum_config;
+        self.background = new.background;
+        self.deadlock_timeout = new.deadlock_timeout;
+        self.idle_in_transaction_session_timeout = new.idle_in_transaction_session_timeout;
+        self.lock_timeout = new.lock_timeout;
+        self.reader_flush_timeout = new.reader_flush_timeout;
+        self.reader_max_lag = new.reader_max_lag;
+        self.ssl = new.ssl;
+        self.ssl_cert_file = new.ssl_cert_file.clone();
+        self.ssl_key_file = new.ssl_key_file.clone();
+        self.ssl_min_protocol_version = new.ssl_min_protocol_version;
+        self.statement_timeout = new.statement_timeout;
+        self.sync_timeout = new.sync_timeout;
     }
 }
 
@@ -652,6 +843,81 @@ mod tests {
         c.apply_file(DEFAULT_FILE).unwrap();
         assert_eq!(c.shared_buffers, 16384);
         assert_eq!(c.listen_addresses, ["localhost"]);
+    }
+
+    /// Every setting shows a value that sets it to what it was, and
+    /// reload_from takes over exactly those marked `reload`.
+    #[test]
+    fn settings_round_trip_and_reload() {
+        let mut other = Config::default();
+        for (n, v) in [
+            ("allowed_standbys", "10.0.0.0/8, ::1"),
+            ("archive_dir", "/a"),
+            ("archive_mode", "on"),
+            ("archive_timeout", "90s"),
+            ("autovacuum", "off"),
+            ("autovacuum_naptime", "2min"),
+            ("autovacuum_vacuum_scale_factor", "0.05"),
+            ("autovacuum_vacuum_threshold", "7"),
+            ("backup_directory", "b"),
+            ("bgwriter_delay", "1500us"),
+            ("bgwriter_lru_maxpages", "3"),
+            ("checkpoint_timeout", "1h"),
+            ("cluster_name", "n1"),
+            ("deadlock_timeout", "2s"),
+            ("idle_in_transaction_session_timeout", "10min"),
+            ("listen_addresses", "*, ::1"),
+            ("lock_timeout", "1500ms"),
+            ("max_connections", "11"),
+            ("max_key_locks", "12"),
+            ("max_wal_senders", "2"),
+            ("max_wal_size", "1GB"),
+            ("port", "1"),
+            ("primary_address", "h:1,[::1]:2"),
+            ("reader_flush_timeout", "1s"),
+            ("reader_max_lag", "3MB"),
+            ("replication_mode", "async"),
+            ("replication_port", "2"),
+            ("replication_secret_file", "s"),
+            ("shared_buffers", "9MB"),
+            ("ssl", "on"),
+            ("ssl_cert_file", "c"),
+            ("ssl_key_file", "k"),
+            ("ssl_min_protocol_version", "TLSv1.3"),
+            ("statement_timeout", "1d"),
+            ("sync_timeout", "1s"),
+            ("wal_receiver_timeout", "1s"),
+            ("wal_retrieve_retry_interval", "1s"),
+            ("wal_sender_timeout", "0"),
+            ("witness_address", "w:1"),
+        ] {
+            other.set(n, v).unwrap();
+        }
+        let defaults = Config::default().settings();
+        let changed = other.settings();
+        for (d, c) in defaults.iter().zip(&changed) {
+            assert_ne!(d.value, c.value, "{}: not covered above", d.name);
+        }
+        for shown in [&defaults, &changed] {
+            let mut c = Config::default();
+            for s in shown {
+                c.set(s.name, &s.value).unwrap();
+            }
+            assert_eq!(&c.settings(), shown);
+        }
+        // The default file's settings are all listed.
+        for line in DEFAULT_FILE.lines() {
+            let name = line.trim_start_matches('#').split(" = ").next().unwrap();
+            if line.contains(" = ") && !line.starts_with("# ") {
+                assert!(defaults.iter().any(|s| s.name == name), "{name}");
+            }
+        }
+        let mut c = Config::default();
+        c.reload_from(&other);
+        for ((now, d), new) in c.settings().iter().zip(&defaults).zip(&changed) {
+            let want = if now.reload { new } else { d };
+            assert_eq!(now.value, want.value, "{}", now.name);
+        }
     }
 
     #[test]

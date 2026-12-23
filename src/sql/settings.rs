@@ -2,6 +2,7 @@
 //! PostgreSQL parameters. Settings take effect immediately and are not
 //! undone by ROLLBACK (unlike PostgreSQL).
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::error::{Result, SqlError, code};
@@ -35,6 +36,9 @@ pub struct Settings {
     pub search_path: String,
     /// The second half of DateStyle (MDY, DMY, YMD); output is always ISO.
     pub date_order: String,
+    /// Parameters this session has SET: a reload of the server's settings
+    /// does not change them.
+    explicit: BTreeSet<&'static str>,
 }
 
 impl Settings {
@@ -49,6 +53,27 @@ impl Settings {
             extra_float_digits: 1,
             search_path: "\"$user\", public".to_owned(),
             date_order: "MDY".to_owned(),
+            explicit: BTreeSet::new(),
+        }
+    }
+
+    /// Takes the server's new defaults for what the session has not SET.
+    pub fn adopt(&mut self, defaults: &Settings) {
+        let own = |n: &str| self.explicit.contains(n);
+        let (lock, statement, idle) = (
+            own("lock_timeout"),
+            own("statement_timeout"),
+            own("idle_in_transaction_session_timeout"),
+        );
+        self.deadlock_timeout = defaults.deadlock_timeout;
+        if !lock {
+            self.lock_timeout = defaults.lock_timeout;
+        }
+        if !statement {
+            self.statement_timeout = defaults.statement_timeout;
+        }
+        if !idle {
+            self.idle_in_transaction_session_timeout = defaults.idle_in_transaction_session_timeout;
         }
     }
 }
@@ -169,6 +194,20 @@ impl Settings {
     /// SET `name` = `value` (`None`: DEFAULT / RESET to `defaults`).
     /// Returns the parameter's canonical name.
     pub fn set(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        defaults: &Settings,
+    ) -> Result<&'static str> {
+        let name = self.apply(name, value, defaults)?;
+        match value {
+            Some(_) => self.explicit.insert(name),
+            None => self.explicit.remove(name),
+        };
+        Ok(name)
+    }
+
+    fn apply(
         &mut self,
         name: &str,
         value: Option<&str>,
@@ -339,6 +378,28 @@ mod tests {
         s.set("statement_timeout", Some("0"), &d).unwrap();
         assert_eq!(s.statement_timeout, None);
         assert_eq!(format_ms(Some(Duration::from_secs(1))), "1s");
+    }
+
+    #[test]
+    fn new_defaults_leave_what_the_session_set() {
+        let secs = |n| Some(Duration::from_secs(n));
+        let mut d = Settings::new(None, Duration::from_secs(1));
+        let mut s = d.clone();
+        // SET to the default's own value counts as set.
+        s.set("lock_timeout", Some("0"), &d).unwrap();
+        s.set("statement_timeout", Some("5s"), &d).unwrap();
+        s.set("statement_timeout", None, &d).unwrap();
+        d.lock_timeout = secs(7);
+        d.statement_timeout = secs(8);
+        d.idle_in_transaction_session_timeout = secs(9);
+        d.deadlock_timeout = Duration::from_secs(2);
+        s.adopt(&d);
+        assert_eq!(s.lock_timeout, None);
+        assert_eq!(s.statement_timeout, secs(8));
+        assert_eq!(s.idle_in_transaction_session_timeout, secs(9));
+        assert_eq!(s.deadlock_timeout, Duration::from_secs(2));
+        s.set("lock_timeout", None, &d).unwrap();
+        assert_eq!(s, d, "RESET follows the server again");
     }
 
     #[test]

@@ -1377,3 +1377,129 @@ fn scram_channel_binding() {
     let (_, m) = scram_connect(srv.addr, "carol", "secret");
     assert_eq!(show(&m)[0], "Authentication(Ok)");
 }
+
+/// SIGHUP on the `tidemark` binary: settings that can change do, also in
+/// open sessions that have not SET them; one that needs a restart waits;
+/// a file with an error changes nothing; TLS is turned on and its
+/// certificate replaced without a restart.
+#[test]
+fn reload_on_sighup() {
+    use std::process::{Child, Command};
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let bin = env!("CARGO_BIN_EXE_tidemark");
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = dir.path().join("data");
+    let init = Command::new(bin)
+        .args(["initdb", "-U", "tester", "-D"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let port = common::free_port();
+    let conf = data.join("tidemark.conf");
+    let base = format!("port = {port}\nlisten_addresses = '127.0.0.1'\n");
+    std::fs::write(&conf, &base).unwrap();
+    let log = dir.path().join("log");
+    let mut child = Reap(
+        Command::new(bin)
+            .args(["server", "-D"])
+            .arg(&data)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let log_text = || std::fs::read_to_string(&log).unwrap();
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < common::DEADLINE, "{what}: {}", log_text());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    wait("start", &mut || TcpStream::connect(addr).is_ok());
+    let pid = child.0.id().to_string();
+    // Rewrites the file, sends SIGHUP, and waits for `logged`.
+    let reload = |text: &str, logged: &str| {
+        std::fs::write(&conf, format!("{base}{text}")).unwrap();
+        let before = log_text().matches(logged).count();
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        wait(logged, &mut || log_text().matches(logged).count() > before);
+    };
+    let show_value =
+        |c: &mut Client, name: &str| show(&c.query(&format!("SHOW {name}")))[1].clone();
+
+    let mut open = Client::connect(addr);
+    let mut own = Client::connect(addr);
+    own.query("SET statement_timeout = '7s'");
+    reload(
+        "statement_timeout = 9s\nautovacuum = off\nmax_connections = 50\n",
+        "parameter \"statement_timeout\" changed to \"9s\"",
+    );
+    wait("open session", &mut || {
+        show_value(&mut open, "statement_timeout") == "D 9s"
+    });
+    assert_eq!(show_value(&mut own, "statement_timeout"), "D 7s");
+    own.query("RESET statement_timeout");
+    assert_eq!(show_value(&mut own, "statement_timeout"), "D 9s");
+    assert_eq!(show_value(&mut open, "max_connections"), "D 100");
+    let text = log_text();
+    assert!(
+        text.contains("parameter \"autovacuum\" changed to \"off\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("parameter \"max_connections\" cannot be changed without restarting"),
+        "{text}"
+    );
+
+    // An error anywhere: nothing changes, and the server goes on.
+    reload(
+        "statement_timeout = 1s\nbogus = 1\n",
+        "no changes were applied",
+    );
+    assert_eq!(show_value(&mut open, "statement_timeout"), "D 9s");
+
+    // TLS on; then a new certificate under the same name, for new
+    // connections (the open one goes on).
+    let ca = common::write_tls_files(&data);
+    reload("ssl = on\n", "parameter \"ssl\" changed to \"on\"");
+    let mut tls = None;
+    wait("tls", &mut || {
+        tls = Client::tls(addr, common::tls_client_config(&ca, &[])).ok();
+        tls.is_some()
+    });
+    let mut tls = tls.unwrap();
+    assert_eq!(tester_startup(&mut tls).last().unwrap(), "Z I");
+    let ca = common::write_tls_files(&data);
+    reload("ssl = on\n", "reloading configuration files");
+    wait("new certificate", &mut || {
+        Client::tls(addr, common::tls_client_config(&ca, &[])).is_ok()
+    });
+    assert_eq!(show(&tls.query("SELECT 1"))[1], "D 1");
+    // A broken certificate keeps the last good one.
+    std::fs::write(data.join("server.crt"), "junk").unwrap();
+    reload("ssl = on\n", "TLS configuration was not reloaded");
+    assert!(Client::tls(addr, common::tls_client_config(&ca, &[])).is_ok());
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(child.0.wait().unwrap().success(), "{}", log_text());
+}

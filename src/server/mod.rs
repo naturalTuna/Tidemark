@@ -12,6 +12,7 @@ pub mod conn;
 pub mod log;
 pub mod notify;
 pub mod pidfile;
+pub mod reload;
 pub mod tls;
 
 use std::collections::HashMap;
@@ -58,7 +59,7 @@ pub struct Server {
     shared: Arc<Shared>,
     listeners: Vec<TcpListener>,
     /// TLS for clients that ask for it (`None`: SSLRequest gets 'N').
-    tls: Option<Arc<tls::TlsServer>>,
+    tls: Mutex<Option<Arc<tls::TlsServer>>>,
 }
 
 impl Server {
@@ -123,14 +124,20 @@ impl Server {
                 next_id: AtomicU64::new(1),
             }),
             listeners,
-            tls: None,
+            tls: Mutex::new(None),
         })
     }
 
     /// Accepts TLS with `tls` (from [`tls::load`]; `None`: plaintext only).
-    pub fn with_tls(mut self, tls: Option<Arc<tls::TlsServer>>) -> Self {
-        self.tls = tls;
+    pub fn with_tls(self, tls: Option<Arc<tls::TlsServer>>) -> Self {
+        self.set_tls(tls);
         self
+    }
+
+    /// Changes how the connections from now on do TLS (a renewed
+    /// certificate); open ones go on as they are.
+    pub fn set_tls(&self, tls: Option<Arc<tls::TlsServer>>) {
+        *self.tls.lock() = tls;
     }
 
     /// The bound addresses.
@@ -144,10 +151,20 @@ impl Server {
     /// Accepts connections until `stop` is set, then stops every
     /// connection (FATAL 57P01) and waits for them up to a few seconds.
     pub fn run(&self, stop: &AtomicBool) -> io::Result<()> {
+        self.run_with(stop, || {})
+    }
+
+    /// As [`Server::run`], calling `tick` between accepts, every 50ms or
+    /// more often (for reload requests). It should not take long: clients
+    /// that connect meanwhile wait.
+    pub fn run_with(&self, stop: &AtomicBool, mut tick: impl FnMut()) -> io::Result<()> {
         for a in self.local_addrs() {
             log("LOG", None, &format!("listening on {a}"));
         }
-        if self.tls.is_none() && self.db.is_some() && self.shared.access.rules().has_ssl_only() {
+        if self.tls.lock().is_none()
+            && self.db.is_some()
+            && self.shared.access.rules().has_ssl_only()
+        {
             log(
                 "WARNING",
                 None,
@@ -155,6 +172,7 @@ impl Server {
             );
         }
         while !stop.load(Ordering::SeqCst) {
+            tick();
             let mut accepted = false;
             for l in &self.listeners {
                 match l.accept() {
@@ -181,7 +199,11 @@ impl Server {
         stream.set_nodelay(true)?;
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         self.shared.conns.lock().insert(id, stream.try_clone()?);
-        let (db, shared, tls) = (self.db.clone(), self.shared.clone(), self.tls.clone());
+        let (db, shared, tls) = (
+            self.db.clone(),
+            self.shared.clone(),
+            self.tls.lock().clone(),
+        );
         let r = std::thread::Builder::new()
             .name(format!("conn-{id}"))
             .spawn(move || {

@@ -61,8 +61,9 @@ use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
 use tidemark::server::notify;
 use tidemark::server::pidfile::{self, DataDirLock};
+use tidemark::server::reload::{Reloader, read_config};
 use tidemark::server::{Server, socket_addrs};
-use tidemark::sql::{Autovacuum, Database, DbOptions};
+use tidemark::sql::{Autovacuum, Database, DbOptions, SessionDefaults};
 use tidemark::storage::backend::{FenceSource, FenceToken, FixedFence, StorageBackend};
 use tidemark::storage::local::LocalDirBackend;
 use tidemark::storage::page::Lsn;
@@ -119,6 +120,14 @@ usage:
 
 /// Set by SIGINT / SIGTERM.
 static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Set by SIGHUP: read the configuration files again.
+static RELOAD: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_hangup(_: libc::c_int) {
+    // Only an atomic store: async-signal-safe.
+    RELOAD.store(true, Ordering::SeqCst);
+}
 
 extern "C" fn on_signal(_: libc::c_int) {
     // Only an atomic store: async-signal-safe.
@@ -304,7 +313,7 @@ fn restore(args: &[String]) -> Result<(), String> {
         &format!("backup copied into {}, starting recovery", dir.display()),
     );
     let _lock = DataDirLock::acquire(&dir, "restore", None).map_err(|e| e.to_string())?;
-    let cfg = load_config(&dir.join(CONFIG_FILE), &[])?;
+    let cfg = read_config(&dir.join(CONFIG_FILE), &[])?;
     let backend = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
     let engine = Engine::start(
         backend,
@@ -431,21 +440,6 @@ fn initdb(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_config(path: &Path, opts: &[String]) -> Result<Config, String> {
-    let mut cfg = Config::default();
-    if path.exists() {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        cfg.apply_file(&text)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    for o in opts {
-        cfg.apply_option(o).map_err(|e| e.to_string())?;
-    }
-    cfg.validate().map_err(|e| e.to_string())?;
-    Ok(cfg)
-}
-
 /// `tidemark witness` (DESIGN r25): serves leases until SIGINT/SIGTERM.
 /// The directory is created if missing, with a default `witness.conf`.
 fn witness(dir: &Path, opts: &[String]) -> Result<(), String> {
@@ -471,6 +465,7 @@ fn witness(dir: &Path, opts: &[String]) -> Result<(), String> {
     let secret = read_secret_file(&secret_path)
         .map_err(|e| format!("witness secret {}: {e}", secret_path.display()))?;
     install_signal_handlers();
+    install_reload_handler();
     let w = Witness::start(dir, &cfg, secret).map_err(|e| format!("witness: {e}"))?;
     log(
         "LOG",
@@ -488,12 +483,75 @@ fn witness(dir: &Path, opts: &[String]) -> Result<(), String> {
     );
     notify::ready("witness ready");
     while !STOP.load(Ordering::SeqCst) {
+        if RELOAD.swap(false, Ordering::SeqCst) {
+            log(
+                "LOG",
+                None,
+                "SIGHUP ignored: the witness's settings change at a restart",
+            );
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     notify::stopping();
     w.stop();
     log("LOG", None, "witness shut down");
     Ok(())
+}
+
+/// SIGHUP asks for a reload, from the start on: its default action would
+/// end the process, also during a long recovery. A request made before the
+/// server runs is served once it does.
+fn install_reload_handler() {
+    // SAFETY: as in install_signal_handlers.
+    unsafe {
+        libc::signal(
+            libc::SIGHUP,
+            on_hangup as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
+}
+
+/// What the configuration gives new sessions.
+fn session_defaults(cfg: &Config) -> SessionDefaults {
+    SessionDefaults {
+        policy: WaitPolicy {
+            lock_timeout: cfg.lock_timeout,
+            deadlock_timeout: cfg.deadlock_timeout,
+        },
+        statement_timeout: cfg.statement_timeout,
+        idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
+    }
+}
+
+/// Serves a reload request, if there is one: reads the settings and the
+/// certificate again and passes them to the sessions, the listener, and
+/// `apply` (what else the node runs).
+fn serve_reload(
+    reloader: &mut Reloader,
+    dir: &Path,
+    db: &Database,
+    server: &Server,
+    apply: impl FnOnce(&Config),
+) {
+    if !RELOAD.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if !reloader.reload() {
+        return;
+    }
+    let cfg = reloader.running();
+    db.set_defaults(session_defaults(cfg));
+    // Also with unchanged settings: a renewed certificate keeps its file
+    // name.
+    match load_tls(dir, cfg) {
+        Ok(tls) => server.set_tls(tls),
+        Err(e) => log(
+            "WARNING",
+            None,
+            &format!("TLS configuration was not reloaded: {e}"),
+        ),
+    }
+    apply(cfg);
 }
 
 fn install_signal_handlers() {
@@ -515,7 +573,7 @@ fn install_signal_handlers() {
 /// file, and waits until the control file shows the finished promotion.
 fn promote(dir: &Path) -> Result<(), String> {
     const WAIT: Duration = Duration::from_secs(60);
-    if load_config(&dir.join(CONFIG_FILE), &[])?
+    if read_config(&dir.join(CONFIG_FILE), &[])?
         .witness_address
         .is_some()
     {
@@ -718,7 +776,7 @@ fn rewind(args: &[String]) -> Result<(), String> {
             let path = match secret_file {
                 Some(f) => PathBuf::from(f),
                 None => {
-                    let conf = load_config(&dir.join(CONFIG_FILE), &[])?;
+                    let conf = read_config(&dir.join(CONFIG_FILE), &[])?;
                     let file = conf.replication_secret_file.ok_or_else(|| {
                         format!(
                             "--source-address needs the replication secret: set \
@@ -794,7 +852,8 @@ fn rewind(args: &[String]) -> Result<(), String> {
 /// until SIGINT/SIGTERM, a replay failure, or the writer having removed
 /// WAL the reader still needs.
 fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
-    let cfg = load_config(config, opts)?;
+    install_reload_handler();
+    let cfg = read_config(config, opts)?;
     let access = load_access(dir)?;
     load_tls(dir, &cfg)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
@@ -858,7 +917,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         ),
         None => None,
     };
-    let writer_cfg = cfg.clone();
+    let mut reloader = Reloader::new(config, opts, cfg.clone());
     // Read-only sessions; clients are turned away (57P03) until the
     // reader is attached, has caught up, and has snapshots.
     let db = Database::open_reader(
@@ -905,13 +964,16 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
             halt.store(true, Ordering::SeqCst);
             end
         });
-        let r = server.run(&halt);
+        let r = server.run_with(&halt, || {
+            serve_reload(&mut reloader, dir, &db, &server, |_| {});
+        });
         halt.store(true, Ordering::SeqCst);
         let end = watcher.join().unwrap_or(ReaderEnd::Stop);
         r.map(|()| end)
     })
     .map_err(|e| e.to_string())?;
     if let ReaderEnd::Elected(p) = end {
+        let writer_cfg = reloader.running().clone();
         log(
             "LOG",
             None,
@@ -990,6 +1052,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
             dir,
             backend,
             writer_cfg,
+            Origin { config, opts },
             load_access(dir)?,
             Some(held),
             false,
@@ -1016,8 +1079,17 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a server's settings came from, to read them again.
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    config: &'a Path,
+    opts: &'a [String],
+}
+
 fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
-    let cfg = load_config(config, opts)?;
+    install_reload_handler();
+    let origin = Origin { config, opts };
+    let cfg = read_config(config, opts)?;
     // First of all: a second server on the same directory stops here,
     // before it reads or writes anything (docs/notes.md "Data directory
     // lock"). Held until this function returns.
@@ -1047,9 +1119,9 @@ fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         // A promoted standby continues as a primary: its control file
         // now asks for a recovery to the end of the WAL, which the normal
         // start runs (DESIGN r22).
-        return primary(dir, backend, cfg, access, held, true);
+        return primary(dir, backend, cfg, origin, access, held, true);
     }
-    primary(dir, backend, cfg, access, None, false)
+    primary(dir, backend, cfg, origin, access, None, false)
 }
 
 /// The TLS configuration of the client port (`None` with ssl = off).
@@ -1235,6 +1307,7 @@ fn primary(
     dir: &Path,
     backend: Arc<LocalDirBackend>,
     cfg: Config,
+    origin: Origin<'_>,
     access: Access,
     held: Option<Held>,
     // The start ends a standby's promotion (DESIGN r40 fast promotion).
@@ -1332,14 +1405,9 @@ fn primary(
         },
     )
     .map_err(|e| e.to_string())?;
-    let autovacuum = if cfg.autovacuum {
-        Some(
-            Autovacuum::start(&db, cfg.autovacuum_config)
-                .map_err(|e| format!("autovacuum: {e}"))?,
-        )
-    } else {
-        None
-    };
+    let autovacuum =
+        Autovacuum::start(&db, cfg.autovacuum_config).map_err(|e| format!("autovacuum: {e}"))?;
+    autovacuum.configure(cfg.autovacuum, cfg.autovacuum_config);
     install_signal_handlers();
     let senders = start_senders(dir, &engine, &cfg)?;
     if let Some(s) = &senders {
@@ -1366,12 +1434,32 @@ fn primary(
         k.report_sync(Box::new(engine.wal().clone()));
     }
     let tls = load_tls(dir, &cfg)?;
-    let server = Server::bind(db, cfg, access)
+    let mut reloader = Reloader::new(origin.config, origin.opts, cfg.clone());
+    let server = Server::bind(db.clone(), cfg, access)
         .map_err(|e| e.to_string())?
         .with_tls(tls);
     log("LOG", None, "ready to accept connections");
     notify::ready("ready to accept connections");
-    server.run(&STOP).map_err(|e| e.to_string())?;
+    let apply = |cfg: &Config| {
+        background.configure(cfg.background);
+        autovacuum.configure(cfg.autovacuum, cfg.autovacuum_config);
+        if let Some(a) = &archiver {
+            a.set_timeout(cfg.archive_timeout);
+        }
+        let wal = engine.wal();
+        wal.readers()
+            .configure(cfg.reader_flush_timeout, cfg.reader_max_lag);
+        if senders.is_some() {
+            // The mode is the running one: changing it needs a restart.
+            wal.sync_rep()
+                .configure(cfg.replication_mode, cfg.sync_timeout);
+        }
+    };
+    server
+        .run_with(&STOP, || {
+            serve_reload(&mut reloader, dir, &db, &server, apply);
+        })
+        .map_err(|e| e.to_string())?;
     log("LOG", None, "shutting down");
     notify::stopping();
     drop(autovacuum);
@@ -1560,7 +1648,19 @@ fn standby(
             halt.store(true, Ordering::SeqCst);
             end
         });
-        let r = server.run(&halt);
+        let mut asked = false;
+        let r = server.run_with(&halt, || {
+            if RELOAD.swap(false, Ordering::SeqCst) {
+                asked = true;
+                log(
+                    "LOG",
+                    None,
+                    "SIGHUP: a standby reads its settings again when it is promoted or restarted",
+                );
+            }
+        });
+        // Kept for the primary this standby may become.
+        RELOAD.fetch_or(asked, Ordering::SeqCst);
         // The watcher ends once halt is set (it may have set it).
         halt.store(true, Ordering::SeqCst);
         let end = watcher.join().unwrap_or(StandbyEnd::Stop);

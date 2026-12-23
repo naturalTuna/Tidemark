@@ -37,4 +37,4 @@ mod subquery_tests;
 mod tests;
 
 pub use autovacuum::{Autovacuum, AutovacuumConfig};
-pub use session::{CopyOut, Database, DbOptions, QueryResult, Session};
+pub use session::{CopyOut, Database, DbOptions, QueryResult, Session, SessionDefaults};

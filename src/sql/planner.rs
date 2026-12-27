@@ -231,6 +231,33 @@ fn push(plan: Plan, mut preds: Vec<Expr>) -> Plan {
             except,
             all,
         },
+        // A condition on PARTITION BY columns keeps or drops whole
+        // partitions; any other must see the results of all rows.
+        Plan::Window {
+            input,
+            partition,
+            order,
+            calls,
+        } => {
+            let (below, above) = preds.into_iter().partition(|p| {
+                let mut only = true;
+                p.walk(&mut |e| {
+                    if matches!(e, Expr::Column(_)) && !partition.contains(e) {
+                        only = false;
+                    }
+                });
+                only && column_span(p).is_some()
+            });
+            filtered(
+                Plan::Window {
+                    input: Box::new(push(*input, below)),
+                    partition,
+                    order,
+                    calls,
+                },
+                above,
+            )
+        }
         Plan::Sort { input, keys } => Plan::Sort {
             input: Box::new(push(*input, preds)),
             keys,
@@ -435,6 +462,17 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             filter,
             exprs,
             wait,
+        },
+        Plan::Window {
+            input,
+            partition,
+            order,
+            calls,
+        } => Plan::Window {
+            input: boxed(*input, indexes)?,
+            partition,
+            order,
+            calls,
         },
         Plan::Append { inputs } => Plan::Append {
             inputs: inputs

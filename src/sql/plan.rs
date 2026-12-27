@@ -74,6 +74,36 @@ impl AggCall {
     }
 }
 
+/// A window function other than an aggregate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+}
+
+/// One window function call, computed for each row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowCall {
+    pub func: WindowFunc,
+    /// Arguments over the window's input row.
+    pub args: Vec<Expr>,
+    /// Result type.
+    pub ty: DataType,
+}
+
+impl WindowCall {
+    /// Every expression of the call, over the window's input row.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.args.iter()
+    }
+
+    /// The same, to change.
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.args.iter_mut()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SortKey {
     pub expr: Expr,
@@ -159,6 +189,14 @@ pub enum Plan {
         group_by: Vec<Expr>,
         aggs: Vec<AggCall>,
     },
+    /// The input's columns, then the results of `calls`. The input comes
+    /// sorted by `partition` and then `order`.
+    Window {
+        input: Box<Plan>,
+        partition: Vec<Expr>,
+        order: Vec<SortKey>,
+        calls: Vec<WindowCall>,
+    },
     Sort {
         input: Box<Plan>,
         keys: Vec<SortKey>,
@@ -238,6 +276,7 @@ impl Plan {
             Plan::Aggregate { group_by, aggs, .. } => group_by.len() + aggs.len(),
             Plan::Append { inputs } => inputs.first().map_or(0, Plan::width),
             Plan::TidScan { input } => input.width() + 1,
+            Plan::Window { input, calls, .. } => input.width() + calls.len(),
             Plan::LockRows { exprs, .. } => exprs.len(),
             Plan::SetOp { left, .. } => left.width(),
             Plan::RecursiveUnion { base, .. } => base.width(),
@@ -254,6 +293,7 @@ impl Plan {
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
+            | Plan::Window { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::TidScan { input }
@@ -279,6 +319,7 @@ impl Plan {
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
+            | Plan::Window { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::TidScan { input }
@@ -363,6 +404,21 @@ impl Plan {
                     for k in &mut a.order {
                         f(&mut k.expr)?;
                     }
+                }
+                input.for_each_expr(f)
+            }
+            Plan::Window {
+                input,
+                partition,
+                order,
+                calls,
+            } => {
+                partition.iter_mut().try_for_each(&mut *f)?;
+                for k in order {
+                    f(&mut k.expr)?;
+                }
+                for c in calls {
+                    c.exprs_mut().try_for_each(&mut *f)?;
                 }
                 input.for_each_expr(f)
             }

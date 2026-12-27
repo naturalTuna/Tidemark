@@ -28,6 +28,9 @@ use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 /// aggregation layout is known (no real row is this wide).
 const AGG_MARK: usize = 1 << 40;
 
+mod window;
+use window::WIN_MARK;
+
 /// RETURNING: expressions over the row written (for DELETE, removed).
 #[derive(Debug, Clone)]
 pub struct Returning {
@@ -1646,7 +1649,9 @@ enum Clause {
     /// FILTER of an aggregate.
     Filter,
     Returning,
-    /// SELECT list, HAVING, ORDER BY: aggregates allowed.
+    /// Aggregates allowed.
+    Having,
+    /// SELECT list, ORDER BY: aggregates and window functions allowed.
     Select,
 }
 
@@ -1663,6 +1668,7 @@ impl Clause {
             Clause::Default => "DEFAULT expressions",
             Clause::Filter => "FILTER",
             Clause::Returning => "RETURNING",
+            Clause::Having => "HAVING",
             Clause::Select => "SELECT",
         }
     }
@@ -1692,6 +1698,7 @@ pub struct Binder<'a> {
     txn: &'a mut Transaction,
     aggs: Vec<AggCall>,
     in_agg: bool,
+    windows: window::Windows,
     /// The session and database the statement runs in (none: system
     /// views are empty and session functions return defaults).
     env: Option<Env<'a>>,
@@ -1891,6 +1898,7 @@ impl<'a> Binder<'a> {
             txn,
             aggs: Vec::new(),
             in_agg: false,
+            windows: window::Windows::default(),
             env: None,
             params: None,
             reusable: true,
@@ -2879,6 +2887,7 @@ impl<'a> Binder<'a> {
         }
 
         self.aggs.clear();
+        self.windows = window::Windows::default();
         let items = self.expand_items(&s.projection, &scope, Clause::Select, top)?;
         if distinct && items.iter().any(|it| it.signal) {
             return Err(SqlError::unsupported(
@@ -2912,7 +2921,7 @@ impl<'a> Binder<'a> {
         }
 
         let having = match &s.having {
-            Some(h) => Some(self.bind_bool(h, &scope, Clause::Select)?),
+            Some(h) => Some(self.bind_bool(h, &scope, Clause::Having)?),
             None => None,
         };
 
@@ -2946,6 +2955,8 @@ impl<'a> Binder<'a> {
                 "HAVING clause"
             } else if aggregated {
                 "aggregate functions"
+            } else if !self.windows.is_empty() {
+                "window functions"
             } else {
                 ""
             };
@@ -3019,7 +3030,7 @@ impl<'a> Binder<'a> {
             };
             plan = Plan::Aggregate {
                 input: Box::new(plan),
-                group_by: groups,
+                group_by: groups.clone(),
                 aggs: std::mem::take(&mut self.aggs),
             };
             if let Some(pred) = having {
@@ -3027,6 +3038,19 @@ impl<'a> Binder<'a> {
                     input: Box::new(plan),
                     pred,
                 };
+            }
+        }
+        if !self.windows.is_empty() {
+            let (p, columns) = self.window_plan(plan, |b, e| {
+                if aggregated {
+                    b.finish_agg(e, &groups, &scope)
+                } else {
+                    Ok(e.clone())
+                }
+            })?;
+            plan = p;
+            for e in &mut exprs {
+                *e = window::place(e, &columns);
             }
         }
         let hidden = exprs.len() > visible;
@@ -3134,6 +3158,7 @@ impl<'a> Binder<'a> {
             return Ok(Expr::Column(i));
         }
         match e {
+            Expr::Column(c) if *c >= WIN_MARK => Ok(e.clone()),
             Expr::Column(c) if *c >= AGG_MARK => Ok(Expr::Column(groups.len() + c - AGG_MARK)),
             Expr::Column(c) => {
                 let col = &scope.cols[*c];
@@ -3700,7 +3725,6 @@ impl<'a> Binder<'a> {
         let b = self.bind_expr(e, scope, clause)?;
         let what = match clause {
             Clause::On => "JOIN/ON".to_owned(),
-            Clause::Select => "HAVING".to_owned(),
             c => c.name().to_owned(),
         };
         to_bool(b, &what)
@@ -3771,6 +3795,7 @@ impl<'a> Binder<'a> {
         }
         let aggs = std::mem::take(&mut self.aggs);
         let in_agg = std::mem::replace(&mut self.in_agg, false);
+        let windows = std::mem::take(&mut self.windows);
         self.outer.push(OuterQuery {
             scope: scope.clone(),
             params: Vec::new(),
@@ -3779,6 +3804,7 @@ impl<'a> Binder<'a> {
         let params = self.outer.pop().map(|o| o.params).unwrap_or_default();
         self.aggs = aggs;
         self.in_agg = in_agg;
+        self.windows = windows;
         let (plan, columns) = r?;
         Ok((plan, columns, params))
     }
@@ -4253,7 +4279,7 @@ impl<'a> Binder<'a> {
                 format!("FILTER specified, but {name} is not an aggregate function"),
             ));
         }
-        if f.over.is_some() || !f.within_group.is_empty() {
+        if f.null_treatment.is_some() || !f.within_group.is_empty() {
             return Err(SqlError::unsupported(format!("function call {f}")));
         }
         if name == "pg_cancel_backend" || name == "pg_terminate_backend" {
@@ -4283,6 +4309,30 @@ impl<'a> Binder<'a> {
                     _ => return Err(SqlError::unsupported(format!("function call {f}"))),
                 }
             }
+        }
+        if window::is_window_function(&name) {
+            let Some(over) = &f.over else {
+                return Err(err(
+                    code::WRONG_OBJECT_TYPE,
+                    format!("window function {name} requires an OVER clause"),
+                ));
+            };
+            if star || distinct {
+                return Err(SqlError::unsupported(format!("function call {f}")));
+            }
+            return self.bind_window(&name, &arg_asts, over, scope, clause);
+        }
+        if f.over.is_some() {
+            return Err(if aggregate {
+                SqlError::unsupported(format!("function call {f}"))
+            } else {
+                err(
+                    code::WRONG_OBJECT_TYPE,
+                    format!(
+                        "OVER specified, but {name} is not a window function nor an aggregate function"
+                    ),
+                )
+            });
         }
         if aggregate {
             let args = AggArgs {
@@ -4529,7 +4579,7 @@ impl<'a> Binder<'a> {
             order,
             filter,
         } = a;
-        if clause != Clause::Select {
+        if !matches!(clause, Clause::Select | Clause::Having) {
             return Err(err(
                 code::GROUPING_ERROR,
                 format!("aggregate functions are not allowed in {}", clause.name()),

@@ -22,6 +22,7 @@ pub mod ri;
 pub mod session;
 pub mod settings;
 pub mod sysviews;
+mod window;
 pub mod writer;
 
 #[cfg(test)]
@@ -44,6 +45,8 @@ mod savepoint_tests;
 mod subquery_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_tests;
 
 pub use autovacuum::{Autovacuum, AutovacuumConfig};
 pub use session::{CopyOut, Database, DbOptions, QueryResult, Session, SessionDefaults};

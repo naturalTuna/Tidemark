@@ -16,6 +16,7 @@ use super::expr::{
 };
 use super::lock_rows::LockRows;
 use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey, tid_value};
+use super::window::Window;
 use crate::access::btree::BTree;
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{Tid, TupleDesc, deform_tuple};
@@ -107,7 +108,7 @@ pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
     }
 }
 
-fn eval_all(exprs: &[Expr], row: &[Value]) -> Result<Row> {
+pub(super) fn eval_all(exprs: &[Expr], row: &[Value]) -> Result<Row> {
     exprs.iter().map(|e| e.eval(row)).collect()
 }
 
@@ -813,7 +814,7 @@ struct Sort {
 }
 
 /// Orders two rows' sort key values.
-fn compare_keys(a: &[Value], b: &[Value], keys: &[SortKey]) -> Ordering {
+pub(super) fn compare_keys(a: &[Value], b: &[Value], keys: &[SortKey]) -> Ordering {
     for (k, (x, y)) in keys.iter().zip(a.iter().zip(b)) {
         let o = match (x.is_null(), y.is_null()) {
             (true, true) => Ordering::Equal,
@@ -1255,6 +1256,18 @@ fn build_with(
             aggs: aggs.clone(),
             out: Vec::new().into_iter(),
         }),
+        Plan::Window {
+            input,
+            partition,
+            order,
+            calls,
+        } => Box::new(Window::new(
+            build_with(input, env, ins.as_deref_mut())?,
+            partition.clone(),
+            order.clone(),
+            calls.clone(),
+            env.clone(),
+        )),
         Plan::Sort { input, keys } => Box::new(Sort {
             input: Some(build_with(input, env, ins.as_deref_mut())?),
             keys: keys.clone(),

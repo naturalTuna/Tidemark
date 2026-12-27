@@ -20,7 +20,7 @@ use super::binder::Bound;
 use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
 use super::expr::{Expr, SubKind, SubPlan, SubResult};
-use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey};
+use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey, WindowCall, WindowFunc};
 use super::planner;
 use crate::types::Value;
 
@@ -143,6 +143,7 @@ fn qualify(plan: &Plan) -> bool {
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
+            | Plan::Window { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::TidScan { input }
@@ -248,6 +249,16 @@ fn own_exprs(plan: &Plan) -> Vec<&Expr> {
         Plan::Aggregate { group_by, aggs, .. } => group_by
             .iter()
             .chain(aggs.iter().flat_map(AggCall::exprs))
+            .collect(),
+        Plan::Window {
+            partition,
+            order,
+            calls,
+            ..
+        } => partition
+            .iter()
+            .chain(order.iter().map(|k| &k.expr))
+            .chain(calls.iter().flat_map(WindowCall::exprs))
             .collect(),
         Plan::Sort { keys, .. } => keys.iter().map(|k| &k.expr).collect(),
         Plan::Distinct { .. }
@@ -420,6 +431,17 @@ fn node_with<'p>(
                 "HashAggregate".to_owned()
             }
         }
+        Plan::Window {
+            input,
+            partition,
+            order,
+            ..
+        } => {
+            let l = labels(input, q);
+            details.push(format!("Window: {}", window(partition, order, &l)));
+            inputs.push(input);
+            "WindowAgg".to_owned()
+        }
         Plan::Sort { input, keys } => {
             let l = labels(input, q);
             let keys: Vec<String> = keys.iter().map(|k| sort_key(k, &l)).collect();
@@ -536,7 +558,46 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
             out.extend(aggs.iter().map(|a| agg(a, &l)));
             out
         }
+        Plan::Window {
+            input,
+            partition,
+            order,
+            calls,
+        } => {
+            let mut l = labels(input, q);
+            let over = window(partition, order, &l);
+            let calls: Vec<String> = calls
+                .iter()
+                .map(|c| format!("{} OVER {over}", window_call(c, &l)))
+                .collect();
+            l.extend(calls);
+            l
+        }
     }
+}
+
+/// A window definition as written after OVER.
+fn window(partition: &[Expr], order: &[SortKey], l: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !partition.is_empty() {
+        let p: Vec<String> = partition.iter().map(|e| expr(e, l)).collect();
+        parts.push(format!("PARTITION BY {}", p.join(", ")));
+    }
+    if !order.is_empty() {
+        let o: Vec<String> = order.iter().map(|k| sort_key(k, l)).collect();
+        parts.push(format!("ORDER BY {}", o.join(", ")));
+    }
+    format!("({})", parts.join(" "))
+}
+
+fn window_call(c: &WindowCall, l: &[String]) -> String {
+    let name = match c.func {
+        WindowFunc::RowNumber => "row_number",
+        WindowFunc::Rank => "rank",
+        WindowFunc::DenseRank => "dense_rank",
+    };
+    let args: Vec<String> = c.args.iter().map(|a| expr(a, l)).collect();
+    format!("{name}({})", args.join(", "))
 }
 
 fn agg(a: &AggCall, l: &[String]) -> String {

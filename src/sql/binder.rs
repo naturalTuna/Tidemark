@@ -1644,6 +1644,8 @@ enum Clause {
     Values,
     Update,
     Limit,
+    /// An offset in a window frame.
+    Frame,
     Check,
     Default,
     /// FILTER of an aggregate.
@@ -1664,6 +1666,7 @@ impl Clause {
             Clause::Values => "VALUES",
             Clause::Update => "UPDATE",
             Clause::Limit => "LIMIT",
+            Clause::Frame => "window ROWS",
             Clause::Check => "check constraints",
             Clause::Default => "DEFAULT expressions",
             Clause::Filter => "FILTER",

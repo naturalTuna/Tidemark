@@ -362,3 +362,27 @@ fn the_generic_plan_keeps_the_index_and_bounds_it_per_execution() {
         ])
     );
 }
+
+#[test]
+fn window_calls_take_parameters() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE w (a int PRIMARY KEY)");
+    ok(&mut s, "INSERT INTO w VALUES (1), (2), (3), (4)");
+    let mut p = prepare(
+        "SELECT sum(a * $1) OVER (ORDER BY a ROWS $2 PRECEDING), lag(a, $1, $3) OVER (ORDER BY a) \
+         FROM w ORDER BY a",
+        &[23, 20, 23],
+    );
+    assert_eq!(
+        run(&mut s, &mut p, &[Some("1"), Some("1"), Some("0")]),
+        rows(&[&["1", "0"], &["3", "1"], &["5", "2"], &["7", "3"]])
+    );
+    assert!(p.cache.entry.is_some());
+    assert_eq!(
+        run(&mut s, &mut p, &[Some("2"), Some("0"), Some("9")]),
+        rows(&[&["2", "9"], &["4", "9"], &["6", "1"], &["8", "2"]])
+    );
+    let e = exec(&mut s, &mut p, &[Some("1"), Some("-1"), None]).unwrap_err();
+    assert_eq!(e.code, code::INVALID_PRECEDING_OR_FOLLOWING_SIZE);
+}

@@ -322,3 +322,139 @@ fn value_functions_and_named_windows_answer_as_postgres() {
         ],
     );
 }
+
+#[test]
+fn frames_answer_as_postgres() {
+    check(
+        EMP,
+        &[
+            (
+                "select id, sum(sal) over (order by id rows between 1 preceding and 1 following), count(*) over (order by id rows 2 preceding), max(sal) over (order by id rows between 2 following and 3 following) from emp order by id",
+                "1|300|1|200\n2|500|2|75\n3|450|3|75\n4|325|3|75\n5|200|3|10\n6|150|3|10\n7|85|3|NULL\n8|10|3|NULL",
+            ),
+            (
+                "select id, sum(id) over (order by id rows between current row and unbounded following), sum(id) over (order by id rows between unbounded preceding and 1 preceding), sum(id) over (rows between unbounded preceding and unbounded following) from emp order by id",
+                "1|36|NULL|36\n2|35|1|36\n3|33|3|36\n4|30|6|36\n5|26|10|36\n6|21|15|36\n7|15|21|36\n8|8|28|36",
+            ),
+            (
+                "select id, sum(sal) over (order by sal range between current row and unbounded following), count(*) over (order by sal range current row), count(*) over (order by sal rows between 3 preceding and 2 preceding) from emp order by sal, id",
+                "8|710|1|0\n4|700|1|0\n5|650|2|1\n6|650|2|2\n1|500|1|2\n2|400|2|2\n3|400|2|2\n7|NULL|1|2",
+            ),
+            (
+                "select id, first_value(id) over w, last_value(id) over w, nth_value(id, 2) over w from emp window w as (order by id rows between 1 preceding and 1 following) order by id",
+                "1|1|2|2\n2|1|3|2\n3|2|4|3\n4|3|5|4\n5|4|6|5\n6|5|7|6\n7|6|8|7\n8|7|8|8",
+            ),
+            (
+                "select id, last_value(id) over (partition by dept order by id range between unbounded preceding and unbounded following), first_value(id) over (order by id rows between 5 following and 6 following) from emp order by id",
+                "1|3|6\n2|3|7\n3|3|8\n4|5|NULL\n5|5|NULL\n6|7|NULL\n7|7|NULL\n8|8|NULL",
+            ),
+            (
+                "select id, row_number() over (order by id rows between 1 following and 2 following), lag(id) over (order by id rows current row) from emp order by id",
+                "1|1|NULL\n2|2|1\n3|3|2\n4|4|3\n5|5|4\n6|6|5\n7|7|6\n8|8|7",
+            ),
+            (
+                "select id, string_agg(dept, '') over (order by id rows between 1 preceding and current row), avg(bonus) over (order by id rows 1 preceding) from emp order by id",
+                "1|a|1.50000000000000000000\n2|aa|1.50000000000000000000\n3|aa|2.2500000000000000\n4|ab|1.12500000000000000000\n5|bb|1.5000000000000000\n6|b|2.0000000000000000\n7|NULL|1.00000000000000000000\n8|c|5.0000000000000000",
+            ),
+            (
+                "select id, sum(id) over (order by id rows between 9223372036854775807 preceding and 9223372036854775807 following), count(*) over (order by id rows between 1 following and 0 following) from emp order by id",
+                "1|36|0\n2|36|0\n3|36|0\n4|36|0\n5|36|0\n6|36|0\n7|36|0\n8|36|0",
+            ),
+            (
+                "select sum(id) over (order by id rows between -1 preceding and current row) from emp",
+                "!22013: frame starting offset must not be negative",
+            ),
+            (
+                "select sum(id) over (order by id rows between current row and null following) from emp",
+                "!22004: frame ending offset must not be null",
+            ),
+            (
+                "select sum(id) over (order by id rows between id preceding and current row) from emp",
+                "!42P10: argument of ROWS must not contain variables",
+            ),
+            (
+                "select sum(id) over (order by id rows true preceding) from emp",
+                "!42804: argument of ROWS must be type bigint, not type boolean",
+            ),
+            (
+                "select sum(id) over (order by id rows 1.5 preceding) from emp order by 1",
+                "1\n3\n6\n9\n12\n15\n18\n21",
+            ),
+            (
+                "select sum(id) over (order by id rows between unbounded following and unbounded following) from emp",
+                "!42P20: frame start cannot be UNBOUNDED FOLLOWING",
+            ),
+            (
+                "select sum(id) over (order by id rows between unbounded preceding and unbounded preceding) from emp",
+                "!42P20: frame end cannot be UNBOUNDED PRECEDING",
+            ),
+            (
+                "select sum(id) over (order by id rows between current row and 1 preceding) from emp",
+                "!42P20: frame starting from current row cannot have preceding rows",
+            ),
+            (
+                "select sum(id) over (order by id rows between 1 following and current row) from emp",
+                "!42P20: frame starting from following row cannot have preceding rows",
+            ),
+            (
+                "select sum(id) over (order by id rows unbounded following) from emp",
+                "!42P20: frame start cannot be UNBOUNDED FOLLOWING",
+            ),
+            (
+                "select sum(id) over (order by id rows 1 following) from emp",
+                "!42P20: frame starting from following row cannot end with current row",
+            ),
+            (
+                "select sum(id) over (w) from emp window w as (order by id rows 1 preceding)",
+                "!42P20: cannot copy window \"w\" because it has a frame clause",
+            ),
+            (
+                "select sum(id) over (order by id rows between count(*) preceding and current row) from emp group by id",
+                "!42803: aggregate functions are not allowed in window ROWS",
+            ),
+            (
+                "select sum(id) over (order by id rows (select 1) preceding) from emp where id < 4 order by 1",
+                "1\n3\n5",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn moving_frames_and_explain() {
+    let db = db();
+    let mut s = db.session();
+    s.execute(EMP).unwrap();
+    s.execute("create table big (g int, v int); insert into big select a.id % 3, a.id * 8 + b.id from emp a, emp b, emp c").unwrap();
+    // A frame that moves gives what a direct computation gives.
+    assert_eq!(
+        answer(
+            &mut s,
+            "with r as (select v, row_number() over (order by v) n from (select distinct v from big) d), \
+             w as (select n, sum(v) over (order by n rows between 4 preceding and 2 following) s from r) \
+             select count(*) from w where s <> (select sum(v) from r where r.n between w.n - 4 and w.n + 2)"
+        ),
+        "0"
+    );
+    assert_eq!(
+        answer(
+            &mut s,
+            "explain select id, rank() over (partition by dept order by sal desc), \
+             sum(sal) over (partition by dept rows 1 preceding) from emp"
+        ),
+        "WindowAgg\n  Window: (PARTITION BY dept)\n  ->  WindowAgg\n        \
+         Window: (PARTITION BY dept ORDER BY sal DESC)\n        ->  Sort\n              \
+         Sort Key: dept, sal DESC\n              ->  Seq Scan on emp"
+    );
+    // A condition on the partition goes below the window, another does not.
+    assert_eq!(
+        answer(
+            &mut s,
+            "explain select * from (select id, dept, rank() over (partition by dept order by sal) r from emp) t \
+             where dept = 'a' and id = 1"
+        ),
+        "Filter\n  Filter: (id = 1)\n  ->  WindowAgg\n        \
+         Window: (PARTITION BY dept ORDER BY sal)\n        ->  Sort\n              \
+         Sort Key: dept, sal\n              ->  Seq Scan on emp\n                    Filter: (dept = 'a')"
+    );
+}

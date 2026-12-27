@@ -104,12 +104,65 @@ pub enum WindowFunc {
     Agg(Box<AggCall>),
 }
 
+/// One end of a window frame. Offsets are constants for the statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound {
+    /// UNBOUNDED PRECEDING or UNBOUNDED FOLLOWING, whichever its end allows.
+    Unbounded,
+    Preceding(Expr),
+    CurrentRow,
+    Following(Expr),
+}
+
+/// The rows of its partition a call sees for a row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    /// ROWS: the bounds count rows. Otherwise (RANGE) there are no offsets
+    /// and the current row stands for all of its peers.
+    pub rows: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+impl Default for Frame {
+    /// RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    fn default() -> Self {
+        Self {
+            rows: false,
+            start: FrameBound::Unbounded,
+            end: FrameBound::CurrentRow,
+        }
+    }
+}
+
+impl Frame {
+    /// The offsets of the two bounds.
+    pub fn offsets(&self) -> impl Iterator<Item = &Expr> {
+        [&self.start, &self.end]
+            .into_iter()
+            .filter_map(|b| match b {
+                FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e),
+                _ => None,
+            })
+    }
+
+    pub fn offsets_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        [&mut self.start, &mut self.end]
+            .into_iter()
+            .filter_map(|b| match b {
+                FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e),
+                _ => None,
+            })
+    }
+}
+
 /// One window function call, computed for each row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowCall {
     pub func: WindowFunc,
     /// Arguments over the window's input row.
     pub args: Vec<Expr>,
+    pub frame: Frame,
     /// Result type.
     pub ty: DataType,
 }
@@ -121,7 +174,10 @@ impl WindowCall {
             WindowFunc::Agg(a) => Some(a.exprs()),
             _ => None,
         };
-        self.args.iter().chain(agg.into_iter().flatten())
+        self.args
+            .iter()
+            .chain(self.frame.offsets())
+            .chain(agg.into_iter().flatten())
     }
 
     /// The same, to change.
@@ -130,7 +186,10 @@ impl WindowCall {
             WindowFunc::Agg(a) => Some(a.exprs_mut()),
             _ => None,
         };
-        self.args.iter_mut().chain(agg.into_iter().flatten())
+        self.args
+            .iter_mut()
+            .chain(self.frame.offsets_mut())
+            .chain(agg.into_iter().flatten())
     }
 }
 

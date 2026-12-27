@@ -10,7 +10,7 @@ use super::{
 use crate::sql::binder::Coercion;
 use crate::sql::error::{Result, SqlError};
 use crate::sql::expr::Expr;
-use crate::sql::plan::{Plan, SortKey, WindowCall, WindowFunc};
+use crate::sql::plan::{Frame, FrameBound, Plan, SortKey, WindowCall, WindowFunc};
 use crate::types::DataType;
 
 /// References to window calls (above the marks of the aggregates).
@@ -21,6 +21,14 @@ pub(super) const WIN_MARK: usize = 1 << 41;
 struct Definition {
     partition: Vec<Expr>,
     order: Vec<SortKey>,
+}
+
+/// An entry of the WINDOW clause.
+#[derive(Debug)]
+struct Named {
+    name: String,
+    def: Definition,
+    frame: Option<Frame>,
 }
 
 impl Definition {
@@ -47,7 +55,7 @@ enum Inside {
 pub(super) struct Windows {
     calls: Vec<(Definition, WindowCall)>,
     /// The WINDOW clause.
-    named: Vec<(String, Definition)>,
+    named: Vec<Named>,
     inside: Option<Inside>,
 }
 
@@ -117,7 +125,18 @@ impl Binder<'_> {
         self.windows.inside = Some(Inside::Definition);
         let def = call.and_then(|c| Ok((self.window_definition(over, scope)?, c)));
         self.windows.inside = None;
-        let def = def?;
+        let ((def, frame), mut call) = def?;
+        // Only these look at the frame.
+        if matches!(
+            call.func,
+            WindowFunc::Agg(_)
+                | WindowFunc::FirstValue
+                | WindowFunc::LastValue
+                | WindowFunc::NthValue
+        ) {
+            call.frame = frame.unwrap_or_default();
+        }
+        let def = (def, call);
         let ty = def.1.ty;
         let calls = &mut self.windows.calls;
         let i = match calls.iter().position(|c| *c == def) {
@@ -150,6 +169,7 @@ impl Binder<'_> {
             ty: call.ty,
             func: WindowFunc::Agg(Box::new(call)),
             args: Vec::new(),
+            frame: Frame::default(),
         })
     }
 
@@ -243,6 +263,7 @@ impl Binder<'_> {
         Ok(WindowCall {
             func,
             args: bound,
+            frame: Frame::default(),
             ty,
         })
     }
@@ -255,7 +276,7 @@ impl Binder<'_> {
     ) -> Result<()> {
         for ast::NamedWindowDefinition(name, def) in named {
             let name = ident(name);
-            if self.windows.named.iter().any(|(n, _)| *n == name) {
+            if self.windows.named.iter().any(|w| w.name == name) {
                 return Err(err(
                     code::WINDOWING_ERROR,
                     format!("window \"{name}\" is already defined"),
@@ -267,15 +288,16 @@ impl Binder<'_> {
             self.windows.inside = Some(Inside::Definition);
             let def = self.window_spec(spec, scope);
             self.windows.inside = None;
-            self.windows.named.push((name, def?));
+            let (def, frame) = def?;
+            self.windows.named.push(Named { name, def, frame });
         }
         Ok(())
     }
 
-    fn named_window(&self, name: &ast::Ident) -> Result<Definition> {
+    fn named_window(&self, name: &ast::Ident) -> Result<(Definition, Option<Frame>)> {
         let name = ident(name);
-        match self.windows.named.iter().find(|(n, _)| *n == name) {
-            Some((_, d)) => Ok(d.clone()),
+        match self.windows.named.iter().find(|w| w.name == name) {
+            Some(w) => Ok((w.def.clone(), w.frame.clone())),
             None => Err(err(
                 code::UNDEFINED_OBJECT,
                 format!("window \"{name}\" does not exist"),
@@ -283,17 +305,26 @@ impl Binder<'_> {
         }
     }
 
-    fn window_definition(&mut self, over: &ast::WindowType, scope: &Scope) -> Result<Definition> {
+    fn window_definition(
+        &mut self,
+        over: &ast::WindowType,
+        scope: &Scope,
+    ) -> Result<(Definition, Option<Frame>)> {
         match over {
             ast::WindowType::WindowSpec(s) => self.window_spec(s, scope),
             ast::WindowType::NamedWindow(n) => self.named_window(n),
         }
     }
 
-    fn window_spec(&mut self, spec: &ast::WindowSpec, scope: &Scope) -> Result<Definition> {
-        if spec.window_frame.is_some() {
-            return Err(SqlError::unsupported("a window frame"));
-        }
+    fn window_spec(
+        &mut self,
+        spec: &ast::WindowSpec,
+        scope: &Scope,
+    ) -> Result<(Definition, Option<Frame>)> {
+        let frame = match &spec.window_frame {
+            Some(f) => Some(self.window_frame(f, scope)?),
+            None => None,
+        };
         let partition = spec
             .partition_by
             .iter()
@@ -310,7 +341,7 @@ impl Binder<'_> {
         // A window built on another takes its PARTITION BY and may only
         // add an ORDER BY.
         if let Some(n) = &spec.window_name {
-            let base = self.named_window(n)?;
+            let (base, base_frame) = self.named_window(n)?;
             let refuse = |what: &str| {
                 Err(err(
                     code::WINDOWING_ERROR,
@@ -323,12 +354,88 @@ impl Binder<'_> {
             if !def.order.is_empty() && !base.order.is_empty() {
                 return refuse("override ORDER BY clause of");
             }
+            if base_frame.is_some() {
+                return Err(err(
+                    code::WINDOWING_ERROR,
+                    format!(
+                        "cannot copy window \"{}\" because it has a frame clause",
+                        ident(n)
+                    ),
+                ));
+            }
             def.partition = base.partition;
             if def.order.is_empty() {
                 def.order = base.order;
             }
         }
-        Ok(def)
+        Ok((def, frame))
+    }
+
+    fn window_frame(&mut self, f: &ast::WindowFrame, scope: &Scope) -> Result<Frame> {
+        use ast::WindowFrameBound as B;
+        let refuse = |m: &str| Err(err(code::WINDOWING_ERROR, m));
+        let end = f.end_bound.as_ref().unwrap_or(&B::CurrentRow);
+        match (&f.start_bound, end) {
+            (B::Following(None), _) => {
+                return refuse("frame start cannot be UNBOUNDED FOLLOWING");
+            }
+            (_, B::Preceding(None)) => return refuse("frame end cannot be UNBOUNDED PRECEDING"),
+            (B::CurrentRow, B::Preceding(_)) => {
+                return refuse("frame starting from current row cannot have preceding rows");
+            }
+            (B::Following(_), B::CurrentRow) if f.end_bound.is_none() => {
+                return refuse("frame starting from following row cannot end with current row");
+            }
+            (B::Following(_), B::Preceding(_) | B::CurrentRow) => {
+                return refuse("frame starting from following row cannot have preceding rows");
+            }
+            _ => {}
+        }
+        let rows = match f.units {
+            ast::WindowFrameUnits::Rows => true,
+            ast::WindowFrameUnits::Range => false,
+            ast::WindowFrameUnits::Groups => {
+                return Err(SqlError::unsupported("a window frame in GROUPS mode"));
+            }
+        };
+        let mut bound = |b: &B| {
+            Ok(match b {
+                B::CurrentRow => FrameBound::CurrentRow,
+                B::Preceding(None) | B::Following(None) => FrameBound::Unbounded,
+                B::Preceding(Some(_)) | B::Following(Some(_)) if !rows => {
+                    return Err(SqlError::unsupported(
+                        "a window frame in RANGE mode with offsets",
+                    ));
+                }
+                B::Preceding(Some(e)) => FrameBound::Preceding(self.frame_offset(e, scope)?),
+                B::Following(Some(e)) => FrameBound::Following(self.frame_offset(e, scope)?),
+            })
+        };
+        Ok(Frame {
+            rows,
+            start: bound(&f.start_bound)?,
+            end: bound(end)?,
+        })
+    }
+
+    fn frame_offset(&mut self, e: &ast::Expr, scope: &Scope) -> Result<Expr> {
+        let b = self.bind_expr(e, scope, Clause::Frame)?;
+        let ty = b.ty.name();
+        let e = coerce(b, DataType::Int8, Coercion::Assignment).map_err(|_| {
+            err(
+                code::DATATYPE_MISMATCH,
+                format!("argument of ROWS must be type bigint, not type {ty}"),
+            )
+        })?;
+        let mut columns = false;
+        e.walk(&mut |x| columns |= matches!(x, Expr::Column(_)));
+        if columns {
+            return Err(err(
+                code::INVALID_COLUMN_REFERENCE,
+                "argument of ROWS must not contain variables",
+            ));
+        }
+        Ok(e)
     }
 
     /// Puts the window nodes for the calls bound so far above `plan`.

@@ -12,7 +12,7 @@ use super::exec::{
     group_key,
 };
 use super::expr::Expr;
-use super::plan::{AggCall, SortKey, WindowCall, WindowFunc};
+use super::plan::{AggCall, Frame, FrameBound, SortKey, WindowCall, WindowFunc};
 use crate::types::Value;
 
 pub(super) struct Window {
@@ -68,6 +68,66 @@ impl Partition {
     }
 }
 
+/// A frame with its offsets known.
+struct Bounds {
+    /// ROWS, not RANGE.
+    by_row: bool,
+    start: Bound,
+    end: Bound,
+}
+
+enum Bound {
+    Unbounded,
+    /// Rows after the current one (before it if negative).
+    At(i64),
+}
+
+impl Bounds {
+    fn new(f: &Frame) -> Result<Self> {
+        let offset = |e: &Expr, which: &str| match e.eval(&[])? {
+            Value::Int8(n @ 0..) => Ok(n),
+            Value::Int8(_) => Err(SqlError::new(
+                code::INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+                format!("frame {which} offset must not be negative"),
+            )),
+            _ => Err(SqlError::new(
+                code::NULL_VALUE_NOT_ALLOWED,
+                format!("frame {which} offset must not be null"),
+            )),
+        };
+        let bound = |b: &FrameBound, which: &str| {
+            Ok::<_, SqlError>(match b {
+                FrameBound::Unbounded => Bound::Unbounded,
+                FrameBound::CurrentRow => Bound::At(0),
+                FrameBound::Preceding(e) => Bound::At(-offset(e, which)?),
+                FrameBound::Following(e) => Bound::At(offset(e, which)?),
+            })
+        };
+        Ok(Self {
+            by_row: f.rows,
+            start: bound(&f.start, "starting")?,
+            end: bound(&f.end, "ending")?,
+        })
+    }
+
+    /// The rows of row `i`'s frame, from the first to before the second.
+    fn rows(&self, p: &Partition, i: usize) -> (usize, usize) {
+        let n = p.rows.len();
+        let clamp = |at: i64| usize::try_from(at.max(0)).unwrap_or(n).min(n);
+        let start = match self.start {
+            Bound::Unbounded => 0,
+            Bound::At(_) if !self.by_row => p.peer_start(i),
+            Bound::At(by) => clamp((i as i64).saturating_add(by)),
+        };
+        let end = match self.end {
+            Bound::Unbounded => n,
+            Bound::At(_) if !self.by_row => p.peer_end(i),
+            Bound::At(by) => clamp((i as i64).saturating_add(by).saturating_add(1)),
+        };
+        (start, end.max(start))
+    }
+}
+
 impl Window {
     pub fn new(
         input: Box<dyn Operator>,
@@ -119,23 +179,17 @@ impl Window {
         Ok(rows)
     }
 
-    /// The rows of row `i`'s frame, from the first to before the second:
-    /// those up to its last peer.
-    fn frame(&self, p: &Partition, i: usize) -> (usize, usize) {
-        (0, p.peer_end(i))
-    }
-
     /// `call` over each row's frame. A frame that only grew at its end
     /// adds the new rows to the last one's state; any other is computed
     /// from its first row.
-    fn aggregate(&self, call: &AggCall, p: &Partition) -> Result<Vec<Value>> {
+    fn aggregate(&self, call: &AggCall, frame: &Bounds, p: &Partition) -> Result<Vec<Value>> {
         let mut out: Vec<Value> = Vec::with_capacity(p.rows.len());
         let mut acc = acc_init(call);
         let mut seen = HashSet::new();
         let (mut lo, mut hi) = (0, 0);
         let mut added = 0;
         for i in 0..p.rows.len() {
-            let (start, end) = self.frame(p, i);
+            let (start, end) = frame.rows(p, i);
             if (start, end) == (lo, hi)
                 && let Some(last) = out.last()
             {
@@ -164,8 +218,9 @@ impl Window {
     fn call(&self, call: &WindowCall, p: &Partition) -> Result<Vec<Value>> {
         let n = p.rows.len();
         let int = |i: usize| Value::Int8(i as i64);
+        let frame = Bounds::new(&call.frame)?;
         if let WindowFunc::Agg(a) = &call.func {
-            return self.aggregate(a, p);
+            return self.aggregate(a, &frame, p);
         }
         (0..n)
             .map(|i| {
@@ -205,7 +260,7 @@ impl Window {
                         }
                     }
                     WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
-                        let (start, end) = self.frame(p, i);
+                        let (start, end) = frame.rows(p, i);
                         let at = match call.func {
                             WindowFunc::FirstValue => Some(start),
                             WindowFunc::LastValue => end.checked_sub(1),

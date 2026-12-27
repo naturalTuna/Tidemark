@@ -20,7 +20,9 @@ use super::binder::Bound;
 use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
 use super::expr::{Expr, SubKind, SubPlan, SubResult};
-use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey, WindowCall, WindowFunc};
+use super::plan::{
+    AggCall, AggFunc, Frame, FrameBound, JoinKind, Plan, SortKey, WindowCall, WindowFunc,
+};
 use super::planner;
 use crate::types::Value;
 
@@ -568,7 +570,14 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
             let over = window(partition, order, &l);
             let calls: Vec<String> = calls
                 .iter()
-                .map(|c| format!("{} OVER {over}", window_call(c, &l)))
+                .map(|c| {
+                    let over = match frame(&c.frame, &l) {
+                        f if f.is_empty() => over.clone(),
+                        f if over == "()" => format!("({f})"),
+                        f => format!("{} {f})", over.trim_end_matches(')')),
+                    };
+                    format!("{} OVER {over}", window_call(c, &l))
+                })
                 .collect();
             l.extend(calls);
             l
@@ -588,6 +597,25 @@ fn window(partition: &[Expr], order: &[SortKey], l: &[String]) -> String {
         parts.push(format!("ORDER BY {}", o.join(", ")));
     }
     format!("({})", parts.join(" "))
+}
+
+/// A frame other than the default one.
+fn frame(f: &Frame, l: &[String]) -> String {
+    if *f == Frame::default() {
+        return String::new();
+    }
+    let bound = |b: &FrameBound, unbounded: &str| match b {
+        FrameBound::Unbounded => format!("UNBOUNDED {unbounded}"),
+        FrameBound::Preceding(e) => format!("{} PRECEDING", expr(e, l)),
+        FrameBound::CurrentRow => "CURRENT ROW".to_owned(),
+        FrameBound::Following(e) => format!("{} FOLLOWING", expr(e, l)),
+    };
+    format!(
+        "{} BETWEEN {} AND {}",
+        if f.rows { "ROWS" } else { "RANGE" },
+        bound(&f.start, "PRECEDING"),
+        bound(&f.end, "FOLLOWING")
+    )
 }
 
 fn window_call(c: &WindowCall, l: &[String]) -> String {

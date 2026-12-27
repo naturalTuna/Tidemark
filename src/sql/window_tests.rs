@@ -213,3 +213,112 @@ fn what_windows_refuse() {
         ],
     );
 }
+
+#[test]
+fn value_functions_and_named_windows_answer_as_postgres() {
+    check(
+        EMP,
+        &[
+            (
+                "select id, lag(sal) over (order by id), lead(sal) over (order by id), lag(id, 2, -1) over (order by id), lead(id, 0) over (order by id) from emp order by id",
+                "1|NULL|200|-1|1\n2|100|200|-1|2\n3|200|50|1|3\n4|200|75|2|4\n5|50|75|3|5\n6|75|NULL|4|6\n7|75|10|5|7\n8|NULL|NULL|6|8",
+            ),
+            (
+                "select id, lag(id, -2) over (order by id), lead(sal, null) over (order by id), lag(id, id - 3, id * 10) over (order by id) from emp order by id",
+                "1|3|NULL|3\n2|4|NULL|3\n3|5|NULL|3\n4|6|NULL|3\n5|7|NULL|3\n6|8|NULL|3\n7|NULL|NULL|3\n8|NULL|NULL|3",
+            ),
+            (
+                "select id, lag(bonus, 1, 0) over (order by id), lag(sal, 1, 0.5) over (order by id) from emp order by id",
+                "1|0|0.5\n2|1.50|100\n3|NULL|200\n4|2.25|200\n5|0.00|50\n6|3.00|75\n7|1.00|75\n8|NULL|NULL",
+            ),
+            (
+                "select id, ntile(3) over (order by id), ntile(20) over (order by id), ntile(1) over (order by id), ntile(null) over () from emp order by id",
+                "1|1|1|1|NULL\n2|1|2|1|NULL\n3|1|3|1|NULL\n4|2|4|1|NULL\n5|2|5|1|NULL\n6|2|6|1|NULL\n7|3|7|1|NULL\n8|3|8|1|NULL",
+            ),
+            (
+                "select ntile(0) over () from emp",
+                "!22014: argument of ntile must be greater than zero",
+            ),
+            (
+                "select ntile(id - 2) over (order by id) from emp",
+                "!22014: argument of ntile must be greater than zero",
+            ),
+            (
+                "select id, first_value(sal) over (partition by dept order by id), last_value(id) over (partition by dept order by sal), nth_value(id, 2) over (partition by dept order by id) from emp order by id",
+                "1|100|1|NULL\n2|100|3|2\n3|100|3|2\n4|50|4|NULL\n5|50|5|5\n6|75|6|NULL\n7|75|7|7\n8|10|8|NULL",
+            ),
+            (
+                "select nth_value(id, 0) over () from emp",
+                "!22016: argument of nth_value must be greater than zero",
+            ),
+            (
+                "select id, nth_value(id, null) over (), nth_value(id, 100) over (), nth_value(id, id) over (order by id desc) from emp order by id",
+                "1|NULL|NULL|8\n2|NULL|NULL|7\n3|NULL|NULL|6\n4|NULL|NULL|5\n5|NULL|NULL|NULL\n6|NULL|NULL|NULL\n7|NULL|NULL|NULL\n8|NULL|NULL|NULL",
+            ),
+            (
+                "select id, round(percent_rank() over (order by sal)::numeric, 4), round(cume_dist() over (order by sal)::numeric, 4), percent_rank() over (partition by id) from emp order by id",
+                "1|0.5714|0.6250|0\n2|0.7143|0.8750|0\n3|0.7143|0.8750|0\n4|0.1429|0.2500|0\n5|0.2857|0.5000|0\n6|0.2857|0.5000|0\n7|1.0000|1.0000|0\n8|0.0000|0.1250|0",
+            ),
+            (
+                "select id, sum(sal) over w, rank() over w, count(*) over (w order by id) from emp window w as (partition by dept) order by id",
+                "1|500|1|1\n2|500|1|2\n3|500|1|3\n4|125|1|1\n5|125|1|2\n6|75|1|1\n7|75|1|2\n8|10|1|1",
+            ),
+            (
+                "select id, rank() over (w2 order by sal) from emp window w as (), w2 as (w partition by dept) order by id",
+                "!42P20: cannot override PARTITION BY clause of window \"w\"",
+            ),
+            (
+                "select id, rank() over w2 from emp window w as (partition by dept), w2 as (w order by sal) order by id",
+                "1|1\n2|2\n3|2\n4|1\n5|2\n6|1\n7|2\n8|1",
+            ),
+            (
+                "select rank() over (w partition by id) from emp window w as (partition by dept)",
+                "!42P20: cannot override PARTITION BY clause of window \"w\"",
+            ),
+            (
+                "select rank() over (w order by id) from emp window w as (order by dept)",
+                "!42P20: cannot override ORDER BY clause of window \"w\"",
+            ),
+            (
+                "select rank() over w from emp",
+                "!42704: window \"w\" does not exist",
+            ),
+            (
+                "select rank() over (w) from emp",
+                "!42704: window \"w\" does not exist",
+            ),
+            (
+                "select rank() over w from emp window w as (), w as ()",
+                "!42P20: window \"w\" is already defined",
+            ),
+            (
+                "select id from emp window w as (order by rank() over ())",
+                "!42P20: window functions are not allowed in window definitions",
+            ),
+            (
+                "select lag() over () from emp",
+                "!42883: function lag() does not exist",
+            ),
+            (
+                "select lag(id, 1::bigint) over () from emp",
+                "!42883: function lag(integer, bigint) does not exist",
+            ),
+            (
+                "select lag(sal, 1, 'x') over () from emp",
+                "!22P02: invalid input syntax for type integer: \"x\"",
+            ),
+            (
+                "select lag(sal, 1, dept) over () from emp",
+                "!42883: function lag(integer, integer, text) does not exist",
+            ),
+            (
+                "select first_value('x') over () from emp limit 1",
+                "!42804: could not determine polymorphic type because input has type unknown",
+            ),
+            (
+                "select dept, lag(sum(sal)) over (order by dept) from emp group by dept order by dept",
+                "a|NULL\nb|500\nc|125\nNULL|10",
+            ),
+        ],
+    );
+}

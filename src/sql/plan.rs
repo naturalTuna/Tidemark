@@ -89,6 +89,17 @@ pub enum WindowFunc {
     RowNumber,
     Rank,
     DenseRank,
+    PercentRank,
+    CumeDist,
+    /// ntile(buckets)
+    Ntile,
+    /// lag(value [, offset [, default]]) and lead()
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    /// nth_value(value, n)
+    NthValue,
     /// An aggregate of the rows in the frame.
     Agg(Box<AggCall>),
 }

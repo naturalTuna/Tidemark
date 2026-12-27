@@ -2856,7 +2856,6 @@ impl<'a> Binder<'a> {
             || !s.cluster_by.is_empty()
             || !s.distribute_by.is_empty()
             || !s.sort_by.is_empty()
-            || !s.named_window.is_empty()
             || s.qualify.is_some()
             || !s.connect_by.is_empty()
         {
@@ -2888,6 +2887,7 @@ impl<'a> Binder<'a> {
 
         self.aggs.clear();
         self.windows = window::Windows::default();
+        self.bind_named_windows(&s.named_window, &scope)?;
         let items = self.expand_items(&s.projection, &scope, Clause::Select, top)?;
         if distinct && items.iter().any(|it| it.signal) {
             return Err(SqlError::unsupported(

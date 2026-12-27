@@ -596,6 +596,14 @@ fn window_call(c: &WindowCall, l: &[String]) -> String {
         WindowFunc::RowNumber => "row_number",
         WindowFunc::Rank => "rank",
         WindowFunc::DenseRank => "dense_rank",
+        WindowFunc::PercentRank => "percent_rank",
+        WindowFunc::CumeDist => "cume_dist",
+        WindowFunc::Ntile => "ntile",
+        WindowFunc::Lag => "lag",
+        WindowFunc::Lead => "lead",
+        WindowFunc::FirstValue => "first_value",
+        WindowFunc::LastValue => "last_value",
+        WindowFunc::NthValue => "nth_value",
     };
     let args: Vec<String> = c.args.iter().map(|a| expr(a, l)).collect();
     format!("{name}({})", args.join(", "))

@@ -4,7 +4,9 @@
 
 use sqlparser::ast;
 
-use super::{AggArgs, BExpr, Binder, Clause, Scope, code, coerce, err, known};
+use super::{
+    AggArgs, BExpr, Binder, Clause, Scope, Ty, code, coerce, common_type, err, ident, known, plain,
+};
 use crate::sql::binder::Coercion;
 use crate::sql::error::{Result, SqlError};
 use crate::sql::expr::Expr;
@@ -44,6 +46,8 @@ enum Inside {
 #[derive(Debug, Default)]
 pub(super) struct Windows {
     calls: Vec<(Definition, WindowCall)>,
+    /// The WINDOW clause.
+    named: Vec<(String, Definition)>,
     inside: Option<Inside>,
 }
 
@@ -55,7 +59,20 @@ impl Windows {
 
 /// Whether `name` is a function that needs an OVER clause.
 pub(super) fn is_window_function(name: &str) -> bool {
-    matches!(name, "row_number" | "rank" | "dense_rank")
+    matches!(
+        name,
+        "row_number"
+            | "rank"
+            | "dense_rank"
+            | "percent_rank"
+            | "cume_dist"
+            | "ntile"
+            | "lag"
+            | "lead"
+            | "first_value"
+            | "last_value"
+            | "nth_value"
+    )
 }
 
 impl Binder<'_> {
@@ -147,30 +164,133 @@ impl Binder<'_> {
             .iter()
             .map(|a| self.bind_expr(a, scope, Clause::Select))
             .collect::<Result<Vec<_>>>()?;
-        let func = match (name, args.as_slice()) {
-            ("row_number", []) => WindowFunc::RowNumber,
-            ("rank", []) => WindowFunc::Rank,
-            ("dense_rank", []) => WindowFunc::DenseRank,
+        let tys: Vec<String> = args.iter().map(|a| a.ty.name()).collect();
+        let no_func = || {
+            err(
+                code::UNDEFINED_FUNCTION,
+                format!("function {name}({}) does not exist", tys.join(", ")),
+            )
+        };
+        let int4 = |b: BExpr| match b.ty {
+            Ty::Known(DataType::Int4) | Ty::Unknown => {
+                coerce(b, DataType::Int4, Coercion::Implicit)
+            }
+            _ => Err(no_func()),
+        };
+        let func = match name {
+            "row_number" => WindowFunc::RowNumber,
+            "rank" => WindowFunc::Rank,
+            "dense_rank" => WindowFunc::DenseRank,
+            "percent_rank" => WindowFunc::PercentRank,
+            "cume_dist" => WindowFunc::CumeDist,
+            "ntile" => WindowFunc::Ntile,
+            "lag" => WindowFunc::Lag,
+            "lead" => WindowFunc::Lead,
+            "first_value" => WindowFunc::FirstValue,
+            "last_value" => WindowFunc::LastValue,
+            "nth_value" => WindowFunc::NthValue,
+            _ => return Err(no_func()),
+        };
+        let max = match func {
+            WindowFunc::Ntile | WindowFunc::FirstValue | WindowFunc::LastValue => 1,
+            WindowFunc::NthValue => 2,
+            WindowFunc::Lag | WindowFunc::Lead => 3,
+            _ => 0,
+        };
+        let min = match func {
+            WindowFunc::Lag | WindowFunc::Lead => 1,
+            _ => max,
+        };
+        if args.len() < min || args.len() > max {
+            return Err(no_func());
+        }
+        let mut args = args.into_iter();
+        let mut bound = Vec::new();
+        let ty = match func {
+            WindowFunc::Ntile => {
+                bound.extend(args.next().map(int4).transpose()?);
+                DataType::Int4
+            }
+            WindowFunc::PercentRank | WindowFunc::CumeDist => DataType::Float8,
+            WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => DataType::Int8,
             _ => {
-                let tys: Vec<String> = args.iter().map(|a| a.ty.name()).collect();
-                return Err(err(
-                    code::UNDEFINED_FUNCTION,
-                    format!("function {name}({}) does not exist", tys.join(", ")),
-                ));
+                let (value, n, default) = (args.next(), args.next(), args.next());
+                let value = value.ok_or_else(no_func)?;
+                let value_ty = match &default {
+                    Some(d) if value.ty == Ty::Unknown => &d.ty,
+                    _ => &value.ty,
+                };
+                if *value_ty == Ty::Unknown {
+                    return Err(err(
+                        code::DATATYPE_MISMATCH,
+                        "could not determine polymorphic type because input has type unknown",
+                    ));
+                }
+                let ty = match &default {
+                    Some(d) => common_type(&[&value.ty, &d.ty], name)
+                        .and_then(|t| known(&t).map(plain))
+                        .map_err(|_| no_func())?,
+                    None => plain(known(&value.ty)?),
+                };
+                bound.push(coerce(value, ty, Coercion::Implicit)?);
+                bound.extend(n.map(int4).transpose()?);
+                if let Some(d) = default {
+                    bound.push(coerce(d, ty, Coercion::Implicit)?);
+                }
+                ty
             }
         };
         Ok(WindowCall {
             func,
-            args: Vec::new(),
-            ty: DataType::Int8,
+            args: bound,
+            ty,
         })
     }
 
+    /// Binds the WINDOW clause of a select.
+    pub(super) fn bind_named_windows(
+        &mut self,
+        named: &[ast::NamedWindowDefinition],
+        scope: &Scope,
+    ) -> Result<()> {
+        for ast::NamedWindowDefinition(name, def) in named {
+            let name = ident(name);
+            if self.windows.named.iter().any(|(n, _)| *n == name) {
+                return Err(err(
+                    code::WINDOWING_ERROR,
+                    format!("window \"{name}\" is already defined"),
+                ));
+            }
+            let ast::NamedWindowExpr::WindowSpec(spec) = def else {
+                return Err(SqlError::unsupported(format!("WINDOW {name} AS {def}")));
+            };
+            self.windows.inside = Some(Inside::Definition);
+            let def = self.window_spec(spec, scope);
+            self.windows.inside = None;
+            self.windows.named.push((name, def?));
+        }
+        Ok(())
+    }
+
+    fn named_window(&self, name: &ast::Ident) -> Result<Definition> {
+        let name = ident(name);
+        match self.windows.named.iter().find(|(n, _)| *n == name) {
+            Some((_, d)) => Ok(d.clone()),
+            None => Err(err(
+                code::UNDEFINED_OBJECT,
+                format!("window \"{name}\" does not exist"),
+            )),
+        }
+    }
+
     fn window_definition(&mut self, over: &ast::WindowType, scope: &Scope) -> Result<Definition> {
-        let spec = match over {
-            ast::WindowType::WindowSpec(s) if s.window_name.is_none() => s,
-            _ => return Err(SqlError::unsupported("a named window")),
-        };
+        match over {
+            ast::WindowType::WindowSpec(s) => self.window_spec(s, scope),
+            ast::WindowType::NamedWindow(n) => self.named_window(n),
+        }
+    }
+
+    fn window_spec(&mut self, spec: &ast::WindowSpec, scope: &Scope) -> Result<Definition> {
         if spec.window_frame.is_some() {
             return Err(SqlError::unsupported("a window frame"));
         }
@@ -183,10 +303,32 @@ impl Binder<'_> {
                 coerce(b, ty, Coercion::Implicit)
             })
             .collect::<Result<_>>()?;
-        Ok(Definition {
+        let mut def = Definition {
             partition,
             order: self.agg_order(&spec.order_by, scope)?,
-        })
+        };
+        // A window built on another takes its PARTITION BY and may only
+        // add an ORDER BY.
+        if let Some(n) = &spec.window_name {
+            let base = self.named_window(n)?;
+            let refuse = |what: &str| {
+                Err(err(
+                    code::WINDOWING_ERROR,
+                    format!("cannot {what} window \"{}\"", ident(n)),
+                ))
+            };
+            if !def.partition.is_empty() {
+                return refuse("override PARTITION BY clause of");
+            }
+            if !def.order.is_empty() && !base.order.is_empty() {
+                return refuse("override ORDER BY clause of");
+            }
+            def.partition = base.partition;
+            if def.order.is_empty() {
+                def.order = base.order;
+            }
+        }
+        Ok(def)
     }
 
     /// Puts the window nodes for the calls bound so far above `plan`.

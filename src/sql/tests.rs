@@ -1661,8 +1661,10 @@ fn statement_timeout_and_pg_sleep() {
     assert_eq!(e.message, "canceling statement due to statement timeout");
     // Well before the sleep's own end (far above any scheduling stall).
     assert!(start.elapsed() < Duration::from_secs(300));
-    // Per statement: two statements of one message each get 100ms.
-    ok(&mut s, "SELECT pg_sleep(0.06); SELECT pg_sleep(0.06)");
+    // Per statement: two statements of one message each get 2s, which one
+    // of them does not reach even after a stall of most of a second.
+    ok(&mut s, "SET statement_timeout = '2s'");
+    ok(&mut s, "SELECT pg_sleep(1.1); SELECT pg_sleep(1.1)");
 
     // A long scan stops between rows.
     // 10^9 row combinations: far more than a test could scan in time.

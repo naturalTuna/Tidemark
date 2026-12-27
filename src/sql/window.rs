@@ -3,12 +3,16 @@
 //! functions to each row.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::error::Result;
-use super::exec::{ExecEnv, Operator, Row, compare_keys, eval_all, group_key};
+use super::error::{Result, SqlError};
+use super::exec::{
+    CHECK_EVERY, ExecEnv, Operator, Row, acc_init, acc_result, acc_row, compare_keys, eval_all,
+    group_key,
+};
 use super::expr::Expr;
-use super::plan::{SortKey, WindowCall, WindowFunc};
+use super::plan::{AggCall, SortKey, WindowCall, WindowFunc};
 use crate::types::Value;
 
 pub(super) struct Window {
@@ -56,6 +60,11 @@ impl Partition {
     /// The first row of row `i`'s peer group.
     fn peer_start(&self, i: usize) -> usize {
         self.peers[self.group[i]]
+    }
+
+    /// The end of row `i`'s peer group.
+    fn peer_end(&self, i: usize) -> usize {
+        self.peers[self.group[i] + 1]
     }
 }
 
@@ -110,13 +119,52 @@ impl Window {
         Ok(rows)
     }
 
+    /// `call` over each row's frame. A frame that only grew at its end
+    /// adds the new rows to the last one's state; any other is computed
+    /// from its first row.
+    fn aggregate(&self, call: &AggCall, p: &Partition) -> Result<Vec<Value>> {
+        let mut out: Vec<Value> = Vec::with_capacity(p.rows.len());
+        let mut acc = acc_init(call);
+        let mut seen = HashSet::new();
+        let (mut lo, mut hi) = (0, 0);
+        let mut added = 0;
+        for i in 0..p.rows.len() {
+            let (start, end) = (0, p.peer_end(i));
+            if (start, end) == (lo, hi)
+                && let Some(last) = out.last()
+            {
+                out.push(last.clone());
+                continue;
+            }
+            if start != lo || end < hi {
+                acc = acc_init(call);
+                hi = start;
+            }
+            lo = start;
+            for row in &p.rows[hi..end] {
+                added += 1;
+                if added % CHECK_EVERY == 0 {
+                    self.env.check()?;
+                }
+                acc_row(&mut acc, &mut seen, call, row)?;
+            }
+            hi = end;
+            out.push(acc_result(acc.clone(), call)?);
+        }
+        Ok(out)
+    }
+
     /// The results of `call` for each row of `p`.
     fn call(&self, call: &WindowCall, p: &Partition) -> Result<Vec<Value>> {
         let n = p.rows.len();
         let int = |i: usize| Value::Int8(i as i64);
+        if let WindowFunc::Agg(a) = &call.func {
+            return self.aggregate(a, p);
+        }
         (0..n)
             .map(|i| {
                 Ok(match call.func {
+                    WindowFunc::Agg(_) => return Err(SqlError::internal("aggregate window")),
                     WindowFunc::RowNumber => int(i + 1),
                     WindowFunc::Rank => int(p.peer_start(i) + 1),
                     WindowFunc::DenseRank => int(p.group[i] + 1),

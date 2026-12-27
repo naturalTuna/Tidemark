@@ -61,7 +61,7 @@ impl ExecEnv {
 /// How many inner iterations an operator runs between interrupt checks
 /// when it produces no row (a nested loop whose join condition rarely
 /// matches, an index range being collected).
-const CHECK_EVERY: usize = 1024;
+pub(super) const CHECK_EVERY: usize = 1024;
 
 /// Appends a hashable encoding of `vals` in which equal values (by SQL
 /// equality, with NULLs equal to each other as in GROUP BY and DISTINCT)
@@ -512,7 +512,7 @@ impl Operator for HashJoin {
 
 /// Running state of one aggregate in one group.
 #[derive(Debug, Clone)]
-enum Acc {
+pub(super) enum Acc {
     Count(i64),
     SumInt(Option<i64>),
     SumFloat(Option<f64>),
@@ -534,13 +534,13 @@ enum Acc {
 }
 
 #[derive(Debug, Clone)]
-struct Piece {
+pub(super) struct Piece {
     text: String,
     separator: String,
     keys: Row,
 }
 
-fn acc_init(call: &AggCall) -> Acc {
+pub(super) fn acc_init(call: &AggCall) -> Acc {
     match call.func {
         AggFunc::CountStar | AggFunc::Count => Acc::Count(0),
         AggFunc::Sum => match call.ty {
@@ -682,7 +682,7 @@ fn join_strings(mut pieces: Vec<Piece>, order: &[SortKey], distinct: bool) -> Va
     Value::Text(out)
 }
 
-fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
+pub(super) fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
     Ok(match acc {
         Acc::Bool(b) => b.map_or(Value::Null, Value::Bool),
         Acc::Strings(p) => join_strings(p, &call.order, call.distinct),
@@ -696,6 +696,58 @@ fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
         Acc::AvgNumeric { sum, n } => Value::Numeric(sum.div(&Numeric::from_i64(n))?),
         Acc::MinMax(v) => v.unwrap_or(Value::Null),
     })
+}
+
+/// Adds `row` to the aggregate `call`. `seen` holds the values a DISTINCT
+/// aggregate has had.
+pub(super) fn acc_row(
+    acc: &mut Acc,
+    seen: &mut HashSet<Vec<u8>>,
+    call: &AggCall,
+    row: &[Value],
+) -> Result<()> {
+    if !passes(&call.filter, row)? {
+        return Ok(());
+    }
+    let v = match &call.arg {
+        Some(a) => a.eval(row)?,
+        None => Value::Null,
+    };
+    let separator = match &call.separator {
+        Some(s) => s.eval(row)?,
+        None => Value::Null,
+    };
+    if call.distinct {
+        if v.is_null() {
+            return Ok(());
+        }
+        let mut dk = Vec::new();
+        group_key(std::slice::from_ref(&v), &mut dk);
+        if call.separator.is_some() {
+            group_key(std::slice::from_ref(&separator), &mut dk);
+        }
+        if !seen.insert(dk) {
+            return Ok(());
+        }
+    }
+    if let Acc::Strings(pieces) = acc {
+        if let Value::Text(text) = v {
+            pieces.push(Piece {
+                text,
+                separator: match separator {
+                    Value::Text(s) => s,
+                    _ => String::new(),
+                },
+                keys: call
+                    .order
+                    .iter()
+                    .map(|k| k.expr.eval(row))
+                    .collect::<Result<_>>()?,
+            });
+        }
+        return Ok(());
+    }
+    acc_add(acc, call.func, v)
 }
 
 struct Group {
@@ -740,48 +792,7 @@ impl Aggregate {
             };
             let g = &mut groups[gi];
             for (i, call) in self.aggs.iter().enumerate() {
-                if !passes(&call.filter, &row)? {
-                    continue;
-                }
-                let v = match &call.arg {
-                    Some(a) => a.eval(&row)?,
-                    None => Value::Null,
-                };
-                let separator = match &call.separator {
-                    Some(s) => s.eval(&row)?,
-                    None => Value::Null,
-                };
-                if call.distinct {
-                    if v.is_null() {
-                        continue;
-                    }
-                    let mut dk = Vec::new();
-                    group_key(std::slice::from_ref(&v), &mut dk);
-                    if call.separator.is_some() {
-                        group_key(std::slice::from_ref(&separator), &mut dk);
-                    }
-                    if !g.seen[i].insert(dk) {
-                        continue;
-                    }
-                }
-                if let Acc::Strings(pieces) = &mut g.accs[i] {
-                    if let Value::Text(text) = v {
-                        pieces.push(Piece {
-                            text,
-                            separator: match separator {
-                                Value::Text(s) => s,
-                                _ => String::new(),
-                            },
-                            keys: call
-                                .order
-                                .iter()
-                                .map(|k| k.expr.eval(&row))
-                                .collect::<Result<_>>()?,
-                        });
-                    }
-                    continue;
-                }
-                acc_add(&mut g.accs[i], call.func, v)?;
+                acc_row(&mut g.accs[i], &mut g.seen[i], call, &row)?;
             }
         }
         groups

@@ -4,7 +4,7 @@
 
 use sqlparser::ast;
 
-use super::{BExpr, Binder, Clause, Scope, code, coerce, err, known};
+use super::{AggArgs, BExpr, Binder, Clause, Scope, code, coerce, err, known};
 use crate::sql::binder::Coercion;
 use crate::sql::error::{Result, SqlError};
 use crate::sql::expr::Expr;
@@ -59,14 +59,14 @@ pub(super) fn is_window_function(name: &str) -> bool {
 }
 
 impl Binder<'_> {
-    /// Binds the window call `name(args) OVER over`.
+    /// Binds a function call with OVER; `call` binds the function and its
+    /// arguments.
     pub(super) fn bind_window(
         &mut self,
-        name: &str,
-        args: &[&ast::Expr],
         over: &ast::WindowType,
         scope: &Scope,
         clause: Clause,
+        call: impl FnOnce(&mut Self) -> Result<WindowCall>,
     ) -> Result<BExpr> {
         if self.in_agg {
             return Err(err(
@@ -96,7 +96,7 @@ impl Binder<'_> {
             ));
         }
         self.windows.inside = Some(Inside::Arguments);
-        let call = self.window_call(name, args, scope);
+        let call = call(self);
         self.windows.inside = Some(Inside::Definition);
         let def = call.and_then(|c| Ok((self.window_definition(over, scope)?, c)));
         self.windows.inside = None;
@@ -113,8 +113,31 @@ impl Binder<'_> {
         Ok(BExpr::known(Expr::Column(WIN_MARK + i), ty))
     }
 
-    /// The function and its arguments.
-    fn window_call(
+    /// An aggregate over the row's window frame.
+    pub(super) fn window_agg_call(
+        &mut self,
+        name: &str,
+        a: &AggArgs<'_>,
+        scope: &Scope,
+    ) -> Result<WindowCall> {
+        if a.distinct {
+            return Err(SqlError::unsupported("DISTINCT for window functions"));
+        }
+        if !a.order.is_empty() {
+            return Err(SqlError::unsupported(
+                "aggregate ORDER BY for window functions",
+            ));
+        }
+        let call = self.agg_call(name, a, scope, false)?;
+        Ok(WindowCall {
+            ty: call.ty,
+            func: WindowFunc::Agg(Box::new(call)),
+            args: Vec::new(),
+        })
+    }
+
+    /// A window function and its arguments.
+    pub(super) fn window_call(
         &mut self,
         name: &str,
         args: &[&ast::Expr],
@@ -179,11 +202,10 @@ impl Binder<'_> {
         // Calls with the same definition share a node.
         let mut nodes: Vec<(Definition, Vec<(usize, WindowCall)>)> = Vec::new();
         for (i, (mut def, mut call)) in calls.into_iter().enumerate() {
-            for e in def
-                .partition
-                .iter_mut()
+            for e in call
+                .exprs_mut()
+                .chain(&mut def.partition)
                 .chain(def.order.iter_mut().map(|k| &mut k.expr))
-                .chain(call.exprs_mut())
             {
                 *e = finish(self, e)?;
             }

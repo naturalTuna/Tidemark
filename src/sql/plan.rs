@@ -72,14 +72,25 @@ impl AggCall {
             .chain(self.order.iter().map(|k| &k.expr))
             .chain(&self.filter)
     }
+
+    /// The same, to change.
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.arg
+            .iter_mut()
+            .chain(&mut self.separator)
+            .chain(self.order.iter_mut().map(|k| &mut k.expr))
+            .chain(&mut self.filter)
+    }
 }
 
-/// A window function other than an aggregate.
+/// What a window call computes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowFunc {
     RowNumber,
     Rank,
     DenseRank,
+    /// An aggregate of the rows in the frame.
+    Agg(Box<AggCall>),
 }
 
 /// One window function call, computed for each row.
@@ -95,12 +106,20 @@ pub struct WindowCall {
 impl WindowCall {
     /// Every expression of the call, over the window's input row.
     pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
-        self.args.iter()
+        let agg = match &self.func {
+            WindowFunc::Agg(a) => Some(a.exprs()),
+            _ => None,
+        };
+        self.args.iter().chain(agg.into_iter().flatten())
     }
 
     /// The same, to change.
     pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
-        self.args.iter_mut()
+        let agg = match &mut self.func {
+            WindowFunc::Agg(a) => Some(a.exprs_mut()),
+            _ => None,
+        };
+        self.args.iter_mut().chain(agg.into_iter().flatten())
     }
 }
 
@@ -398,12 +417,7 @@ impl Plan {
             } => {
                 group_by.iter_mut().try_for_each(&mut *f)?;
                 for a in aggs {
-                    opt(&mut a.arg, f)?;
-                    opt(&mut a.separator, f)?;
-                    opt(&mut a.filter, f)?;
-                    for k in &mut a.order {
-                        f(&mut k.expr)?;
-                    }
+                    a.exprs_mut().try_for_each(&mut *f)?;
                 }
                 input.for_each_expr(f)
             }

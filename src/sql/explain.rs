@@ -591,7 +591,8 @@ fn window(partition: &[Expr], order: &[SortKey], l: &[String]) -> String {
 }
 
 fn window_call(c: &WindowCall, l: &[String]) -> String {
-    let name = match c.func {
+    let name = match &c.func {
+        WindowFunc::Agg(a) => return agg(a, l),
         WindowFunc::RowNumber => "row_number",
         WindowFunc::Rank => "rank",
         WindowFunc::DenseRank => "dense_rank",

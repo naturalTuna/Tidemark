@@ -118,3 +118,98 @@ fn ranking_functions_answer_as_postgres() {
         ],
     );
 }
+
+#[test]
+fn aggregates_over_windows_answer_as_postgres() {
+    check(
+        EMP,
+        &[
+            (
+                "select id, sum(sal) over (order by id), count(*) over (), avg(bonus) over (partition by dept) from emp order by id",
+                "1|100|8|1.8750000000000000\n2|300|8|1.8750000000000000\n3|500|8|1.8750000000000000\n4|550|8|1.5000000000000000\n5|625|8|1.5000000000000000\n6|700|8|1.00000000000000000000\n7|700|8|1.00000000000000000000\n8|710|8|5.0000000000000000",
+            ),
+            (
+                "select id, sum(sal) over (order by sal), max(dept) over (order by sal) from emp order by id",
+                "1|310|c\n2|710|c\n3|710|c\n4|60|c\n5|210|c\n6|210|c\n7|710|c\n8|10|c",
+            ),
+            (
+                "select id, count(*) filter (where sal > 60) over (order by id), min(sal) over (partition by dept order by id desc) from emp order by id",
+                "1|1|100\n2|2|200\n3|3|200\n4|3|50\n5|4|75\n6|5|75\n7|5|NULL\n8|5|10",
+            ),
+            (
+                "select id, string_agg(dept, '-') over (order by id), bool_or(sal > 150) over (order by id) from emp order by id",
+                "1|a|f\n2|a-a|t\n3|a-a-a|t\n4|a-a-a-b|t\n5|a-a-a-b-b|t\n6|a-a-a-b-b|t\n7|a-a-a-b-b|t\n8|a-a-a-b-b-c|t",
+            ),
+            (
+                "select dept, sum(sal), sum(sum(sal)) over (order by dept), round(100.0 * sum(sal) / sum(sum(sal)) over (), 1) from emp group by dept order by dept",
+                "a|500|500|70.4\nb|125|625|17.6\nc|10|635|1.4\nNULL|75|710|10.6",
+            ),
+            (
+                "select id, sal - avg(sal) over (partition by dept) from emp order by id",
+                "1|-66.6666666666666667\n2|33.3333333333333333\n3|33.3333333333333333\n4|-12.5000000000000000\n5|12.5000000000000000\n6|0.0000000000000000\n7|NULL\n8|0.0000000000000000",
+            ),
+            (
+                "select sum(sal) over (order by id), sum(sal) from emp",
+                "!42803: column \"emp.sal\" must appear in the GROUP BY clause or be used in an aggregate function",
+            ),
+            (
+                "select sum(sum(sal)) from emp",
+                "!42803: aggregate function calls cannot be nested",
+            ),
+            (
+                "select sum(sum(sal) over ()) from emp",
+                "!42803: aggregate function calls cannot contain window function calls",
+            ),
+            (
+                "select sum(sal) filter (where count(*) > 1) over () from emp",
+                "!42803: aggregate functions are not allowed in FILTER",
+            ),
+            (
+                "select count(*) over (partition by sal > 60), id from emp order by id",
+                "5|1\n5|2\n5|3\n2|4\n5|5\n5|6\n1|7\n2|8",
+            ),
+            (
+                "select id, sum(id) over (partition by dept), sum(id) over (partition by dept order by id), sum(id) over (order by id) from emp order by id",
+                "1|6|1|1\n2|6|3|3\n3|6|6|6\n4|9|4|10\n5|9|9|15\n6|13|6|21\n7|13|13|28\n8|8|8|36",
+            ),
+            (
+                "select sum(2147483647) over (order by id) from emp order by id",
+                "2147483647\n4294967294\n6442450941\n8589934588\n10737418235\n12884901882\n15032385529\n17179869176",
+            ),
+            ("select count(*) over () from emp where false", ""),
+            (
+                "select distinct dept, count(*) over (partition by dept) from emp order by 1",
+                "a|3\nb|2\nc|1\nNULL|2",
+            ),
+            (
+                "insert into emp select id + 100, dept, sum(sal) over (partition by dept), 0 from emp where id < 4 returning id, sal",
+                "101|500\n102|500\n103|500",
+            ),
+            (
+                "delete from emp where id in (select id from (select id, row_number() over (order by id desc) r from emp) x where r <= 3) returning id",
+                "101\n102\n103",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn what_windows_refuse() {
+    check(
+        EMP,
+        &[
+            (
+                "select count(distinct sal) over () from emp",
+                "!0A000: DISTINCT for window functions is not supported",
+            ),
+            (
+                "select string_agg(dept, ',' order by id) over () from emp",
+                "!0A000: aggregate ORDER BY for window functions is not supported",
+            ),
+            (
+                "select rank() filter (where id > 1) over () from emp",
+                "!0A000: FILTER for non-aggregate window functions is not supported",
+            ),
+        ],
+    );
+}

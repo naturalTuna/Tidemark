@@ -4273,6 +4273,11 @@ impl<'a> Binder<'a> {
                 | "bool_or"
                 | "every"
         );
+        if f.filter.is_some() && window::is_window_function(&name) {
+            return Err(SqlError::unsupported(
+                "FILTER for non-aggregate window functions",
+            ));
+        }
         if f.filter.is_some() && !aggregate {
             return Err(err(
                 code::WRONG_OBJECT_TYPE,
@@ -4320,19 +4325,17 @@ impl<'a> Binder<'a> {
             if star || distinct {
                 return Err(SqlError::unsupported(format!("function call {f}")));
             }
-            return self.bind_window(&name, &arg_asts, over, scope, clause);
-        }
-        if f.over.is_some() {
-            return Err(if aggregate {
-                SqlError::unsupported(format!("function call {f}"))
-            } else {
-                err(
-                    code::WRONG_OBJECT_TYPE,
-                    format!(
-                        "OVER specified, but {name} is not a window function nor an aggregate function"
-                    ),
-                )
+            return self.bind_window(over, scope, clause, |b| {
+                b.window_call(&name, &arg_asts, scope)
             });
+        }
+        if f.over.is_some() && !aggregate {
+            return Err(err(
+                code::WRONG_OBJECT_TYPE,
+                format!(
+                    "OVER specified, but {name} is not a window function nor an aggregate function"
+                ),
+            ));
         }
         if aggregate {
             let args = AggArgs {
@@ -4342,6 +4345,11 @@ impl<'a> Binder<'a> {
                 order,
                 filter: f.filter.as_deref(),
             };
+            if let Some(over) = &f.over {
+                return self.bind_window(over, scope, clause, |b| {
+                    b.window_agg_call(&name, &args, scope)
+                });
+            }
             return self.bind_aggregate(&name, &args, scope, clause);
         }
         if star || distinct {
@@ -4572,13 +4580,6 @@ impl<'a> Binder<'a> {
         scope: &Scope,
         clause: Clause,
     ) -> Result<BExpr> {
-        let &AggArgs {
-            star,
-            distinct,
-            args,
-            order,
-            filter,
-        } = a;
         if !matches!(clause, Clause::Select | Clause::Having) {
             return Err(err(
                 code::GROUPING_ERROR,
@@ -4591,6 +4592,34 @@ impl<'a> Binder<'a> {
                 "aggregate function calls cannot be nested",
             ));
         }
+        let call = self.agg_call(name, a, scope, true)?;
+        let ty = call.ty;
+        let i = match self.aggs.iter().position(|c| *c == call) {
+            Some(i) => i,
+            None => {
+                self.aggs.push(call);
+                self.aggs.len() - 1
+            }
+        };
+        Ok(BExpr::known(Expr::Column(AGG_MARK + i), ty))
+    }
+
+    /// Binds an aggregate's arguments. `nested` refuses aggregates in them;
+    /// those of an aggregate used as a window function may have some.
+    fn agg_call(
+        &mut self,
+        name: &str,
+        a: &AggArgs<'_>,
+        scope: &Scope,
+        nested: bool,
+    ) -> Result<AggCall> {
+        let &AggArgs {
+            star,
+            distinct,
+            args,
+            order,
+            filter,
+        } = a;
         let filter = match filter {
             Some(f) => Some(self.bind_bool(f, scope, Clause::Filter)?),
             None => None,
@@ -4615,7 +4644,7 @@ impl<'a> Binder<'a> {
             let (a, separator) = match args {
                 [a] if name != "string_agg" => (a, None),
                 [a, s] if name == "string_agg" => {
-                    self.in_agg = true;
+                    self.in_agg = nested;
                     let s = self.bind_expr(s, scope, Clause::Select);
                     self.in_agg = false;
                     let s = s?;
@@ -4637,7 +4666,7 @@ impl<'a> Binder<'a> {
                     ));
                 }
             };
-            self.in_agg = true;
+            self.in_agg = nested;
             let b = self.bind_expr(a, scope, Clause::Select);
             self.in_agg = false;
             let b = b?;
@@ -4700,7 +4729,7 @@ impl<'a> Binder<'a> {
                 order: Vec::new(),
             }
         };
-        self.in_agg = true;
+        self.in_agg = nested;
         let order = self.agg_order(order, scope);
         self.in_agg = false;
         let order = order?;
@@ -4718,15 +4747,7 @@ impl<'a> Binder<'a> {
         if call.func == AggFunc::StringAgg {
             call.order = order;
         }
-        let ty = call.ty;
-        let i = match self.aggs.iter().position(|c| *c == call) {
-            Some(i) => i,
-            None => {
-                self.aggs.push(call);
-                self.aggs.len() - 1
-            }
-        };
-        Ok(BExpr::known(Expr::Column(AGG_MARK + i), ty))
+        Ok(call)
     }
 }
 

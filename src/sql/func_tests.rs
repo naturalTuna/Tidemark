@@ -27,6 +27,21 @@ pub(super) fn answer(s: &mut Session, sql: &str) -> String {
     }
 }
 
+/// Runs `setup`, then each statement, and compares the answers.
+pub(super) fn check(setup: &str, cases: &[(&str, &str)]) {
+    let db = db();
+    let mut s = db.session();
+    s.execute(setup).unwrap();
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(sql, want)| {
+            let got = answer(&mut s, sql);
+            (got != *want).then(|| format!("{sql}\n  got:  {got:?}\n  want: {want:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn functions_answer_as_postgres() {
     let db = db();

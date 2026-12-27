@@ -143,7 +143,7 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::DropRole { .. } => "DROP ROLE",
             Utility::Grant(g) if g.revoke => "REVOKE",
             Utility::Grant(_) => "GRANT",
-            Utility::AlterOwner { .. } => "ALTER TABLE",
+            Utility::AlterOwner { .. } | Utility::AlterTable { .. } => "ALTER TABLE",
         },
     })
 }
@@ -503,7 +503,7 @@ pub struct CopyOut {
 }
 
 impl QueryResult {
-    fn tag(tag: impl Into<String>) -> Self {
+    pub(super) fn tag(tag: impl Into<String>) -> Self {
         Self {
             copy_out: None,
             columns: Vec::new(),
@@ -514,7 +514,7 @@ impl QueryResult {
         }
     }
 
-    fn with_notice(mut self, n: impl Into<String>) -> Self {
+    pub(super) fn with_notice(mut self, n: impl Into<String>) -> Self {
         self.notices.push(n.into());
         self
     }
@@ -759,6 +759,10 @@ impl Session {
                 b.xact_start = None;
             }
         });
+    }
+
+    pub(super) fn catalog(&self) -> &Catalog {
+        &self.db.catalog
     }
 
     pub fn user(&self) -> &str {
@@ -2125,6 +2129,11 @@ impl Session {
                     .into_iter()
                     .fold(QueryResult::tag(tag), QueryResult::with_notice))
             }
+            Utility::AlterTable {
+                table,
+                ops,
+                if_exists,
+            } => super::alter::alter_table(self, txn, table, *if_exists, ops),
             Utility::AlterOwner {
                 table,
                 owner,
@@ -3071,6 +3080,7 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
                 | Utility::DropRole { .. }
                 | Utility::Grant(_)
                 | Utility::AlterOwner { .. }
+                | Utility::AlterTable { .. }
         ),
     }
 }
@@ -3123,7 +3133,7 @@ fn stored_password(given: Option<&str>) -> Result<(Option<String>, Option<String
 }
 
 /// A system view's name is taken (the view would hide the relation).
-fn check_not_view(name: &str) -> Result<()> {
+pub(super) fn check_not_view(name: &str) -> Result<()> {
     if sysviews::is_view(name) {
         return Err(SqlError::new(
             code::DUPLICATE_TABLE,

@@ -8,6 +8,7 @@
 //! 30); a transaction that has changed the catalogs reads them with its own
 //! snapshot instead, so it sees its own uncommitted DDL.
 
+mod alter;
 mod cache;
 mod privilege;
 pub mod schema;

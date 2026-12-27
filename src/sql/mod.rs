@@ -8,6 +8,7 @@ pub mod expr;
 pub use error::{Result, SqlError};
 pub mod access;
 pub mod activity;
+pub mod alter;
 pub mod autovacuum;
 pub mod binder;
 pub mod copy;
@@ -27,6 +28,8 @@ pub mod writer;
 
 #[cfg(test)]
 mod access_tests;
+#[cfg(test)]
+mod alter_tests;
 #[cfg(test)]
 mod copy_tests;
 #[cfg(test)]

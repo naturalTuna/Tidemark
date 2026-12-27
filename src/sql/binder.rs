@@ -289,6 +289,12 @@ pub enum Utility {
     },
     /// GRANT or REVOKE of table privileges.
     Grant(GrantStmt),
+    /// ALTER TABLE, except OWNER TO.
+    AlterTable {
+        table: String,
+        ops: Vec<super::alter::AlterOp>,
+        if_exists: bool,
+    },
     /// ALTER TABLE ... OWNER TO.
     AlterOwner {
         table: String,
@@ -1007,11 +1013,22 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             on_cluster: None,
             table_type: None,
             ..
-        }) if let [ast::AlterTableOperation::OwnerTo { new_owner }] = operations.as_slice() => {
-            Utility::AlterOwner {
-                table: object_name(name)?,
-                owner: access::new_owner(new_owner),
-                if_exists: *if_exists,
+        }) => {
+            if let [ast::AlterTableOperation::OwnerTo { new_owner }] = operations.as_slice() {
+                Utility::AlterOwner {
+                    table: object_name(name)?,
+                    owner: access::new_owner(new_owner),
+                    if_exists: *if_exists,
+                }
+            } else {
+                Utility::AlterTable {
+                    table: object_name(name)?,
+                    ops: operations
+                        .iter()
+                        .map(super::alter::action)
+                        .collect::<Result<_>>()?,
+                    if_exists: *if_exists,
+                }
             }
         }
         S::AlterRole {

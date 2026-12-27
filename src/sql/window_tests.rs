@@ -1,26 +1,11 @@
 //! Window functions against PostgreSQL 18's answers: each expected value
 //! was printed by `psql -At` for the same statement.
 
-use super::func_tests::answer;
+use super::func_tests::{answer, check};
 use super::tests::db;
 
 const EMP: &str = "create table emp (id int primary key, dept text, sal int, bonus numeric(8,2));
 insert into emp values (1,'a',100,1.50),(2,'a',200,null),(3,'a',200,2.25),(4,'b',50,0),(5,'b',75,3),(6,null,75,1),(7,null,null,null),(8,'c',10,5)";
-
-/// Runs `setup`, then each statement, and compares the answers.
-fn check(setup: &str, cases: &[(&str, &str)]) {
-    let db = db();
-    let mut s = db.session();
-    s.execute(setup).unwrap();
-    let wrong: Vec<String> = cases
-        .iter()
-        .filter_map(|(sql, want)| {
-            let got = answer(&mut s, sql);
-            (got != *want).then(|| format!("{sql}\n  got:  {got:?}\n  want: {want:?}"))
-        })
-        .collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
 
 #[test]
 fn ranking_functions_answer_as_postgres() {

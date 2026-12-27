@@ -223,3 +223,121 @@ fn added_columns_answer_as_postgres() {
         ],
     );
 }
+
+#[test]
+fn dropped_columns_answer_as_postgres() {
+    check(
+        "create table p (junk int, a int primary key, b int, c text, u int unique, check (b > 0), constraint ab check (a > b)); insert into p values (0,10,1,'x',100),(0,20,2,'y',200),(0,30,3,null,300); create index pbc on p (b, c); create index pc on p (c); create table k (id int primary key, z int, pa int references p on delete cascade, pu int references p (u)); insert into k values (1,0,10,100),(2,0,20,null);",
+        &[
+            ("alter table p drop column junk", ""),
+            (
+                "select * from p order by a",
+                "10|1|x|100\n20|2|y|200\n30|3|NULL|300",
+            ),
+            ("select a from p where c = 'y'", "20"),
+            ("select a from p where u = 300", "30"),
+            (
+                "insert into k values (3,0,99,null)",
+                "!23503: insert or update on table \"k\" violates foreign key constraint \"k_pa_fkey\"",
+            ),
+            ("insert into k values (3,0,30,300)", ""),
+            (
+                "insert into p values (10,1,'x',1)",
+                "!23505: duplicate key value violates unique constraint \"p_pkey\"",
+            ),
+            (
+                "insert into p values (40,1,'x',100)",
+                "!23505: duplicate key value violates unique constraint \"p_u_key\"",
+            ),
+            (
+                "insert into p values (40,-1,'x',400)",
+                "!23514: new row for relation \"p\" violates check constraint \"p_b_check\"",
+            ),
+            (
+                "insert into p values (40,41,'x',400)",
+                "!23514: new row for relation \"p\" violates check constraint \"ab\"",
+            ),
+            ("alter table p drop b", ""),
+            ("insert into p values (40,'z',400) returning *", "40|z|400"),
+            ("insert into p values (1,'z',401) returning *", "1|z|401"),
+            ("alter table k drop column z", ""),
+            (
+                "select * from k order by id",
+                "1|10|100\n2|20|NULL\n3|30|300",
+            ),
+            ("delete from p where a = 20", ""),
+            ("select * from k order by id", "1|10|100\n3|30|300"),
+            ("delete from p where a = 30", ""),
+            (
+                "alter table p drop column a",
+                "!2BP01: cannot drop column a of table p because other objects depend on it",
+            ),
+            (
+                "alter table p drop column u restrict",
+                "!2BP01: cannot drop column u of table p because other objects depend on it",
+            ),
+            (
+                "alter table p drop column nope",
+                "!42703: column \"nope\" of relation \"p\" does not exist",
+            ),
+            ("alter table p drop column if exists nope", ""),
+            ("alter table p drop column a cascade", ""),
+            ("insert into k values (4,999,null)", ""),
+            (
+                "insert into k values (5,null,999)",
+                "!23503: insert or update on table \"k\" violates foreign key constraint \"k_pu_fkey\"",
+            ),
+            ("select * from p order by u", "x|100\nz|400\nz|401"),
+            (
+                "insert into p values (null, 100)",
+                "!23505: duplicate key value violates unique constraint \"p_u_key\"",
+            ),
+            ("alter table k drop column pu, drop column pa", ""),
+            ("select * from k order by id", "1\n4"),
+            ("alter table p drop column u", ""),
+            ("select count(*) from p", "3"),
+            (
+                "create table self (id int primary key, up int references self, x int)",
+                "",
+            ),
+            ("insert into self values (1,null,5),(2,1,6)", ""),
+            ("alter table self drop column x", ""),
+            (
+                "insert into self values (3,9)",
+                "!23503: insert or update on table \"self\" violates foreign key constraint \"self_up_fkey\"",
+            ),
+            (
+                "alter table self drop column id",
+                "!2BP01: cannot drop column id of table self because other objects depend on it",
+            ),
+            ("alter table self drop column id cascade", ""),
+            ("select * from self order by up nulls first", "NULL\n1"),
+            (
+                "create table two (a int, b int, c int, primary key (a, b), unique (b, c))",
+                "",
+            ),
+            ("insert into two values (1,2,3)", ""),
+            ("begin", ""),
+            ("alter table two drop column a", ""),
+            (
+                "insert into two values (null, 3)",
+                "!23502: null value in column \"b\" of relation \"two\" violates not-null constraint",
+            ),
+            ("rollback", ""),
+            ("select * from two", "1|2|3"),
+            (
+                "insert into two values (1,2,4)",
+                "!23505: duplicate key value violates unique constraint \"two_pkey\"",
+            ),
+            ("alter table two drop column a", ""),
+            (
+                "insert into two values (2,3)",
+                "!23505: duplicate key value violates unique constraint \"two_b_c_key\"",
+            ),
+            (
+                "insert into two values (null,3)",
+                "!23502: null value in column \"b\" of relation \"two\" violates not-null constraint",
+            ),
+        ],
+    );
+}

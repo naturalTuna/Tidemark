@@ -10,8 +10,9 @@ use super::binder::{Binder, ConstraintDef, column_def, ident, object_name, parse
 use super::error::{Result, SqlError, code};
 use super::expr::Expr;
 use super::session::{QueryResult, Session, check_not_view};
-use crate::catalog::{Catalog, CatalogError, Column, RelationInfo};
+use crate::catalog::{Catalog, CatalogError, Column, ConstraintInfo, RelationInfo};
 use crate::lock::LockMode;
+use crate::storage::backend::RelFileId;
 use crate::txn::Transaction;
 use crate::types::Value;
 
@@ -35,10 +36,39 @@ pub enum AlterOp {
         constraints: Vec<ConstraintDef>,
         if_not_exists: bool,
     },
+    DropColumn {
+        column: String,
+        if_exists: bool,
+        cascade: bool,
+    },
 }
 
-/// The action an ALTER TABLE of `table` names.
-pub fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
+/// The actions an ALTER TABLE of `table` names.
+pub fn actions(ops: &[ast::AlterTableOperation], table: &str) -> Result<Vec<AlterOp>> {
+    let mut out = Vec::new();
+    for op in ops {
+        match op {
+            ast::AlterTableOperation::DropColumn {
+                column_names,
+                if_exists,
+                drop_behavior,
+                ..
+            } => out.extend(column_names.iter().map(|c| AlterOp::DropColumn {
+                column: ident(c),
+                if_exists: *if_exists,
+                cascade: cascades(drop_behavior),
+            })),
+            op => out.push(action(op, table)?),
+        }
+    }
+    Ok(out)
+}
+
+fn cascades(b: &Option<ast::DropBehavior>) -> bool {
+    matches!(b, Some(ast::DropBehavior::Cascade))
+}
+
+fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
     use ast::AlterColumnOperation as C;
     use ast::AlterTableOperation as A;
     Ok(match op {
@@ -146,12 +176,7 @@ pub fn alter_table(
         &format!("table {name}"),
         LockMode::AccessExclusive,
     )?;
-    if !cat.snapshot_is_current(txn, t.oid)? {
-        return Err(SqlError::new(
-            code::SERIALIZATION_FAILURE,
-            "could not serialize access due to concurrent update",
-        ));
-    }
+    require_current(cat, txn, t.oid)?;
     for op in ops {
         // Each action sees what those before it did.
         let t = cat
@@ -162,6 +187,17 @@ pub fn alter_table(
         }
     }
     Ok(result)
+}
+
+/// See [`Catalog::snapshot_is_current`].
+fn require_current(cat: &Catalog, txn: &mut Transaction, oid: u32) -> Result<()> {
+    if cat.snapshot_is_current(txn, oid)? {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        code::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent update",
+    ))
 }
 
 /// Runs one action; returns the notices to send.
@@ -188,6 +224,16 @@ fn run(
             }
             add_column(cat, txn, t, column)?;
         }
+        AlterOp::DropColumn {
+            column: name,
+            if_exists,
+            cascade,
+        } => match column(t, name) {
+            Err(e) if *if_exists => {
+                notices.push(format!("NOTICE: {}, skipping", e.message));
+            }
+            i => notices.extend(drop_column(cat, txn, t, i?, *cascade)?),
+        },
         AlterOp::RenameTable(to) => {
             let name = ident(to);
             check_not_view(&name)?;
@@ -285,6 +331,120 @@ fn add_column(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, c: &Column
         }
         None => Ok(()),
     }
+}
+
+/// Foreign keys referencing `t`, with the tables they are on locked
+/// AccessExclusive so that they can be changed.
+fn lock_referencing(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+) -> Result<Vec<ConstraintInfo>> {
+    let mut tables: Vec<u32> = cat
+        .referencing(txn, t.oid)?
+        .iter()
+        .map(|c| c.table)
+        .filter(|c| *c != t.oid)
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for &c in &tables {
+        txn.lock_relation(RelFileId(c), LockMode::AccessExclusive)?;
+    }
+    // One of them may have dropped its foreign key while we waited. New
+    // ones cannot come: they need a lock on `t`.
+    txn.statement_snapshot();
+    for c in tables {
+        require_current(cat, txn, c)?;
+    }
+    Ok(cat.referencing(txn, t.oid)?)
+}
+
+/// Drops the constraints `dependent` with `what`, if CASCADE was given;
+/// returns the notices.
+fn drop_dependent(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    dependent: &[ConstraintInfo],
+    what: String,
+    cascade: bool,
+) -> Result<Vec<String>> {
+    if dependent.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cascade {
+        return Err(CatalogError::DependentObjects { what }.into());
+    }
+    let mut dropped = Vec::new();
+    for c in dependent {
+        let table = cat
+            .lookup_oid(txn, c.table)?
+            .map_or_else(String::new, |t| t.name);
+        dropped.push(format!("constraint {} on table {table}", c.name));
+        cat.drop_constraint(txn, c)?;
+    }
+    Ok(vec![match dropped.as_slice() {
+        [one] => format!("NOTICE: drop cascades to {one}"),
+        many => format!("NOTICE: drop cascades to {} other objects", many.len()),
+    }])
+}
+
+/// Drops column `i` with the indexes and constraints of the table it is
+/// part of, and writes the rows anew without it (PostgreSQL only hides the
+/// column and gets the space back as rows are updated).
+fn drop_column(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+    i: usize,
+    cascade: bool,
+) -> Result<Vec<String>> {
+    if t.columns.len() == 1 {
+        return Err(SqlError::unsupported("a table without columns"));
+    }
+    let n = i as u16 + 1;
+    let referencing = lock_referencing(cat, txn, t)?;
+    let mut own = Vec::new();
+    for c in cat.constraints_of(txn, t.oid)? {
+        let uses = match &c.check {
+            None => c.columns.contains(&n),
+            Some(text) => {
+                let e =
+                    Binder::new(cat, txn).bind_check(&t.name, &t.columns, &parse_expr(text)?)?;
+                let mut uses = false;
+                e.walk(&mut |e| uses |= *e == Expr::Column(i));
+                uses
+            }
+        };
+        if uses {
+            own.push(c);
+        }
+    }
+    let dependent: Vec<ConstraintInfo> = referencing
+        .into_iter()
+        .filter(|c| {
+            !own.iter().any(|o| o.oid == c.oid)
+                && c.foreign
+                    .as_ref()
+                    .is_some_and(|f| f.parent_columns.contains(&n))
+        })
+        .collect();
+    let what = format!("column {} of table {}", t.columns[i].name, t.name);
+    let notices = drop_dependent(cat, txn, &dependent, what, cascade)?;
+    for c in &own {
+        cat.drop_constraint(txn, c)?;
+    }
+    for x in cat.indexes_of(txn, t.oid)? {
+        if x.columns.contains(&n) {
+            cat.drop_plain_index(txn, &x)?;
+        }
+    }
+    cat.drop_column(txn, t, i)?;
+    cat.rewrite(txn, t, &mut |mut row| {
+        row.remove(i);
+        Ok::<_, SqlError>(row)
+    })?;
+    Ok(notices)
 }
 
 /// Makes column `i` NOT NULL after checking the rows.

@@ -2,7 +2,10 @@
 //! table and has checked [`Catalog::snapshot_is_current`].
 
 use super::schema::*;
-use super::{Catalog, CatalogError, Column, RelationInfo, Result, View, attribute_row, int};
+use super::{
+    Catalog, CatalogError, Column, ConstraintInfo, IndexInfo, RelationInfo, Result, View,
+    attribute_row, int,
+};
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{MAX_ATTRS, Tid, TupleError, deform_tuple, form_tuple};
 use crate::storage::backend::RelFileId;
@@ -197,6 +200,97 @@ impl Catalog {
                 txn.next_command();
             }
         }
+        Ok(())
+    }
+
+    /// Drops constraint `c` and the index that enforces it, if any.
+    pub fn drop_constraint(&self, txn: &mut Transaction, c: &ConstraintInfo) -> Result<()> {
+        for (tid, row) in self.rows_of(txn, SYS_CONSTRAINT_CONRELID_INDEX, c.table)? {
+            if int(&row, 0)? == i64::from(c.oid) {
+                self.delete_row(txn, SYS_CONSTRAINT, tid)?;
+            }
+        }
+        // A foreign key names the index of the table it references.
+        if c.foreign.is_none()
+            && let Some(oid) = c.index
+        {
+            for i in self.indexes_of(txn, c.table)? {
+                if i.oid == oid {
+                    self.drop_plain_index(txn, &i)?;
+                }
+            }
+        }
+        txn.next_command();
+        Ok(())
+    }
+
+    /// Drops an index no constraint needs (any more).
+    pub fn drop_plain_index(&self, txn: &mut Transaction, i: &IndexInfo) -> Result<()> {
+        self.drop_index_rows(txn, i.oid)?;
+        txn.drop_on_commit(i.rel);
+        txn.next_command();
+        Ok(())
+    }
+
+    /// Takes column `i` (0-based) out of `table`'s definition, to be
+    /// followed by [`Catalog::rewrite`]. No index or constraint may name it
+    /// any more; the column numbers in the others move down.
+    pub fn drop_column(&self, txn: &mut Transaction, table: &RelationInfo, i: usize) -> Result<()> {
+        let gone = i as u16 + 1;
+        let moved = |columns: &Value| -> Result<Value> {
+            let Value::Text(t) = columns else {
+                return Err(CatalogError::Corrupt("column list is not text"));
+            };
+            let mut columns = parse_indkey(t)?;
+            for c in &mut columns {
+                if *c == gone {
+                    return Err(CatalogError::Corrupt("dropped column still in use"));
+                }
+                if *c > gone {
+                    *c -= 1;
+                }
+            }
+            Ok(Value::Text(format_indkey(&columns)))
+        };
+        for (tid, mut row) in self.rows_of(txn, SYS_ATTRIBUTE_RELID_ATTNUM_INDEX, table.oid)? {
+            // In column order: the number a row takes has just been freed.
+            let n = int(&row, 1)?;
+            if n == i64::from(gone) {
+                self.delete_row(txn, SYS_ATTRIBUTE, tid)?;
+            } else if n > i64::from(gone) {
+                row[1] = Value::Int4(n as i32 - 1);
+                self.replace_row(txn, SYS_ATTRIBUTE, tid, &row, &table.name)?;
+            }
+        }
+        for (tid, mut row) in self.rows_of(txn, SYS_INDEX_INDRELID_INDEX, table.oid)? {
+            row[2] = moved(&row[2])?;
+            self.replace_row(txn, SYS_INDEX, tid, &row, &table.name)?;
+        }
+        let mut tables = vec![table.oid];
+        for c in self.referencing(txn, table.oid)? {
+            if !tables.contains(&c.table) {
+                tables.push(c.table);
+            }
+        }
+        for t in tables {
+            for (tid, mut row) in self.rows_of(txn, SYS_CONSTRAINT_CONRELID_INDEX, t)? {
+                let mut new = row.clone();
+                if t == table.oid {
+                    new[5] = moved(&row[5])?;
+                }
+                if int(&row, 7)? == i64::from(table.oid) {
+                    new[8] = moved(&row[8])?;
+                }
+                if new != row {
+                    row = new;
+                    self.replace_row(txn, SYS_CONSTRAINT, tid, &row, &table.name)?;
+                }
+            }
+        }
+        self.change_class(txn, table.oid, &table.name, |row| {
+            row[4] = Value::Int4(table.columns.len() as i32 - 1);
+        })?;
+        txn.next_command();
         Ok(())
     }
 }

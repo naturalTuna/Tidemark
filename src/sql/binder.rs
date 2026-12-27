@@ -1027,10 +1027,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             } else {
                 let table = object_name(name)?;
                 Utility::AlterTable {
-                    ops: operations
-                        .iter()
-                        .map(|op| super::alter::action(op, &table))
-                        .collect::<Result<_>>()?,
+                    ops: super::alter::actions(operations, &table)?,
                     table,
                     if_exists: *if_exists,
                 }

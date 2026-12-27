@@ -719,7 +719,11 @@ fn check_def(c: &ast::CheckConstraint, name: Option<String>) -> Result<Constrain
 }
 
 /// A column definition and the constraints written on it.
-fn column_def(c: &ast::ColumnDef, table: &str, out: &mut Vec<ConstraintDef>) -> Result<Column> {
+pub(super) fn column_def(
+    c: &ast::ColumnDef,
+    table: &str,
+    out: &mut Vec<ConstraintDef>,
+) -> Result<Column> {
     let name = ident(&c.name);
     let mut col = Column {
         name: name.clone(),
@@ -1021,12 +1025,13 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                     if_exists: *if_exists,
                 }
             } else {
+                let table = object_name(name)?;
                 Utility::AlterTable {
-                    table: object_name(name)?,
                     ops: operations
                         .iter()
-                        .map(super::alter::action)
+                        .map(|op| super::alter::action(op, &table))
                         .collect::<Result<_>>()?,
+                    table,
                     if_exists: *if_exists,
                 }
             }

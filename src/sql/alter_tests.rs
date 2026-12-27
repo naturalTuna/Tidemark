@@ -126,3 +126,100 @@ fn renames_and_column_changes_answer_as_postgres() {
         ],
     );
 }
+
+#[test]
+fn added_columns_answer_as_postgres() {
+    check(
+        "create table t (a int primary key, b text); insert into t values (1,'p'),(2,null),(3,'q'); create index ti on t (b); create table e (x int);",
+        &[
+            ("alter table t add column c int", ""),
+            (
+                "select * from t order by a",
+                "1|p|NULL\n2|NULL|NULL\n3|q|NULL",
+            ),
+            ("insert into t values (4,'r',44)", ""),
+            ("update t set c = 11 where a = 1", ""),
+            (
+                "select a, c from t where c is null or c > 40 order by a",
+                "2|NULL\n3|NULL\n4|44",
+            ),
+            ("create index tc on t (c)", ""),
+            ("select a from t where c = 44", "4"),
+            (
+                "alter table t add d numeric(6,2) default 1.5 not null, add e varchar(3) default 'xyz'",
+                "",
+            ),
+            (
+                "select * from t order by a",
+                "1|p|11|1.50|xyz\n2|NULL|NULL|1.50|xyz\n3|q|NULL|1.50|xyz\n4|r|44|1.50|xyz",
+            ),
+            ("select a from t where b = 'q'", "3"),
+            ("select a from t where c = 11", "1"),
+            (
+                "insert into t (a) values (1)",
+                "!23505: duplicate key value violates unique constraint \"t_pkey\"",
+            ),
+            (
+                "insert into t (a) values (5) returning *",
+                "5|NULL|NULL|1.50|xyz",
+            ),
+            (
+                "alter table t add column c int",
+                "!42701: column \"c\" of relation \"t\" already exists",
+            ),
+            ("alter table t add column if not exists c text", ""),
+            (
+                "alter table t add column f int not null",
+                "!23502: column \"f\" of relation \"t\" contains null values",
+            ),
+            (
+                "alter table t add column f int not null default null",
+                "!23502: column \"f\" of relation \"t\" contains null values",
+            ),
+            ("alter table e add column f int not null", ""),
+            (
+                "insert into e values (1)",
+                "!23502: null value in column \"f\" of relation \"e\" violates not-null constraint",
+            ),
+            (
+                "alter table t add column f varchar(2) default 'xyz'",
+                "!22001: value too long for type character varying(2)",
+            ),
+            (
+                "alter table e add column g varchar(2) default 'xyz'",
+                "!22001: value too long for type character varying(2)",
+            ),
+            (
+                "alter table t add f int default 7, alter f set not null",
+                "",
+            ),
+            ("begin", ""),
+            ("alter table t add h int default 9", ""),
+            ("insert into t values (6,'s',66,2,'h',8,9)", ""),
+            (
+                "select a, h from t order by a",
+                "1|9\n2|9\n3|9\n4|9\n5|9\n6|9",
+            ),
+            ("savepoint s", ""),
+            ("alter table t add i int default 10", ""),
+            ("insert into t values (7,'s',66,2,'h',8,9,1)", ""),
+            (
+                "select a, i from t order by a",
+                "1|10\n2|10\n3|10\n4|10\n5|10\n6|10\n7|1",
+            ),
+            ("rollback to s", ""),
+            ("insert into t values (7,'s',66,2,'h',8,9)", ""),
+            (
+                "select a, h from t order by a",
+                "1|9\n2|9\n3|9\n4|9\n5|9\n6|9\n7|9",
+            ),
+            ("rollback", ""),
+            (
+                "select * from t order by a",
+                "1|p|11|1.50|xyz|7\n2|NULL|NULL|1.50|xyz|7\n3|q|NULL|1.50|xyz|7\n4|r|44|1.50|xyz|7\n5|NULL|NULL|1.50|xyz|7",
+            ),
+            ("delete from t where c is null", ""),
+            ("select count(*) from t", "2"),
+        ],
+    );
+}

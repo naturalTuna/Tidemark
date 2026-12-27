@@ -6,12 +6,14 @@ use std::ops::ControlFlow;
 use sqlparser::ast;
 
 use super::access;
-use super::binder::{Binder, ident, object_name, parse_expr};
+use super::binder::{Binder, ConstraintDef, column_def, ident, object_name, parse_expr};
 use super::error::{Result, SqlError, code};
+use super::expr::Expr;
 use super::session::{QueryResult, Session, check_not_view};
-use crate::catalog::{Catalog, CatalogError, RelationInfo};
+use crate::catalog::{Catalog, CatalogError, Column, RelationInfo};
 use crate::lock::LockMode;
 use crate::txn::Transaction;
+use crate::types::Value;
 
 /// One action of ALTER TABLE.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,10 +30,15 @@ pub enum AlterOp {
     DropDefault(String),
     SetNotNull(String),
     DropNotNull(String),
+    AddColumn {
+        column: Column,
+        constraints: Vec<ConstraintDef>,
+        if_not_exists: bool,
+    },
 }
 
-/// The action an ALTER TABLE names.
-pub fn action(op: &ast::AlterTableOperation) -> Result<AlterOp> {
+/// The action an ALTER TABLE of `table` names.
+pub fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
     use ast::AlterColumnOperation as C;
     use ast::AlterTableOperation as A;
     Ok(match op {
@@ -63,6 +70,23 @@ pub fn action(op: &ast::AlterTableOperation) -> Result<AlterOp> {
                 C::SetNotNull => AlterOp::SetNotNull(column),
                 C::DropNotNull => AlterOp::DropNotNull(column),
                 _ => return Err(SqlError::unsupported(format!("ALTER TABLE {op}"))),
+            }
+        }
+        A::AddColumn {
+            if_not_exists,
+            column_def: def,
+            column_position: None,
+            ..
+        } => {
+            let mut constraints = Vec::new();
+            let column = column_def(def, table, &mut constraints)?;
+            if !constraints.is_empty() {
+                return Err(SqlError::unsupported(format!("ALTER TABLE {op}")));
+            }
+            AlterOp::AddColumn {
+                column,
+                constraints,
+                if_not_exists: *if_not_exists,
             }
         }
         _ => return Err(SqlError::unsupported(format!("ALTER TABLE {op}"))),
@@ -104,7 +128,7 @@ pub fn alter_table(
     ops: &[AlterOp],
 ) -> Result<QueryResult> {
     let cat = s.catalog();
-    let result = QueryResult::tag("ALTER TABLE");
+    let mut result = QueryResult::tag("ALTER TABLE");
     if cat.lookup_relation(txn, name)?.is_none() {
         return if if_exists {
             Ok(result.with_notice(format!(
@@ -133,13 +157,37 @@ pub fn alter_table(
         let t = cat
             .lookup_oid(txn, t.oid)?
             .ok_or_else(|| SqlError::internal("altered table is gone"))?;
-        run(cat, txn, &t, op)?;
+        for n in run(cat, txn, &t, op)? {
+            result = result.with_notice(n);
+        }
     }
     Ok(result)
 }
 
-fn run(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Result<()> {
+/// Runs one action; returns the notices to send.
+fn run(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+    op: &AlterOp,
+) -> Result<Vec<String>> {
+    let mut notices = Vec::new();
     match op {
+        AlterOp::AddColumn {
+            column,
+            if_not_exists,
+            ..
+        } => {
+            if t.columns.iter().any(|c| c.name == column.name) {
+                let e = column_exists(t, &column.name);
+                if !if_not_exists {
+                    return Err(e);
+                }
+                notices.push(format!("NOTICE: {}, skipping", e.message));
+                return Ok(notices);
+            }
+            add_column(cat, txn, t, column)?;
+        }
         AlterOp::RenameTable(to) => {
             let name = ident(to);
             check_not_view(&name)?;
@@ -153,7 +201,7 @@ fn run(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> 
                 {
                     *table = to.clone();
                 }
-            })
+            })?;
         }
         AlterOp::RenameColumn { from, to } => {
             let i = t
@@ -174,27 +222,27 @@ fn run(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> 
                 {
                     *column = to.clone();
                 }
-            })
+            })?;
         }
         AlterOp::SetDefault { column: name, expr } => {
             let i = column(t, name)?;
             let mut c = t.columns[i].clone();
             Binder::new(cat, txn).bind_default(&c, expr)?;
             c.default = Some(expr.to_string());
-            Ok(cat.change_column(txn, t, i, &c)?)
+            cat.change_column(txn, t, i, &c)?;
         }
         AlterOp::DropDefault(name) => {
             let i = column(t, name)?;
             let mut c = t.columns[i].clone();
             c.default = None;
-            Ok(cat.change_column(txn, t, i, &c)?)
+            cat.change_column(txn, t, i, &c)?;
         }
-        AlterOp::SetNotNull(name) => set_not_null(cat, txn, t, column(t, name)?),
+        AlterOp::SetNotNull(name) => set_not_null(cat, txn, t, column(t, name)?)?,
         AlterOp::DropNotNull(name) => {
             let i = column(t, name)?;
             let mut c = t.columns[i].clone();
             if !c.not_null {
-                return Ok(());
+                return Ok(notices);
             }
             if cat
                 .constraints_of(txn, t.oid)?
@@ -207,8 +255,35 @@ fn run(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> 
                 ));
             }
             c.not_null = false;
-            Ok(cat.change_column(txn, t, i, &c)?)
+            cat.change_column(txn, t, i, &c)?;
         }
+    }
+    Ok(notices)
+}
+
+/// Adds a column. Without a default the existing rows stay as they are;
+/// with one they are rewritten (PostgreSQL keeps the value of a constant
+/// default in the catalogs instead).
+fn add_column(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, c: &Column) -> Result<()> {
+    let default = match &c.default {
+        Some(text) => Some(Binder::new(cat, txn).bind_default(c, &parse_expr(text)?)?),
+        None => None,
+    }
+    .filter(|e| *e != Expr::Const(Value::Null));
+    cat.add_column(txn, t, c)?;
+    match default {
+        Some(e) => cat.rewrite(txn, t, &mut |mut row| {
+            let v = e.eval(&[])?;
+            if c.not_null && v.is_null() {
+                return Err(contains_nulls(t, &c.name));
+            }
+            row.push(v);
+            Ok(row)
+        }),
+        None if c.not_null => {
+            cat.for_each_live(txn, t, &mut |_, _| Err(contains_nulls(t, &c.name)))
+        }
+        None => Ok(()),
     }
 }
 

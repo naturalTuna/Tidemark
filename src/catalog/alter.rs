@@ -4,7 +4,7 @@
 use super::schema::*;
 use super::{Catalog, CatalogError, Column, RelationInfo, Result, View, attribute_row, int};
 use crate::access::heap::HeapFile;
-use crate::access::tuple::{Tid, deform_tuple};
+use crate::access::tuple::{MAX_ATTRS, Tid, TupleError, deform_tuple, form_tuple};
 use crate::storage::backend::RelFileId;
 use crate::txn::Transaction;
 use crate::types::{DataType, Value};
@@ -124,6 +124,62 @@ impl Catalog {
             }
         }
         Err(CatalogError::Corrupt("column without sys_attribute row"))
+    }
+
+    /// Adds `column` after the last one of `table`. The rows are left alone:
+    /// in those shorter than the definition the column reads as NULL.
+    pub fn add_column(
+        &self,
+        txn: &mut Transaction,
+        table: &RelationInfo,
+        column: &Column,
+    ) -> Result<()> {
+        let n = table.columns.len() + 1;
+        if n > MAX_ATTRS {
+            return Err(TupleError::TooManyAttributes.into());
+        }
+        let row = attribute_row(table.oid, n, column);
+        self.insert_row_checked(txn, SYS_ATTRIBUTE, &row, &table.name)?;
+        self.change_class(txn, table.oid, &table.name, |row| {
+            row[4] = Value::Int4(n as i32);
+        })?;
+        txn.next_command();
+        Ok(())
+    }
+
+    /// Writes the rows of a table to a new file, changed by `f`, and builds
+    /// its indexes anew. `old` is the table as its rows are now; the
+    /// catalogs have its new definition already. As after PostgreSQL's
+    /// rewrites, a snapshot older than this transaction sees no rows.
+    pub fn rewrite<E: From<CatalogError>>(
+        &self,
+        txn: &mut Transaction,
+        old: &RelationInfo,
+        f: &mut dyn FnMut(Vec<Value>) -> std::result::Result<Vec<Value>, E>,
+    ) -> std::result::Result<(), E> {
+        self.truncate_table(txn, old)?;
+        let new = self
+            .lookup_oid(txn, old.oid)?
+            .ok_or_else(|| CatalogError::UndefinedRelation(old.name.clone()))?;
+        let desc = new.desc();
+        let heap = HeapFile::open(new.rel, self.pool.clone()).map_err(CatalogError::from)?;
+        let indexes = self.table_indexes(txn, &new)?;
+        self.for_each_live::<E>(txn, old, &mut |txn, row| {
+            let row = f(row)?;
+            let mut write = || -> Result<()> {
+                let xid = txn.write_xid()?;
+                let t = form_tuple(&desc, &row, xid, txn.command_id())?;
+                let tid = heap.insert_for(&t, txn)?;
+                txn.count_insert(new.oid);
+                for (idx, tree) in &indexes {
+                    self.insert_entry(txn, &new, idx, tree, &heap, &row, tid)?;
+                }
+                Ok(())
+            };
+            Ok(write()?)
+        })?;
+        txn.next_command();
+        Ok(())
     }
 
     /// Makes `text` the expression of `table`'s CHECK constraint `oid`.

@@ -1,0 +1,16 @@
+system,query,transactions,latency_ms
+pg,1-newest-20,4024,0.743
+pg,2-newest-20-of-a-category,3616,0.827
+pg,3-page-at-10000,1703,1.761
+pg,4-no-index-top-20,128,23.540
+pg,5-min-max,4242,0.707
+before,1-newest-20,10,307.000
+before,2-newest-20-of-a-category,589,5.014
+before,3-page-at-10000,12,248.389
+before,4-no-index-top-20,6,575.688
+before,5-min-max,29,104.646
+after,1-newest-20,9304,0.317
+after,2-newest-20-of-a-category,8923,0.329
+after,3-page-at-10000,180,16.486
+after,4-no-index-top-20,19,162.698
+after,5-min-max,9399,0.313

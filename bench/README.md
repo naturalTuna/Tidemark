@@ -13,6 +13,8 @@ otherwise idle machine.
 | Script | Measures |
 |---|---|
 | `throughput.sh` | pgbench TPS and latency: TPC-B-like (`tpcb.sql`) and point SELECT (`select.sql`), simple and prepared protocol, 1/4/8 clients, scale 1 (fits in the buffers) and 10 (does not) |
+| `latency.sh` | latency distribution (p50 to p99.9 and the maximum) of TPC-B-like and point SELECT, from every transaction of alternating runs |
+| `order.sh` | single-client latency of `ORDER BY ... LIMIT`, paging, a top-N without an index, `min`/`max`; several Tidemark binaries at once (`TIDEMARKS="old=... new=..."`) |
 | `recovery.sh` | crash recovery: the same number of TPC-B transactions after a checkpoint, kill -9, time until the server takes connections; balances checked afterwards. `WALSTATS=1` saves the run's WAL by record type (`tidemark walstats`, `pg_waldump --stats=record`), `KEEP=1` keeps the directories and server logs (the "redo done" line splits Tidemark's recovery time) |
 | `overnight.sh` | unattended 4-vCPU batch (after hours, time-capped, results synced per run): point SELECT with CPU per query, a perf profile, repeated flaky-test runs; last results: item 33 of `docs/PROGRESS.md` |
 | `client_cost.sh` | point SELECT with the CPU per query split into pgbench's own and the machine's (user, sys, irq, idle), at several clients:threads cells; tells a slow server from a machine busy waking threads |

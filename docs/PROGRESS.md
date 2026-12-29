@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-29 (SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-29 (인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -350,13 +350,25 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    함께 고친 것: `smallint` 컬럼과 `int`·`bigint` 컬럼 사이의 외래 키가 거절되던 것(36번에서 smallint를 넣을 때 빠뜨림).
    검증: PG 18.3의 답을 고정한 비교 테스트(`type_tests.rs`, `alter_tests.rs`, `view_tests.rs`, `index_tests.rs`). DESC는 정렬 조합 16가지에서 조건 13개의 결과가 순차 스캔과 같은지 본다. 부하·크래시 반복과 성능 측정은 하지 않았다.
    남은 한계:
-   - 플래너가 인덱스 순서로 정렬을 대신하지 않는다. `ORDER BY ... LIMIT`은 여전히 전부 읽고 정렬하므로 `DESC` 인덱스의 이득은 아직 작다.
+   - (해소, 38번) 플래너가 인덱스 순서로 정렬을 대신하지 않는다.
    - 부분 인덱스는 질의에 조건이 그대로 있을 때만 쓴다(함의는 모른다). 표현식 인덱스 없음.
    - 뷰는 읽기 전용이고, 뷰가 쓰는 테이블·컬럼의 이름은 바꿀 수 없다. 뷰의 소유자 변경 없음.
    - `ALTER COLUMN TYPE`의 PG와 다른 점은 DESIGN [ALTER TABLE]. `to_char` 없음.
    - 접속 한도는 노드마다 따로 센다.
    전체 테스트 762개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) 인덱스 순서로 `ORDER BY`·`LIMIT` 처리, (2) pg_catalog/information_schema 일부(도구·ORM 접속), (3) 기본 설정에서 PG와 지연 분포(p99) 비교, (4) 4 vCPU 8 클라이언트 점 조회 격차의 원인.
+
+38. (완료, 2026-12-29) 인덱스 순서 활용 10단위. 설계와 규칙은 DESIGN r45 [인덱스 순서](언제 쓸지는 사용자가 A안으로 결정). 데이터 디렉터리 형식은 그대로다.
+   - 스캔: B+Tree 역방향 스캔(`ScanCursor`), 인덱스 스캔이 leaf 하나씩 읽어 LIMIT이 차면 멈춤.
+   - 플래너: 인덱스 순서(정·역방향, 등호로 고정된 컬럼 제외)로 `ORDER BY`의 정렬 생략, `IS NOT NULL` 범위, GROUP BY 없는 `min`/`max`.
+   - 실행기: LIMIT 아래 정렬은 LIMIT + OFFSET개만 남김(top-N). EXPLAIN에 `Index Scan Backward`, `Top-N`.
+   막은 함정: HOT 체인 위에 만든 인덱스는 옛 키의 항목으로도 새 버전에 이르므로, 정렬만 빼면 행이 옛 키의 자리에 나온다. 순서에 기대는 스캔은 행의 키를 다시 확인한다(`order_tests.rs`의 `a_row_comes_at_the_place_of_its_own_key`; 확인을 빼면 실패하는 것도 봄).
+   검증: 인덱스 순서 16가지 × ORDER BY 16가지 × LIMIT 3가지와 조건 12가지가 인덱스 없는 테이블의 정렬과 같은지, PG 18.3의 답 35개, 역방향 스캔의 모델 비교와 동시 삽입·split·페이지 삭제. `kill -9` 24회(약 1분): 36~38번 기능(ALTER TYPE, 뷰 교체, DESC·부분 인덱스 재생성, VACUUM)을 걸어 두고 죽인 뒤 확인된 행 1460개가 모두 있었고 인덱스 순서의 결과가 테이블과 같았다. 프로세스 종료만 본 것이고 전원 차단은 시험하지 않았다.
+   측정(vCPU 0,1; `docs/BENCHMARK.md` 6절): 최신 20건 307 → 0.32 ms, min/max 105 → 0.31 ms(PG 0.74, 0.71). 점 조회는 퇴보 없음(scale 1 평균 11,966 → 12,196 TPS, scale 10 번갈아 6회 1,253 → 1,511).
+   테스트 수정: `lease_then_failover_over_tcp`가 다른 빌드와 겹쳐 돈 전체 테스트에서 1회 실패(witness가 연결을 끊은 EOF; 단독 88회 통과). lease 200 ms라 0.5초 멈추면 idle 한도에 걸린다. 멈춤 때문으로 추정하고(그 순간의 지연은 재지 못함) lease를 1초로 늘렸다.
+   남은 한계: LIMIT 없는 `ORDER BY 인덱스 컬럼`은 전체 스캔과 정렬. 조인 위의 정렬, GROUP BY, DISTINCT에는 인덱스 순서를 쓰지 않는다. 큰 OFFSET도 인덱스를 따라간다.
+   전체 테스트 771개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
+   다음 추천: (1) 행 처리 비용: 많은 행을 읽는 질의가 PG보다 7~9배 느리다(전체 스캔 top-N 163 대 23.5 ms, 인덱스로 1만 행 16.5 대 1.8 ms). 행마다의 `Vec` 할당과 모든 컬럼 해석이 의심되지만 프로파일은 하지 않았다. (2) pg_catalog/information_schema 일부(도구·ORM 접속), (3) 4 vCPU 8 클라이언트 점 조회 격차의 원인.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

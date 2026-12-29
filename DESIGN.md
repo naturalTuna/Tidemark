@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r45 (2026-12-29)
+  - [추가] [인덱스 순서] (재개 지점 38번): 정렬을 인덱스 순서로 대신하는 규칙(A안), 역방향 스캔, top-N 정렬, min/max. (사용자 승인)
+  - [수정] [B+Tree]의 "플래너는 아직 인덱스 순서로 정렬을 대신하지 않으므로"(r44)를 대체.
 - r44 (2026-12-29)
   - [추가] [뷰], [조인과 IN 목록], [CI] (재개 지점 36·37번). [데이터 타입]에 SMALLINT, DATE, TIMESTAMPTZ, UUID, BYTEA, CHAR(n). [B+Tree]에 DESC와 NULLS FIRST, 부분 인덱스. [ALTER TABLE]에 ALTER COLUMN TYPE. [인증과 접속]에 VALID UNTIL과 CONNECTION LIMIT. [테이블 권한]에 TRUNCATE. [시퀀스와 IDENTITY]에 ALTER SEQUENCE와 OWNED BY. (사용자 승인)
   - [수정] now()류의 타입(r34의 timestamp)을 timestamptz로 바꿈: 클라이언트가 보는 결과 타입이 바뀐다. LOCALTIMESTAMP만 timestamp. (사용자 승인)
@@ -437,7 +440,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: vacuum이 지울 엔트리를 정확히 찾을 수 있고, 같은 키가 여러 페이지에 걸치는 경우를 따로 다루지 않아도 된다.
 - NULL도 색인하며 NULLS LAST로 정렬한다 (PG와 동일).
 - 컬럼별 순서(r44): `CREATE INDEX ... (a DESC, b NULLS FIRST)`. DESC는 값의 바이트를 모두 반전한다(어떤 값의 인코딩도 다른 값의 앞부분이 아니므로 순서가 정확히 뒤집힌다). NULL 표시는 NULLS LAST가 0x02, NULLS FIRST가 0x00이고, PG처럼 DESC의 기본은 NULLS FIRST다. sys_index.indoption에 PG와 같은 비트(1 = DESC, 2 = NULLS FIRST)로 둔다. B+Tree 자체는 바뀌지 않는다.
-  한계: 플래너는 아직 인덱스 순서로 정렬을 대신하지 않으므로 DESC는 조건 검색에만 쓰인다.
+  DESC 인덱스는 조건 검색과 정렬 생략([인덱스 순서], r45)에 쓰인다.
 - UUID 키는 16바이트 그대로, BYTEA는 0x00을 `0x00 0xFF`로, 끝을 `0x00 0x01`로 쓴다. CHAR는 뒤 공백을 뺀 TEXT다 (r44).
 - 부분 인덱스(r44): `CREATE [UNIQUE] INDEX ... WHERE 조건`. 조건은 CHECK처럼 SQL 텍스트로 sys_index.indpred에 두고, 테이블마다 처음 쓸 때 바인딩해 카탈로그 캐시와 함께 공유한다. 행만 보는 식이어야 한다(현재 시각, 사용자, 서브쿼리는 거절, PG와 같음).
   질의의 AND 조건 안에 인덱스 조건의 AND 항이 모두 그대로 있을 때만 쓴다. 키 컬럼 조건이 없어도 쓴다. PG는 `a > 5`가 `a > 3`을 함의하는 것도 알지만 여기는 모른다.
@@ -592,6 +595,20 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - INNER, LEFT, RIGHT, FULL JOIN과 USING, NATURAL, 괄호로 묶은 조인. RIGHT와 FULL은 LEFT와 같은 두 노드(hash join, nested loop)가 짝을 찾은 오른쪽 행을 기억해 실행한다. FULL JOIN은 어떤 조건이든 된다(PG는 merge·hash가 안 되는 조건을 0A000으로 거절).
 - USING으로 합친 컬럼의 값은 왼쪽, RIGHT JOIN에서는 오른쪽, FULL JOIN에서는 둘의 COALESCE다.
 - `컬럼 IN (상수, ...)`은 값마다 인덱스 범위 하나를 쓴다. 한 스캔에는 목록 하나만 써서 범위가 곱해지지 않게 한다(PG 17+는 여럿을 쓴다). 정수 컬럼은 더 넓은 정수와 비교해도 인덱스를 쓴다.
+
+[인덱스 순서] (r45, 재개 지점 38번)
+- 인덱스 스캔이 ORDER BY의 순서를 주면 Sort를 뺀다. 순서는 정방향이나 역방향으로 맞아야 하고(DESC와 NULLS FIRST/LAST까지), 등호로 값이 하나인 컬럼은 양쪽에서 무시한다. 조건이 NULL을 거르는 컬럼은 NULL 위치를 보지 않는다. 컬럼의 NOT NULL 선언은 쓰지 않는다: 더 오래된 스냅샷은 선언 전의 NULL을 볼 수 있다.
+- 언제 쓰나(통계 없는 규칙):
+  - WHERE로 고른 인덱스가 순서도 주면 항상. 조건으로 같은 순위인 인덱스 사이에서는 순서를 주는 쪽을 고른다.
+  - WHERE로 고른 인덱스가 없으면, LIMIT이 있고 인덱스로 처리하지 못한 조건이 없을 때만 순서만 맞는 인덱스를 쓴다. 그 밖에는 전체 스캔과 정렬이다.
+  근거: 조건이 남으면 LIMIT을 채울 때까지 얼마나 읽을지 알 수 없다. 맞는 행이 드물면 인덱스 전체를 따라 heap을 무작위로 읽어 전체 스캔보다 훨씬 느리다(PG가 추정을 틀릴 때 겪는 문제). LIMIT이 없으면 어차피 모두 읽는다. 대가: `WHERE status = 'x' ORDER BY created LIMIT 20`은 (status, created) 인덱스가 있어야 빠르다. 비용 기반 플래너가 생기면 이 규칙을 대체한다.
+  한계: LIMIT과 OFFSET의 크기는 보지 않는다. 조인 위의 정렬과 GROUP BY·DISTINCT에는 쓰지 않는다.
+- 순서에 기대는 스캔은 행의 키를 다시 만들어 항목의 키와 같을 때만 돌려준다. HOT 체인 위에 만든 인덱스는 옛 버전의 키로도 새 버전에 이르므로([갱신 시 pruning과 HOT]), 그렇지 않으면 행이 옛 키의 자리에 나온다. PG는 옛 스냅샷에서 인덱스를 숨겨(indcheckxmin) 이 검사가 필요 없다.
+- 인덱스 스캔은 TID를 leaf 하나씩 읽는다(전에는 열 때 전부 모았다). 두 leaf 사이에는 페이지를 잡지 않는다.
+- 역방향 스캔은 leaf마다 루트에서 다시 내려가, 지나온 separator와 high key 중 가장 큰 것(leaf의 아래 경계)보다 작은 항목으로 이어 간다. left-link를 쓰지 않아 동시 split과 페이지 삭제를 따로 다루지 않아도 된다. PG는 left-link를 따라가며 그 사이의 split을 확인한다. 대가는 leaf마다의 하강이다.
+- top-N: LIMIT 바로 아래의 Sort는 LIMIT + OFFSET개만 남긴다. 최대 2배를 모았다가 정렬해 자르는 방식이고(PG는 힙), 같은 키의 행도 전체 정렬과 같은 순서로 나온다. 행을 건너뛸 수 있는 LockRows 아래에서는 쓰지 않는다. EXPLAIN은 `Top-N: n`으로 보인다.
+- GROUP BY 없는 집계가 min/max뿐이고 각각에 위 규칙의 인덱스가 있으면, `컬럼 IS NOT NULL`을 더해 인덱스의 끝 한 행만 읽는다. 여럿이면 한 행짜리 집계들을 nested loop로 붙인다(PG는 InitPlan).
+- `컬럼 IS NOT NULL`은 인덱스 범위를 좁히지만, 그것만으로 인덱스를 고르지는 않는다.
 
 [EXPLAIN] (r35, 33단계)
 - `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`는 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(태그 EXPLAIN). 바인딩은 실행할 때와 같은 lock을 잡고 DML은 실행하지 않는다. prepared 문장(실행마다의 파라미터 값)과 reader 노드에서도 동작한다.

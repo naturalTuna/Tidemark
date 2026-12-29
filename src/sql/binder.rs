@@ -19,6 +19,7 @@ use super::params::{self, ParamType};
 use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, RowWait, SortKey};
 use super::sequence::SeqFunc;
 use super::sysviews;
+use crate::access::btree::key::KeyOrder;
 use crate::catalog::{
     Catalog, Column, FkAction, Identity, IndexInfo, Privileges, RelKind, RelationInfo, SequenceDef,
     SequenceType,
@@ -249,7 +250,7 @@ pub enum Utility {
     CreateIndex {
         name: Option<String>,
         table: String,
-        columns: Vec<String>,
+        columns: Vec<(String, KeyOrder)>,
         unique: bool,
         if_not_exists: bool,
     },
@@ -1107,10 +1108,19 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             let mut columns = Vec::new();
             for c in &ci.columns {
                 let o = &c.column.options;
-                let default_order = matches!(o.sort, None | Some(ast::OrderBySort::Asc))
-                    && o.nulls_first != Some(true);
-                match (&c.column.expr, default_order, &c.operator_class) {
-                    (ast::Expr::Identifier(i), true, None) => columns.push(ident(i)),
+                let desc = match o.sort {
+                    None | Some(ast::OrderBySort::Asc) => false,
+                    Some(ast::OrderBySort::Desc) => true,
+                    _ => {
+                        return Err(SqlError::unsupported(format!("index column {}", c.column)));
+                    }
+                };
+                let order = KeyOrder {
+                    desc,
+                    nulls_first: o.nulls_first.unwrap_or(desc),
+                };
+                match (&c.column.expr, &c.operator_class) {
+                    (ast::Expr::Identifier(i), None) => columns.push((ident(i), order)),
                     _ => return Err(SqlError::unsupported(format!("index column {}", c.column))),
                 }
             }

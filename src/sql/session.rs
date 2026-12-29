@@ -2152,6 +2152,7 @@ impl Session {
                         ));
                     }
                 }
+                let cols: Vec<&str> = columns.iter().map(|(c, _)| c.as_str()).collect();
                 let name = match name {
                     Some(n) => {
                         if *if_not_exists
@@ -2166,7 +2167,7 @@ impl Session {
                     }
                     None => {
                         // PostgreSQL's ChooseRelationName: table_cols_idx[N].
-                        let base = format!("{table}_{}_idx", columns.join("_"));
+                        let base = format!("{table}_{}_idx", cols.join("_"));
                         let mut n = base.clone();
                         let mut k = 0;
                         while cat.lookup_relation(txn, &n)?.is_some() {
@@ -2176,8 +2177,8 @@ impl Session {
                         n
                     }
                 };
-                let cols: Vec<&str> = columns.iter().map(String::as_str).collect();
-                cat.create_index(txn, &name, table, &cols, *unique)?;
+                let order = columns.iter().map(|(_, o)| *o).collect();
+                cat.create_index_with(txn, &name, table, &cols, order, *unique)?;
                 Ok(QueryResult::tag("CREATE INDEX"))
             }
             Utility::DropIndex { names, if_exists } => {

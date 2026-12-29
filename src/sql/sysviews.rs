@@ -14,7 +14,7 @@ use super::binder::Env;
 use super::error::Result;
 use crate::access::sequence;
 use crate::catalog::{
-    Catalog, CatalogError, ConstraintInfo, FkAction, Identity, PUBLIC_OID, RelationInfo,
+    Catalog, CatalogError, ConstraintInfo, FkAction, Identity, IndexInfo, PUBLIC_OID, RelationInfo,
 };
 use crate::lock::LockTag;
 use crate::stats::StatsCollector;
@@ -604,6 +604,25 @@ pub fn column_rows(t: &RelationInfo) -> Vec<(i32, Vec<Value>)> {
         .collect()
 }
 
+/// The columns of index `i` of table `t` as CREATE INDEX takes them.
+fn index_columns(t: &RelationInfo, i: &IndexInfo) -> String {
+    let columns: Vec<String> = i
+        .columns
+        .iter()
+        .zip(&i.order)
+        .map(|(&c, o)| {
+            let nulls = match (o.desc, o.nulls_first) {
+                (false, true) => " NULLS FIRST",
+                (true, false) => " NULLS LAST",
+                _ => "",
+            };
+            let desc = if o.desc { " DESC" } else { "" };
+            format!("{}{desc}{nulls}", column_list(t, &[c]))
+        })
+        .collect();
+    columns.join(", ")
+}
+
 /// tm_indexes: every index with its table and key columns.
 fn tm_indexes(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
     use DataType::{Bool, Int8, Text};
@@ -623,7 +642,7 @@ fn tm_indexes(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
                 Value::Int8(i64::from(i.oid)),
                 text(&i.name),
                 text(&t.name),
-                text(&column_list(&t, &i.columns)),
+                text(&index_columns(&t, &i)),
                 Value::Bool(i.unique),
                 Value::Bool(i.primary),
                 size_bytes(cat, i.rel),

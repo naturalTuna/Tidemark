@@ -19,6 +19,11 @@
 //! |                      | (BE i16, sign flipped), digits as BE u16 of d + 1 |
 //! |                      | and `0x0000`; negative values invert those bytes  |
 //!
+//! A descending attribute ([`KeyOrder`]) has the bytes of its value inverted
+//! (no value's encoding is a prefix of another's, so this reverses the
+//! order), and NULLS FIRST gives NULL the marker `0x00`. Only ascending keys
+//! are ever decoded.
+//!
 //! Float semantics match PostgreSQL: -0 equals 0, NaN equals NaN and sorts
 //! above every other value. Decoding returns the normalized value.
 //! NUMERIC keys leave out the display scale (1.0 and 1.00 are one key, as in
@@ -36,6 +41,8 @@ use crate::types::{DataType, Numeric, TypeError, Value, unpadded};
 const NOT_NULL: u8 = 0x01;
 /// Marker for NULL; larger than `NOT_NULL`, so NULLS LAST.
 const NULL: u8 = 0x02;
+/// Marker for NULL under NULLS FIRST.
+const NULL_FIRST: u8 = 0x00;
 /// Terminator of a text value.
 const TEXT_END: u8 = 0x00;
 
@@ -78,23 +85,45 @@ pub enum KeyError {
 /// Result alias for this module.
 pub type Result<T> = std::result::Result<T, KeyError>;
 
-/// Appends the encoding of `values` (one per attribute in `attrs`).
+/// The order of an index on one of its columns; the default is ASC NULLS
+/// LAST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyOrder {
+    pub desc: bool,
+    pub nulls_first: bool,
+}
+
+/// Appends the encoding of `values` (one per attribute in `attrs`), all
+/// ascending.
 pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Result<()> {
+    encode_ordered_key(attrs, &[], values, out)
+}
+
+/// Appends the encoding of `values` (one per attribute in `attrs`) in an
+/// index with the given order (the default for columns it leaves out).
+pub fn encode_ordered_key(
+    attrs: &[DataType],
+    order: &[KeyOrder],
+    values: &[Value],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if attrs.len() != values.len() {
         return Err(KeyError::AttributeCountMismatch {
             expected: attrs.len(),
             got: values.len(),
         });
     }
-    for (ty, v) in attrs.iter().zip(values) {
+    for (i, (ty, v)) in attrs.iter().zip(values).enumerate() {
         ty.validate(v)?;
+        let order = order.get(i).copied().unwrap_or_default();
         match v {
             Value::Null => {
-                out.push(NULL);
+                out.push(if order.nulls_first { NULL_FIRST } else { NULL });
                 continue;
             }
             _ => out.push(NOT_NULL),
         }
+        let start = out.len();
         match v {
             Value::Null => {}
             Value::Int2(x) => out.extend_from_slice(&((*x as u16) ^ SIGN16).to_be_bytes()),
@@ -125,6 +154,11 @@ pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Re
                 out.extend_from_slice(&[0, BYTEA_END]);
             }
             Value::Numeric(n) => numeric_key(n, out),
+        }
+        if order.desc {
+            for b in &mut out[start..] {
+                *b = !*b;
+            }
         }
     }
     Ok(())
@@ -612,6 +646,53 @@ mod tests {
             prop_assert_eq!(used, len);
             for (got, want) in vals.iter().zip(&a) {
                 prop_assert!(same(got, &normalized(want)), "{:?} vs {:?}", got, want);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_keys_compare_as_asked() {
+        let n = |s: &str| Value::Numeric(Numeric::parse(s).unwrap());
+        let t = |s: &str| Value::Text(s.into());
+        let cases: Vec<(DataType, Vec<Value>)> = vec![
+            (
+                DataType::Int4,
+                vec![Value::Int4(-5), Value::Int4(0), Value::Int4(7)],
+            ),
+            (DataType::Text, vec![t(""), t("a"), t("ab"), t("b"), t("é")]),
+            (
+                DataType::Bytea,
+                [&b""[..], b"\0", b"\0\0", b"\0a", b"a", b"a\0", b"\xff"]
+                    .iter()
+                    .map(|b| Value::Bytea(b.to_vec()))
+                    .collect(),
+            ),
+            (
+                DataType::Numeric(None),
+                vec![n("-10.5"), n("-10"), n("0"), n("0.001"), n("10"), n("10.5")],
+            ),
+        ];
+        for (ty, values) in cases {
+            for (desc, nulls_first) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let order = [KeyOrder { desc, nulls_first }, KeyOrder::default()];
+                let mut want = values.clone();
+                if desc {
+                    want.reverse();
+                }
+                let at = if nulls_first { 0 } else { want.len() };
+                want.insert(at, Value::Null);
+                // A second column must not disturb the first one's order.
+                let keys: Vec<Vec<u8>> = want
+                    .iter()
+                    .flat_map(|v| [i32::MIN, i32::MAX].map(|x| (v.clone(), Value::Int4(x))))
+                    .map(|(v, x)| {
+                        let mut k = Vec::new();
+                        encode_ordered_key(&[ty, DataType::Int4], &order, &[v, x], &mut k).unwrap();
+                        k
+                    })
+                    .collect();
+                assert!(keys.is_sorted_by(|a, b| a < b), "{ty} {order:?}: {keys:?}");
             }
         }
     }

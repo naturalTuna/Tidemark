@@ -4,6 +4,7 @@
 //! OIDs are stored as INT8; an index's column list (`indkey`) is TEXT in
 //! the form of PostgreSQL's int2vector output ("1 3").
 
+use crate::access::btree::key::KeyOrder;
 use crate::access::tuple::TupleDesc;
 use crate::storage::backend::RelFileId;
 use crate::types::{DataType, Value};
@@ -136,7 +137,8 @@ pub fn privilege_desc() -> TupleDesc {
     }
 }
 
-/// sys_index: indexrelid, indrelid, indkey, indisunique, indisprimary.
+/// sys_index: indexrelid, indrelid, indkey, indisunique, indisprimary,
+/// indoption (per column: 1 for DESC, plus 2 for NULLS FIRST).
 pub fn index_desc() -> TupleDesc {
     TupleDesc {
         attrs: vec![
@@ -145,6 +147,7 @@ pub fn index_desc() -> TupleDesc {
             DataType::Text,
             DataType::Bool,
             DataType::Bool,
+            DataType::Text,
         ],
     }
 }
@@ -295,6 +298,7 @@ pub fn sys_tables() -> [SysTable; 8] {
                 ("indkey", DataType::Text),
                 ("indisunique", DataType::Bool),
                 ("indisprimary", DataType::Bool),
+                ("indoption", DataType::Text),
             ],
         ),
         (
@@ -391,6 +395,28 @@ pub fn oid_to_type(oid: i32, typmod: i32) -> Result<DataType> {
         1700 => DataType::Numeric(crate::types::numeric::typmod_decode(typmod)),
         _ => return Err(CatalogError::Corrupt("unknown type oid")),
     })
+}
+
+/// Formats the order of an index's columns as stored in `indoption`.
+pub fn format_indoption(order: &[KeyOrder]) -> String {
+    let bits: Vec<String> = order
+        .iter()
+        .map(|o| (u8::from(o.desc) | u8::from(o.nulls_first) << 1).to_string())
+        .collect();
+    bits.join(" ")
+}
+
+/// Parses `indoption`.
+pub fn parse_indoption(s: &str) -> Result<Vec<KeyOrder>> {
+    s.split_whitespace()
+        .map(|o| match o.parse::<u8>() {
+            Ok(b @ 0..=3) => Ok(KeyOrder {
+                desc: b & 1 != 0,
+                nulls_first: b & 2 != 0,
+            }),
+            _ => Err(CatalogError::Corrupt("bad indoption")),
+        })
+        .collect()
 }
 
 /// Formats an index column list as stored in `indkey`.

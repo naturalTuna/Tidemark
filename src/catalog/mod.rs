@@ -23,7 +23,7 @@ pub use view::ViewDef;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::access::btree::key::{KeyError, encode_key};
+use crate::access::btree::key::{KeyError, KeyOrder, encode_key, encode_ordered_key};
 use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint, UniqueCheck};
 use crate::access::heap::TmResult;
 use crate::access::heap::{HeapError, HeapFile};
@@ -323,6 +323,8 @@ pub struct IndexInfo {
     pub table: u32,
     /// Indexed columns of the table, 1-based.
     pub columns: Vec<u16>,
+    /// The order of each of them.
+    pub order: Vec<KeyOrder>,
     pub unique: bool,
     pub primary: bool,
     /// The index's root block as last seen, shared by every opener of this
@@ -334,6 +336,27 @@ impl IndexInfo {
     /// Opens the index with this entry's shared root hint. Reads no page.
     pub fn open_tree(&self, pool: &Arc<BufferPool>) -> BTree {
         BTree::open_shared(self.rel, pool.clone(), self.root.clone())
+    }
+}
+
+/// What an index to be created is like.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IndexDef {
+    /// Indexed columns of the table, 1-based.
+    pub columns: Vec<u16>,
+    /// The order of each of them.
+    pub order: Vec<KeyOrder>,
+    pub unique: bool,
+}
+
+impl IndexDef {
+    /// An index with ascending columns.
+    pub fn plain(columns: Vec<u16>, unique: bool) -> Self {
+        Self {
+            order: vec![KeyOrder::default(); columns.len()],
+            columns,
+            unique,
+        }
     }
 }
 
@@ -443,7 +466,12 @@ pub fn initdb_with(
         )?;
         cat.insert_row(
             SYS_INDEX,
-            &index_row(idx.rel.0, idx.table.0, idx.columns, idx.unique, false),
+            &index_row(
+                idx.rel.0,
+                idx.table.0,
+                &IndexDef::plain(idx.columns.to_vec(), idx.unique),
+                false,
+            ),
             xid,
             cid,
         )?;
@@ -555,19 +583,14 @@ fn grant_from_row(r: &[Value]) -> Result<Grant> {
     })
 }
 
-fn index_row(
-    indexrelid: u32,
-    indrelid: u32,
-    columns: &[u16],
-    unique: bool,
-    primary: bool,
-) -> Vec<Value> {
+fn index_row(indexrelid: u32, indrelid: u32, def: &IndexDef, primary: bool) -> Vec<Value> {
     vec![
         Value::Int8(i64::from(indexrelid)),
         Value::Int8(i64::from(indrelid)),
-        Value::Text(format_indkey(columns)),
-        Value::Bool(unique),
+        Value::Text(format_indkey(&def.columns)),
+        Value::Bool(def.unique),
         Value::Bool(primary),
+        Value::Text(format_indoption(&def.order)),
     ]
 }
 
@@ -962,8 +985,13 @@ impl Catalog {
             ConstraintKind::PrimaryKey(cols) | ConstraintKind::Unique(cols) => {
                 con.columns = attnums(cols, &info.columns)?;
                 con.primary = matches!(c.kind, ConstraintKind::PrimaryKey(_));
-                let idx =
-                    self.build_index(txn, &c.name, info, con.columns.clone(), true, con.primary)?;
+                let idx = self.build_index(
+                    txn,
+                    &c.name,
+                    info,
+                    IndexDef::plain(con.columns.clone(), true),
+                    con.primary,
+                )?;
                 con.index = Some(idx.oid);
             }
             ConstraintKind::Check(expr) => con.check = Some(expr.clone()),
@@ -1296,6 +1324,20 @@ impl Catalog {
         columns: &[&str],
         unique: bool,
     ) -> Result<IndexInfo> {
+        let order = vec![KeyOrder::default(); columns.len()];
+        self.create_index_with(txn, name, table, columns, order, unique)
+    }
+
+    /// [`Catalog::create_index`] with the order of each column.
+    pub fn create_index_with(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+        table: &str,
+        columns: &[&str],
+        order: Vec<KeyOrder>,
+        unique: bool,
+    ) -> Result<IndexInfo> {
         let t = self
             .lookup_relation(txn, table)?
             .filter(|r| r.kind == RelKind::Table)
@@ -1306,7 +1348,7 @@ impl Catalog {
             .lookup_relation(txn, table)?
             .filter(|r| r.kind == RelKind::Table && r.oid == t.oid)
             .ok_or_else(|| CatalogError::UndefinedRelation(table.to_owned()))?;
-        let attnums = columns
+        let columns = columns
             .iter()
             .map(|c| {
                 t.columns
@@ -1316,8 +1358,12 @@ impl Catalog {
                     .ok_or_else(|| CatalogError::UndefinedColumn((*c).to_owned()))
             })
             .collect::<Result<Vec<u16>>>()?;
-
-        self.build_index(txn, name, &t, attnums, unique, false)
+        let def = IndexDef {
+            columns,
+            order,
+            unique,
+        };
+        self.build_index(txn, name, &t, def, false)
     }
 
     /// Creates and fills index `name` on locked table `t`.
@@ -1326,8 +1372,7 @@ impl Catalog {
         txn: &mut Transaction,
         name: &str,
         t: &RelationInfo,
-        attnums: Vec<u16>,
-        unique: bool,
+        def: IndexDef,
         primary: bool,
     ) -> Result<IndexInfo> {
         txn.write_xid()?;
@@ -1336,15 +1381,10 @@ impl Catalog {
         self.insert_row_checked(
             txn,
             SYS_CLASS,
-            &class_row(oid, name, RELKIND_INDEX, rel, attnums.len(), 0),
+            &class_row(oid, name, RELKIND_INDEX, rel, def.columns.len(), 0),
             name,
         )?;
-        self.insert_row_checked(
-            txn,
-            SYS_INDEX,
-            &index_row(oid, t.oid, &attnums, unique, primary),
-            name,
-        )?;
+        self.insert_row_checked(txn, SYS_INDEX, &index_row(oid, t.oid, &def, primary), name)?;
         self.engine()?.create_relation(rel)?;
         txn.drop_on_abort(rel);
         let tree = BTree::create(rel, self.pool.clone())?;
@@ -1353,8 +1393,9 @@ impl Catalog {
             name: name.to_owned(),
             rel,
             table: t.oid,
-            columns: attnums,
-            unique,
+            columns: def.columns,
+            order: def.order,
+            unique: def.unique,
             primary,
             root: Arc::default(),
         };
@@ -1471,7 +1512,7 @@ impl Catalog {
             );
         }
         let mut k = Vec::new();
-        encode_key(&types, &values, &mut k)?;
+        encode_ordered_key(&types, &idx.order, &values, &mut k)?;
         Ok(k)
     }
 
@@ -2167,6 +2208,7 @@ impl Catalog {
                 rel: rel.rel,
                 table: int(&r, 1)? as u32,
                 columns: parse_indkey(&text(&r, 2)?)?,
+                order: parse_indoption(&text(&r, 5)?)?,
                 unique: boolean(&r, 3)?,
                 primary: boolean(&r, 4)?,
                 root: Arc::default(),

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use super::error::{Result, SqlError, code};
 use super::expr::{CastMode, cast, compare};
 use crate::access::btree::BTree;
-use crate::access::btree::key::encode_key;
+use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{Tid, TupleHeader, deform_tuple, infomask};
 use crate::access::visibility::{Me, satisfies_mvcc};
@@ -197,9 +197,10 @@ fn convert(vals: &[Value], types: &[DataType]) -> Option<Vec<Value>> {
         .collect()
 }
 
-fn encode(vals: &[Value], types: &[DataType]) -> Result<Vec<u8>> {
+/// The key of an index with columns of `types` in the given order.
+fn encode(vals: &[Value], types: &[DataType], order: &[KeyOrder]) -> Result<Vec<u8>> {
     let mut k = Vec::new();
-    encode_key(types, vals, &mut k)?;
+    encode_ordered_key(types, order, vals, &mut k)?;
     Ok(k)
 }
 
@@ -284,7 +285,7 @@ pub fn check_existing(
             return Ok(());
         }
         let key_vals = convert(&vals, &fk.key_types).ok_or_else(|| no_parent(child, fk))?;
-        let key = encode(&key_vals, &fk.key_types)?;
+        let key = encode(&key_vals, &fk.key_types, &fk.index.order)?;
         for e in tree.scan(Bound::Included(key.clone()), Bound::Included(key.clone()))? {
             if let Some((_, t)) = heap.fetch_visible(e?.1, &snap, &me, txn.tm())? {
                 let row = deform_tuple(&pdesc, &t)?;
@@ -294,7 +295,7 @@ pub fn check_existing(
                     .iter()
                     .map(|&c| row[usize::from(c) - 1].clone())
                     .collect();
-                if encode(&vals, &fk.key_types)? == key {
+                if encode(&vals, &fk.key_types, &fk.index.order)? == key {
                     return Ok(());
                 }
             }
@@ -319,7 +320,7 @@ pub fn check_reference(
     let Some(key_vals) = convert(&vals, &fk.key_types) else {
         return Err(violation());
     };
-    let key = encode(&key_vals, &fk.key_types)?;
+    let key = encode(&key_vals, &fk.key_types, &fk.index.order)?;
     txn.lock_key(fk.index.rel, key.clone(), LockMode::Share)?;
 
     let heap = HeapFile::open(fk.parent.rel, pool.clone())?;
@@ -346,7 +347,7 @@ pub fn check_reference(
                 .iter()
                 .map(|&c| row[usize::from(c) - 1].clone())
                 .collect();
-            if encode(&vals, &fk.key_types)? == key {
+            if encode(&vals, &fk.key_types, &fk.index.order)? == key {
                 let h = TupleHeader::decode(t)?;
                 members.push((
                     xmin_of(&h, me.xid, tm)?,
@@ -398,7 +399,7 @@ pub fn referencing_rows(
     let Some(key_vals) = convert(&vals, &fk.key_types) else {
         return Ok(Vec::new());
     };
-    let key = encode(&key_vals, &fk.key_types)?;
+    let key = encode(&key_vals, &fk.key_types, &fk.index.order)?;
     txn.lock_key(fk.index.rel, key, LockMode::Exclusive)?;
 
     let heap = HeapFile::open(fk.child.rel, pool.clone())?;
@@ -488,7 +489,7 @@ fn child_key_bounds(fk: &FkIn, key_vals: &[Value]) -> Result<Option<KeyRange>> {
     let Some(vals) = convert(&vals, &types) else {
         return Ok(None);
     };
-    let prefix = encode(&vals, &types)?;
+    let prefix = encode(&vals, &types, &index.order)?;
     let mut upper = prefix.clone();
     let upper = loop {
         match upper.pop() {

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::error::Result;
 use super::expr::{BinOp, Expr, SubPlan};
 use super::plan::{JoinKind, KeyRange, Plan};
-use crate::access::btree::key::encode_key;
+use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::catalog::{IndexInfo, RelationInfo};
 use crate::types::{DataType, Value};
 
@@ -767,9 +767,9 @@ fn key_type(t: DataType) -> DataType {
     }
 }
 
-fn encode(types: &[DataType], values: &[Value]) -> Option<Vec<u8>> {
+fn encode(types: &[DataType], order: &[KeyOrder], values: &[Value]) -> Option<Vec<u8>> {
     let mut k = Vec::new();
-    encode_key(types, values, &mut k).ok()?;
+    encode_ordered_key(types, order, values, &mut k).ok()?;
     Some(k)
 }
 
@@ -849,7 +849,7 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
         if known {
             let Some(mut keyed) = fixed
                 .into_iter()
-                .map(|f| Some((encode(&types[..eqs], &f)?, f)))
+                .map(|f| Some((encode(&types[..eqs], &idx.order, &f)?, f)))
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
@@ -872,11 +872,16 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
                     let mut v = values.clone();
                     let ty = types[eqs];
                     v.push(as_column_type(ty, value).unwrap_or_else(|| value.clone()));
-                    let Some(key) = encode(&types, &v) else {
+                    let Some(key) = encode(&types, &idx.order, &v) else {
                         continue;
                     };
                     bounded = true;
-                    match k.op {
+                    // Larger values come first in a descending index.
+                    let op = match idx.order.get(eqs) {
+                        Some(o) if o.desc => k.op.commute(),
+                        _ => k.op,
+                    };
+                    match op {
                         BinOp::Gt => lower = tighter_lower(lower, Bound::Included(after(&key))),
                         BinOp::GtEq => lower = tighter_lower(lower, Bound::Included(key)),
                         BinOp::Lt => upper = tighter_upper(upper, Bound::Excluded(key)),

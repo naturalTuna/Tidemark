@@ -474,8 +474,14 @@ impl Conn {
             // An unknown user or one without a password gets a mock
             // exchange that fails like a wrong password: user names do
             // not leak (PostgreSQL does the same).
+            // An expired password fails like a wrong one, too.
+            let expired = found
+                .as_ref()
+                .and_then(|u| u.valid_until)
+                .is_some_and(|t| t < crate::stats::now_micros());
             let verifier = found
                 .as_ref()
+                .filter(|_| !expired)
                 .and_then(|u| u.password.as_deref())
                 .and_then(Verifier::parse);
             let Some(outcome) = self.scram(verifier, user, &shared.mock_secret)? else {
@@ -488,6 +494,9 @@ impl Conn {
                         None => format!("Role \"{user}\" does not exist."),
                         Some(u) if u.password.is_none() => {
                             format!("User \"{user}\" has no password assigned.")
+                        }
+                        Some(_) if expired => {
+                            format!("User \"{user}\" has an expired password.")
                         }
                         Some(_) => "Password does not match.".to_owned(),
                     };
@@ -638,6 +647,17 @@ impl Conn {
                     }
                 }
             }
+        }
+        // This session counts too; superusers are not limited.
+        if let Some(limit) = info.connection_limit
+            && !info.superuser
+            && db.activity().sessions_of(user) > limit as usize
+        {
+            self.fatal(
+                code::TOO_MANY_CONNECTIONS,
+                &format!("too many connections for role \"{user}\""),
+            )?;
+            return Ok(None);
         }
         self.send(B::Authentication(Authentication::Ok))?;
         let s = session.settings();

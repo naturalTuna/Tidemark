@@ -1515,7 +1515,7 @@ fn show_tables_and_describe() {
         assert_eq!(q(&mut s, sql), alpha, "{sql}");
     }
     // System tables and views can be described too.
-    assert_eq!(q(&mut s, "DESCRIBE sys_user").len(), 5);
+    assert_eq!(q(&mut s, "DESCRIBE sys_user").len(), 7);
     assert_eq!(
         q(&mut s, "DESCRIBE pg_locks")[0],
         vec!["locktype", "text", "f", "NULL"]
@@ -2855,7 +2855,6 @@ fn create_alter_drop_role() {
     for unsupported in [
         "CREATE ROLE x CREATEDB",
         "CREATE ROLE x REPLICATION",
-        "CREATE ROLE x VALID UNTIL '2030-01-01'",
         "CREATE ROLE x IN ROLE readers",
         "ALTER ROLE alice CREATEROLE",
         "ALTER ROLE alice RENAME TO bob",

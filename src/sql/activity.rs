@@ -153,6 +153,15 @@ impl Activity {
         self.backends.lock().get(&pid).map(|b| b.user.clone())
     }
 
+    /// How many sessions `user` has.
+    pub fn sessions_of(&self, user: &str) -> usize {
+        self.backends
+            .lock()
+            .values()
+            .filter(|b| b.user == user)
+            .count()
+    }
+
     /// All sessions, by pid.
     pub fn snapshot(&self) -> Vec<BackendInfo> {
         self.backends.lock().values().cloned().collect()

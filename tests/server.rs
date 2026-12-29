@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use pgwire::messages::cancel::CancelRequest;
@@ -1081,6 +1081,50 @@ fn scram_over(
         m.remove(0);
     }
     (c, m)
+}
+
+#[test]
+fn a_role_has_a_connection_limit_and_its_password_expires() {
+    let srv = start_with(
+        |_| {},
+        Some("tester loopback trust\nall loopback scram-sha-256\n"),
+    );
+    let mut root = Client::connect_with(srv.addr, &[("user", "tester")], 0).0;
+    let m = root.query("ALTER USER carol CONNECTION LIMIT 1 VALID UNTIL '2100-01-01'");
+    assert_eq!(show(&m)[0], "C ALTER ROLE", "{m:?}");
+    let (c, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(show(&m)[0], "Authentication(Ok)");
+    let (_, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(
+        show(&m),
+        ["E 53300 too many connections for role \"carol\""]
+    );
+    // The refused session does not count.
+    drop(c);
+    let deadline = Instant::now() + common::DEADLINE;
+    let sessions = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'carol'";
+    while show(&root.query(sessions))[1] != "D 0" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (_c, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(show(&m)[0], "Authentication(Ok)");
+    // A superuser is not limited.
+    root.query("ALTER USER carol SUPERUSER");
+    let (_c2, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(show(&m)[0], "Authentication(Ok)");
+    let row = "SELECT connection_limit, valid_until FROM tm_users WHERE user_name = 'carol'";
+    assert_eq!(show(&root.query(row))[1], "D 1|2100-01-01 00:00:00+00");
+
+    root.query("ALTER USER carol CONNECTION LIMIT -1 VALID UNTIL '2020-01-01'");
+    let (_, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(
+        show(&m),
+        ["E 28P01 password authentication failed for user \"carol\""]
+    );
+    root.query("ALTER USER carol VALID UNTIL 'infinity'");
+    let (_c3, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(show(&m)[0], "Authentication(Ok)");
 }
 
 #[test]

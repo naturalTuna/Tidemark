@@ -400,3 +400,33 @@ fn truncate_takes_its_own_privilege() {
         rows(&[&["DELETE"], &["TRUNCATE"]])
     );
 }
+
+#[test]
+fn connection_limits_and_expiry_are_a_superusers_to_set() {
+    let db = db();
+    let mut root = db.session();
+    ok(
+        &mut root,
+        "CREATE USER alice CONNECTION LIMIT 2 VALID UNTIL '2030-01-01 00:00:00+09'; \
+         CREATE USER bob VALID UNTIL 'infinity' CONNECTION LIMIT 0",
+    );
+    let limits = "SELECT user_name, connection_limit, valid_until FROM tm_users \
+                  WHERE user_name <> 'tidemark' ORDER BY 1";
+    assert_eq!(
+        super::func_tests::answer(&mut root, limits),
+        "alice|2|2029-12-31 15:00:00+00\nbob|0|NULL"
+    );
+    let mut alice = as_user(&db, "alice");
+    for sql in [
+        "ALTER USER alice VALID UNTIL 'infinity'",
+        "ALTER USER alice CONNECTION LIMIT -1",
+    ] {
+        assert_eq!(denied(&mut alice, sql), "permission denied to alter role");
+    }
+    for (sql, want) in [
+        ("ALTER USER bob CONNECTION LIMIT -2", "22023"),
+        ("ALTER USER bob VALID UNTIL 'soon'", "22007"),
+    ] {
+        assert_eq!(fails(&mut root, sql).code, want, "{sql}");
+    }
+}

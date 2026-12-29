@@ -751,13 +751,15 @@ fn constraint_def(
 /// holds it, stays superuser-only; as PostgreSQL's pg_roles over
 /// pg_authid).
 fn tm_users(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
-    use DataType::{Bool, Int8, Text};
+    use DataType::{Bool, Int4, Int8, Text, TimestampTz};
     let columns = vec![
         ("user_oid", Int8),
         ("user_name", Text),
         ("superuser", Bool),
         ("can_login", Bool),
         ("has_password", Bool),
+        ("connection_limit", Int4),
+        ("valid_until", TimestampTz),
     ];
     let rows = cat
         .users(txn)?
@@ -769,6 +771,10 @@ fn tm_users(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
                 Value::Bool(u.superuser),
                 Value::Bool(u.can_login),
                 Value::Bool(u.password.is_some()),
+                u.connection_limit
+                    .and_then(|n| i32::try_from(n).ok())
+                    .map_or(Value::Null, Value::Int4),
+                u.valid_until.map_or(Value::Null, Value::TimestampTz),
             ]
         })
         .collect();

@@ -761,6 +761,8 @@ fn user(name: &str) -> UserInfo {
         superuser: false,
         can_login: true,
         password: Some("SCRAM-SHA-256$4096:c2FsdA==$AAAA:BBBB".to_owned()),
+        connection_limit: Some(3),
+        valid_until: Some(-1),
     }
 }
 

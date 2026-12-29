@@ -2230,6 +2230,8 @@ impl Session {
                 superuser,
                 login,
                 password,
+                connection_limit,
+                valid_until,
             } => {
                 if !self.is_superuser(txn)? {
                     return Err(SqlError::new(
@@ -2246,6 +2248,8 @@ impl Session {
                         superuser: *superuser,
                         can_login: *login,
                         password,
+                        connection_limit: *connection_limit,
+                        valid_until: *valid_until,
                     },
                 )?;
                 let r = QueryResult::tag("CREATE ROLE");
@@ -2259,13 +2263,19 @@ impl Session {
                 superuser,
                 login,
                 password,
+                connection_limit,
+                valid_until,
             } => {
                 let target = cat
                     .lookup_user(txn, name)?
                     .ok_or_else(|| CatalogError::UndefinedUser(name.clone()))?;
                 if !self.is_superuser(txn)? {
                     // A user may change their own password, nothing else.
-                    let own_password = *name == self.user && superuser.is_none() && login.is_none();
+                    let own_password = *name == self.user
+                        && superuser.is_none()
+                        && login.is_none()
+                        && connection_limit.is_none()
+                        && valid_until.is_none();
                     if !own_password {
                         return Err(SqlError::new(
                             code::INSUFFICIENT_PRIVILEGE,
@@ -2295,6 +2305,8 @@ impl Session {
                         superuser: *superuser,
                         can_login: *login,
                         password,
+                        connection_limit: *connection_limit,
+                        valid_until: *valid_until,
                     },
                 )?;
                 let r = QueryResult::tag("ALTER ROLE");

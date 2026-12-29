@@ -309,6 +309,8 @@ pub enum Utility {
         superuser: bool,
         login: bool,
         password: Option<String>,
+        connection_limit: Option<u32>,
+        valid_until: Option<i64>,
     },
     /// ALTER ROLE / ALTER USER; `None` keeps the current value, and
     /// `Some(None)` (PASSWORD NULL) removes the password.
@@ -317,6 +319,8 @@ pub enum Utility {
         superuser: Option<bool>,
         login: Option<bool>,
         password: Option<Option<String>>,
+        connection_limit: Option<Option<u32>>,
+        valid_until: Option<Option<i64>>,
     },
     DropRole {
         names: Vec<String>,
@@ -1243,7 +1247,8 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
     }))
 }
 
-/// CREATE ROLE with the options Tidemark has: SUPERUSER, LOGIN, PASSWORD.
+/// CREATE ROLE with the options Tidemark has: SUPERUSER, LOGIN, PASSWORD,
+/// CONNECTION LIMIT, VALID UNTIL.
 /// Options that only restate what every role is (INHERIT, NOCREATEDB,
 /// NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, as pg_dumpall writes them)
 /// are accepted; the others are refused.
@@ -1268,12 +1273,6 @@ fn create_role(r: &ast::CreateRole) -> Result<Utility> {
     if r.inherit == Some(false) {
         return unsupported("NOINHERIT");
     }
-    if r.connection_limit.is_some() {
-        return unsupported("CONNECTION LIMIT");
-    }
-    if r.valid_until.is_some() {
-        return unsupported("VALID UNTIL");
-    }
     if !(r.in_role.is_empty()
         && r.in_group.is_empty()
         && r.role.is_empty()
@@ -1297,19 +1296,67 @@ fn create_role(r: &ast::CreateRole) -> Result<Utility> {
             .map(role_password)
             .transpose()?
             .flatten(),
+        connection_limit: r
+            .connection_limit
+            .as_ref()
+            .map(connection_limit)
+            .transpose()?
+            .flatten(),
+        valid_until: r
+            .valid_until
+            .as_ref()
+            .map(valid_until)
+            .transpose()?
+            .flatten(),
     })
 }
 
-/// ALTER ROLE name [WITH] option...: SUPERUSER, LOGIN, PASSWORD (and
-/// the options [`create_role`] accepts as no-ops).
+/// CONNECTION LIMIT n (`None` for -1, no limit).
+fn connection_limit(e: &ast::Expr) -> Result<Option<u32>> {
+    match e.to_string().parse::<i32>() {
+        Ok(-1) => Ok(None),
+        Ok(n) if n >= 0 => Ok(Some(n.unsigned_abs())),
+        _ => Err(err(
+            code::INVALID_PARAMETER_VALUE,
+            format!("invalid connection limit: {e}"),
+        )),
+    }
+}
+
+/// VALID UNTIL 'time' (`None` for 'infinity': the password never expires).
+fn valid_until(e: &ast::Expr) -> Result<Option<i64>> {
+    let ast::Expr::Value(ast::ValueWithSpan {
+        value: ast::Value::SingleQuotedString(s),
+        ..
+    }) = e
+    else {
+        return Err(err(
+            code::SYNTAX_ERROR,
+            format!("syntax error: expected a string as VALID UNTIL, found {e}"),
+        ));
+    };
+    if s.trim().eq_ignore_ascii_case("infinity") {
+        return Ok(None);
+    }
+    match parse_value(DataType::TimestampTz, s)? {
+        Value::TimestampTz(t) => Ok(Some(t)),
+        _ => Err(SqlError::internal("a timestamptz of another type")),
+    }
+}
+
+/// ALTER ROLE name [WITH] option...: SUPERUSER, LOGIN, PASSWORD, CONNECTION
+/// LIMIT, VALID UNTIL (and the options [`create_role`] accepts as no-ops).
 fn alter_role(name: String, options: &[ast::RoleOption]) -> Result<Utility> {
     use ast::RoleOption as O;
     let (mut superuser, mut login, mut password) = (None, None, None);
+    let (mut limit, mut until) = (None, None);
     for o in options {
         match o {
             O::SuperUser(b) => superuser = Some(*b),
             O::Login(b) => login = Some(*b),
             O::Password(p) => password = Some(role_password(p)?),
+            O::ConnectionLimit(n) => limit = Some(connection_limit(n)?),
+            O::ValidUntil(t) => until = Some(valid_until(t)?),
             O::Inherit(true)
             | O::CreateDB(false)
             | O::CreateRole(false)
@@ -1323,6 +1370,8 @@ fn alter_role(name: String, options: &[ast::RoleOption]) -> Result<Utility> {
         superuser,
         login,
         password,
+        connection_limit: limit,
+        valid_until: until,
     })
 }
 

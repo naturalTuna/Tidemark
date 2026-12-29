@@ -125,6 +125,8 @@ pub fn user_desc() -> TupleDesc {
             DataType::Bool,
             DataType::Bool,
             DataType::Text,
+            DataType::Int4,
+            DataType::TimestampTz,
         ],
     }
 }
@@ -330,6 +332,8 @@ pub fn sys_tables() -> [SysTable; 8] {
                 ("usesuper", DataType::Bool),
                 ("usecanlogin", DataType::Bool),
                 ("passwd", DataType::Text),
+                ("useconnlimit", DataType::Int4),
+                ("valuntil", DataType::TimestampTz),
             ],
         ),
         (

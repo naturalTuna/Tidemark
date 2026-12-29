@@ -380,6 +380,10 @@ pub struct UserInfo {
     pub can_login: bool,
     /// SCRAM verifier text; `None` if the user has no password.
     pub password: Option<String>,
+    /// Sessions the user may have at once; `None` for no limit.
+    pub connection_limit: Option<u32>,
+    /// When the password expires, in microseconds since 2000 (UTC).
+    pub valid_until: Option<i64>,
 }
 
 /// Changes to a user (ALTER ROLE); `None` keeps the current value.
@@ -389,6 +393,8 @@ pub struct UserChange {
     pub can_login: Option<bool>,
     /// `Some(None)` removes the password.
     pub password: Option<Option<String>>,
+    pub connection_limit: Option<Option<u32>>,
+    pub valid_until: Option<Option<i64>>,
 }
 
 /// The superuser initdb creates.
@@ -495,6 +501,8 @@ pub fn initdb_with(
             superuser: true,
             can_login: true,
             password: user.password.clone(),
+            connection_limit: None,
+            valid_until: None,
         }),
         xid,
         cid,
@@ -573,6 +581,13 @@ fn user_row(u: &UserInfo) -> Vec<Value> {
         Value::Bool(u.superuser),
         Value::Bool(u.can_login),
         u.password.clone().map_or(Value::Null, Value::Text),
+        // As in PostgreSQL, -1 is no limit.
+        Value::Int4(
+            u.connection_limit
+                .and_then(|n| i32::try_from(n).ok())
+                .unwrap_or(-1),
+        ),
+        u.valid_until.map_or(Value::Null, Value::TimestampTz),
     ]
 }
 
@@ -583,6 +598,12 @@ fn user_from_row(r: &[Value]) -> Result<UserInfo> {
         superuser: boolean(r, 2)?,
         can_login: boolean(r, 3)?,
         password: opt_text(r, 4)?,
+        connection_limit: u32::try_from(int(r, 5)?).ok(),
+        valid_until: match r.get(6) {
+            Some(Value::TimestampTz(t)) => Some(*t),
+            Some(Value::Null) => None,
+            _ => return Err(CatalogError::Corrupt("bad valuntil")),
+        },
     })
 }
 
@@ -2009,6 +2030,12 @@ impl Catalog {
         }
         if let Some(p) = &change.password {
             u.password = p.clone();
+        }
+        if let Some(n) = change.connection_limit {
+            u.connection_limit = n;
+        }
+        if let Some(t) = change.valid_until {
+            u.valid_until = t;
         }
         self.delete_row(txn, SYS_USER, tid)?;
         self.insert_user_row(txn, &user_row(&u), name)?;

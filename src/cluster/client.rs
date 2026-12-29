@@ -260,7 +260,9 @@ mod tests {
     #[test]
     fn lease_then_failover_over_tcp() {
         let t = tempfile::tempdir().unwrap();
-        let w = Witness::start(t.path(), &config(200, 100), SECRET.to_vec()).unwrap();
+        // A 1 s lease: silent nodes are disconnected after 2.1 s. With 200 ms
+        // (500 ms idle) a stall between two heartbeats failed the test.
+        let w = Witness::start(t.path(), &config(1000, 100), SECRET.to_vec()).unwrap();
         let mut a = client(&w);
         let mut b = client(&w);
 
@@ -283,7 +285,7 @@ mod tests {
         else {
             panic!("no lease");
         };
-        assert_eq!((epoch, time), (1, Duration::from_millis(200)));
+        assert_eq!((epoch, time), (1, Duration::from_millis(1000)));
         assert!(requested >= before && requested <= Instant::now());
         // Another writer is told who leads, whatever the time.
         assert_eq!(
@@ -303,7 +305,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Heartbeat::Promote { epoch, time, .. } => {
-                    assert_eq!((epoch, time), (2, Duration::from_millis(200)));
+                    assert_eq!((epoch, time), (2, Duration::from_millis(1000)));
                     break Instant::now();
                 }
             }
@@ -312,7 +314,7 @@ mod tests {
                 "no promotion"
             );
         };
-        assert!(promoted.duration_since(requested) >= Duration::from_millis(300));
+        assert!(promoted.duration_since(requested) >= Duration::from_millis(1100));
         assert_eq!(
             a.renew("a", 1, &[]).unwrap(),
             Renewal::NotLeader {

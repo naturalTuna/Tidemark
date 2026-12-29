@@ -640,6 +640,26 @@ fn sorted(
     if let Some(p) = in_index_order(&input, &keys, first.is_some(), indexes)? {
         return Ok(p);
     }
+    let input = match input {
+        // Columns only: pick them from the rows that are kept, and let the
+        // scan below decode the others' sort keys alone.
+        Plan::Project { input, exprs }
+            if first.flatten().is_some() && exprs.iter().all(|e| matches!(e, Expr::Column(_))) =>
+        {
+            let keys = keys
+                .into_iter()
+                .map(|k| SortKey {
+                    expr: inline(&k.expr, &exprs),
+                    ..k
+                })
+                .collect();
+            return Ok(Plan::Project {
+                input: Box::new(sorted(*input, keys, first, indexes)?),
+                exprs,
+            });
+        }
+        input => input,
+    };
     Ok(Plan::Sort {
         input: boxed(input, indexes)?,
         keys,

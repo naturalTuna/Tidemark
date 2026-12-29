@@ -271,12 +271,22 @@ pub struct Columns {
     wanted: Vec<bool>,
     /// Behind the last wanted one: nothing from here on is looked at.
     end: usize,
+    /// The first wanted one, or the first behind one of variable length if
+    /// that comes earlier, and where it is in the data of a tuple without
+    /// NULLs.
+    start: (usize, usize),
 }
 
 impl Columns {
-    pub fn new(wanted: Vec<bool>) -> Self {
+    /// `wanted`: for each column of `desc` whether to decode it.
+    pub fn new(desc: &TupleDesc, wanted: Vec<bool>) -> Self {
         let end = wanted.iter().rposition(|&w| w).map_or(0, |i| i + 1);
-        Self { wanted, end }
+        let mut start = (0, 0);
+        for (ty, _) in desc.attrs.iter().zip(&wanted).take_while(|(_, w)| !**w) {
+            let Some(len) = ty.fixed_len() else { break };
+            start = (start.0 + 1, start.1 + len);
+        }
+        Self { wanted, end, start }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -303,8 +313,15 @@ pub fn deform_columns(
     }
     let has_null = h.has_null();
     let mut rest = &tuple[usize::from(h.hoff)..];
+    let mut start = 0;
+    if !has_null && natts >= cols.start.0 {
+        start = cols.start.0;
+        rest = rest
+            .get(cols.start.1..)
+            .ok_or(TupleError::Type(TypeError::Truncated))?;
+    }
     let places = desc.attrs.iter().zip(row).zip(&cols.wanted);
-    for (i, ((ty, out), &wanted)) in places.take(cols.end).enumerate() {
+    for (i, ((ty, out), &wanted)) in places.enumerate().take(cols.end).skip(start) {
         let present =
             i < natts && (!has_null || tuple[TUPLE_HEADER_SIZE + i / 8] & (1 << (i % 8)) != 0);
         if !present {
@@ -572,7 +589,7 @@ mod tests {
             prop_assert_eq!(h.has_null(), vals.iter().any(Value::is_null));
             // Any choice of columns, over what an earlier row left.
             let wanted: Vec<bool> = (0..vals.len()).map(|i| choice & (1 << (i % 64)) != 0).collect();
-            let cols = Columns::new(wanted.clone());
+            let cols = Columns::new(&d, wanted.clone());
             let mut row = vec![Value::Text("before".into()); vals.len()];
             deform_columns(&d, &t, &cols, &mut row).unwrap();
             for ((got, v), w) in row.iter().zip(&vals).zip(wanted) {

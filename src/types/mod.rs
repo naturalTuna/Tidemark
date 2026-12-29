@@ -304,16 +304,29 @@ impl DataType {
     /// As [`DataType::decode`], into `out`, whose memory a text reuses.
     /// Returns the number of bytes consumed.
     pub fn decode_into(&self, buf: &[u8], out: &mut Value) -> Result<usize> {
-        if let (DataType::Text | DataType::Varchar(_), Value::Text(s)) = (self, &mut *out) {
-            let (data, used) = varlena::decode(buf)?;
-            let text = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
-            s.clear();
-            s.push_str(text);
-            return Ok(used);
+        match (self, &mut *out) {
+            (DataType::Text | DataType::Varchar(_), Value::Text(s)) => {
+                let (data, used) = varlena::decode(buf)?;
+                let text = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
+                s.clear();
+                s.push_str(text);
+                Ok(used)
+            }
+            // The usual types of numbers, in a place that held one before.
+            (DataType::Int4, Value::Int4(x)) => {
+                *x = i32::from_le_bytes(*buf.first_chunk().ok_or(TypeError::Truncated)?);
+                Ok(4)
+            }
+            (DataType::Int8, Value::Int8(x)) | (DataType::Timestamp, Value::Timestamp(x)) => {
+                *x = i64::from_le_bytes(*buf.first_chunk().ok_or(TypeError::Truncated)?);
+                Ok(8)
+            }
+            _ => {
+                let (v, used) = self.decode(buf)?;
+                *out = v;
+                Ok(used)
+            }
         }
-        let (v, used) = self.decode(buf)?;
-        *out = v;
-        Ok(used)
     }
 
     /// Decodes one non-null value at the start of `buf`.
@@ -519,8 +532,11 @@ mod tests {
                 let (got, used) = t.decode(&out[pos..]).unwrap();
                 prop_assert!(same(&got, v), "{:?} != {:?}", got, v);
                 prop_assert_eq!(t.skip(&out[pos..]).unwrap(), used);
-                prop_assert_eq!(t.decode_into(&out[pos..], &mut reused).unwrap(), used);
-                prop_assert!(same(&reused, v), "{:?} != {:?}", reused, v);
+                // Over a value of another type, and over one of its own.
+                for _ in 0..2 {
+                    prop_assert_eq!(t.decode_into(&out[pos..], &mut reused).unwrap(), used);
+                    prop_assert!(same(&reused, v), "{:?} != {:?}", reused, v);
+                }
                 pos += used;
             }
             prop_assert_eq!(pos, out.len());
@@ -535,6 +551,7 @@ mod tests {
             if cut < out.len() {
                 prop_assert!(r.is_err());
                 prop_assert!(t.skip(&out[..cut]).is_err());
+                prop_assert!(t.decode_into(&out[..cut], &mut v.clone()).is_err());
             }
         }
     }

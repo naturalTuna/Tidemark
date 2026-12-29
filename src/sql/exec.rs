@@ -55,6 +55,22 @@ pub trait Operator {
             None => Ok(false),
         }
     }
+
+    /// As [`Operator::next_into`] for the next row for which `accept` is
+    /// true. A scan asks before it decodes what `accept` does not read
+    /// (the columns its caller named when it opened the scan).
+    fn next_if(
+        &mut self,
+        row: &mut Row,
+        accept: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        while self.next_into(row)? {
+            if accept(row)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Which columns of an input's rows are read, so that scans decode only
@@ -236,30 +252,27 @@ struct RowReader {
 }
 
 impl RowReader {
-    /// `keys`: columns the caller of [`RowReader::read`] checks itself.
-    fn new(desc: TupleDesc, filter: Option<Expr>, need: Need, keys: &[u16]) -> Self {
-        let width = desc.attrs.len();
-        let mut deciding = Need::of(width, &filter).0;
-        for &c in keys {
-            if let Some(d) = deciding.get_mut(usize::from(c).wrapping_sub(1)) {
-                *d = true;
-            }
-        }
+    /// `checked`: the columns the caller of [`RowReader::read`] looks at
+    /// itself to decide.
+    fn new(desc: TupleDesc, filter: Option<Expr>, need: Need, checked: Need) -> Self {
+        let deciding = checked.and(&filter).0;
         let others = need.0.iter().zip(&deciding).map(|(&n, &d)| n && !d);
         Self {
-            others: Columns::new(others.collect()),
-            deciding: Columns::new(deciding),
+            others: Columns::new(&desc, others.collect()),
+            deciding: Columns::new(&desc, deciding),
             desc,
             filter,
         }
     }
 
-    /// Decodes `tuple` into `row` if `check` and the filter hold.
+    /// Decodes `tuple` into `row` if `check`, the filter and then `accept`
+    /// hold.
     fn read(
         &self,
         tuple: &[u8],
         row: &mut Row,
         check: impl FnOnce(&[Value]) -> Result<bool>,
+        accept: impl FnOnce(&[Value]) -> Result<bool>,
     ) -> Result<bool> {
         let width = self.desc.attrs.len();
         if row.len() != width {
@@ -267,7 +280,7 @@ impl RowReader {
             row.resize(width, Value::Null);
         }
         deform_columns(&self.desc, tuple, &self.deciding, row)?;
-        if !check(row)? || !passes(&self.filter, row)? {
+        if !check(row)? || !passes(&self.filter, row)? || !accept(row)? {
             return Ok(false);
         }
         deform_columns(&self.desc, tuple, &self.others, row)?;
@@ -302,12 +315,16 @@ impl SeqScan {
         })
     }
 
-    /// Puts the next row in `row` and returns its TID.
-    fn advance(&mut self, row: &mut Row) -> Result<Option<Tid>> {
+    /// Puts the next row that `accept` takes in `row` and returns its TID.
+    fn advance(
+        &mut self,
+        row: &mut Row,
+        mut accept: impl FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<Option<Tid>> {
         loop {
             while let Some((tid, t)) = self.page.get(self.pos) {
                 self.pos += 1;
-                if self.reader.read(t, row, |_| Ok(true))? {
+                if self.reader.read(t, row, |_| Ok(true), &mut accept)? {
                     return Ok(Some(tid));
                 }
             }
@@ -326,7 +343,7 @@ impl SeqScan {
 
     pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
         let mut row = Row::new();
-        Ok(self.advance(&mut row)?.map(|tid| (tid, row)))
+        Ok(self.advance(&mut row, |_| Ok(true))?.map(|tid| (tid, row)))
     }
 }
 
@@ -336,7 +353,15 @@ impl Operator for SeqScan {
     }
 
     fn next_into(&mut self, row: &mut Row) -> Result<bool> {
-        Ok(self.advance(row)?.is_some())
+        Ok(self.advance(row, |_| Ok(true))?.is_some())
+    }
+
+    fn next_if(
+        &mut self,
+        row: &mut Row,
+        accept: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        Ok(self.advance(row, accept)?.is_some())
     }
 }
 
@@ -421,7 +446,7 @@ impl SeenTids {
 
 impl IndexScan {
     /// Opens `plan`, a [`Plan::IndexScan`].
-    fn open(plan: &Plan, env: &Arc<ExecEnv>, need: Need) -> Result<Self> {
+    fn open(plan: &Plan, env: &Arc<ExecEnv>, need: Need, mut checked: Need) -> Result<Self> {
         let Plan::IndexScan {
             table,
             index,
@@ -438,14 +463,17 @@ impl IndexScan {
             ranges.reverse();
         }
         let keyed = (*order != ScanOrder::Any).then(|| (table.clone(), index.clone()));
-        let keys: &[u16] = match &keyed {
-            Some((_, index)) => &index.columns,
-            None => &[],
-        };
+        if keyed.is_some() {
+            for &c in &index.columns {
+                if let Some(n) = checked.0.get_mut(usize::from(c).wrapping_sub(1)) {
+                    *n = true;
+                }
+            }
+        }
         Ok(Self {
             heap: HeapFile::open(table.rel, env.pool.clone())?,
             env: env.clone(),
-            reader: RowReader::new(table.desc(), filter.clone(), need, keys),
+            reader: RowReader::new(table.desc(), filter.clone(), need, checked),
             tree: index.open_tree(&env.pool),
             ranges: ranges.into_iter(),
             cursor: None,
@@ -521,8 +549,12 @@ impl IndexScan {
         Ok(true)
     }
 
-    /// Puts the next row in `row` and returns its TID.
-    fn advance(&mut self, row: &mut Row) -> Result<Option<Tid>> {
+    /// Puts the next row that `accept` takes in `row` and returns its TID.
+    fn advance(
+        &mut self,
+        row: &mut Row,
+        mut accept: impl FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<Option<Tid>> {
         loop {
             while let Some((tid, t)) = self.rows.get(self.row) {
                 let key = &self.entries[self.origin[self.row]].0;
@@ -538,7 +570,7 @@ impl IndexScan {
                     Some((table, index)) => Ok(Catalog::index_key(table, index, row)? == *key),
                     None => Ok(true),
                 };
-                if self.reader.read(t, row, at_its_place)? {
+                if self.reader.read(t, row, at_its_place, &mut accept)? {
                     return Ok(Some(tid));
                 }
             }
@@ -550,7 +582,7 @@ impl IndexScan {
 
     pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
         let mut row = Row::new();
-        Ok(self.advance(&mut row)?.map(|tid| (tid, row)))
+        Ok(self.advance(&mut row, |_| Ok(true))?.map(|tid| (tid, row)))
     }
 }
 
@@ -560,7 +592,15 @@ impl Operator for IndexScan {
     }
 
     fn next_into(&mut self, row: &mut Row) -> Result<bool> {
-        Ok(self.advance(row)?.is_some())
+        Ok(self.advance(row, |_| Ok(true))?.is_some())
+    }
+
+    fn next_if(
+        &mut self,
+        row: &mut Row,
+        accept: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        Ok(self.advance(row, accept)?.is_some())
     }
 }
 
@@ -582,14 +622,17 @@ impl TableScan {
 /// Opens a scan node of the plan (`Scan` or `IndexScan`), decoding every
 /// column.
 pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
-    open_scan(plan, env, Need::all(plan.width()))
+    let width = plan.width();
+    open_scan(plan, env, Need::all(width), Need::none(width))
 }
 
-fn open_scan(plan: &Plan, env: &Arc<ExecEnv>, need: Need) -> Result<TableScan> {
+/// Opens a scan node of the plan of whose rows the columns `need` are read,
+/// `checked` already by the `accept` of [`Operator::next_if`].
+fn open_scan(plan: &Plan, env: &Arc<ExecEnv>, need: Need, checked: Need) -> Result<TableScan> {
     match plan {
         Plan::Scan { table, filter } => {
             let heap = HeapFile::open(table.rel, env.pool.clone())?;
-            let reader = RowReader::new(table.desc(), filter.clone(), need, &[]);
+            let reader = RowReader::new(table.desc(), filter.clone(), need, checked);
             Ok(TableScan::Seq(Box::new(SeqScan::new(
                 heap,
                 reader,
@@ -597,7 +640,7 @@ fn open_scan(plan: &Plan, env: &Arc<ExecEnv>, need: Need) -> Result<TableScan> {
             )?)))
         }
         Plan::IndexScan { .. } => Ok(TableScan::Index(Box::new(IndexScan::open(
-            plan, env, need,
+            plan, env, need, checked,
         )?))),
         _ => Err(SqlError::internal("not a table scan")),
     }
@@ -1339,10 +1382,9 @@ fn top_rows(input: &mut dyn Operator, keys: &[SortKey], n: usize) -> Result<Vec<
         kept.truncate(n);
     };
     let mut row = Row::new();
-    while input.next_into(&mut row)? {
-        if cut && compare_row(&row, &kept[n - 1].0, keys)? != Ordering::Less {
-            continue;
-        }
+    while input.next_if(&mut row, &mut |row| {
+        Ok(!cut || compare_row(row, &kept[n - 1].0, keys)?.is_lt())
+    })? {
         kept.push((sort_key(&row, keys)?, std::mem::take(&mut row)));
         if kept.len() >= most {
             shrink(&mut kept);
@@ -1831,12 +1873,24 @@ fn build_with(
 fn build_for(
     plan: &Plan,
     env: &Arc<ExecEnv>,
+    ins: Option<&mut Instrument>,
+    need: Need,
+) -> Result<Box<dyn Operator>> {
+    build_checked(plan, env, ins, need, Need::none(plan.width()))
+}
+
+/// [`build_for`] an operator that takes rows with [`Operator::next_if`] and
+/// decides by the columns `checked`.
+fn build_checked(
+    plan: &Plan,
+    env: &Arc<ExecEnv>,
     mut ins: Option<&mut Instrument>,
     need: Need,
+    checked: Need,
 ) -> Result<Box<dyn Operator>> {
     let start = Instant::now();
     let op: Box<dyn Operator> = match plan {
-        Plan::Scan { .. } | Plan::IndexScan { .. } => match open_scan(plan, env, need)? {
+        Plan::Scan { .. } | Plan::IndexScan { .. } => match open_scan(plan, env, need, checked)? {
             TableScan::Seq(s) => s,
             TableScan::Index(s) => s,
         },
@@ -1929,18 +1983,17 @@ fn build_for(
                 env.clone(),
             ))
         }
-        Plan::Sort { input, keys, top } => Box::new(Sort {
-            top: *top,
-            input: Some(build_for(
-                input,
-                env,
-                ins.as_deref_mut(),
-                need.and(keys.iter().map(|k| &k.expr)),
-            )?),
-            keys: keys.clone(),
-            rows: Vec::new(),
-            order: Vec::new().into_iter(),
-        }),
+        Plan::Sort { input, keys, top } => {
+            let keyed = Need::of(input.width(), keys.iter().map(|k| &k.expr));
+            let need = need.and(keys.iter().map(|k| &k.expr));
+            Box::new(Sort {
+                top: *top,
+                input: Some(build_checked(input, env, ins.as_deref_mut(), need, keyed)?),
+                keys: keys.clone(),
+                rows: Vec::new(),
+                order: Vec::new().into_iter(),
+            })
+        }
         Plan::Distinct { input } => Box::new(Distinct {
             input: build_with(input, env, ins.as_deref_mut())?,
             seen: KeySet::default(),

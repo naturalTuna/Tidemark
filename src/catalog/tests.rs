@@ -35,6 +35,17 @@ impl Env {
             },
         )
     }
+
+    /// Returns once a transaction waits for a lock, so that what the test
+    /// does next comes after the other thread's first steps however slowly
+    /// that thread runs.
+    fn wait_until_blocked(&self) {
+        let start = std::time::Instant::now();
+        while self.locks.snapshot().iter().all(|l| l.granted) {
+            assert!(start.elapsed().as_secs() < 30, "nothing waits for a lock");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 pub(super) fn start(mem: &Arc<MemBackend>) -> Env {
@@ -201,7 +212,7 @@ fn concurrent_create_waits_for_the_other_transaction() {
                 }
                 r
             });
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            e.wait_until_blocked();
             if first_commits {
                 t1.commit().unwrap();
             } else {
@@ -275,7 +286,7 @@ fn drop_waits_for_readers() {
             t.commit().unwrap();
             dropped.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        e.wait_until_blocked();
         assert!(
             !dropped.load(std::sync::atomic::Ordering::SeqCst),
             "blocked by the reader"
@@ -498,7 +509,7 @@ fn create_index_waits_for_writers() {
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             idx
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        e.wait_until_blocked();
         assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
         writer.commit().unwrap();
         h.join().unwrap()
@@ -877,7 +888,7 @@ fn concurrent_user_changes() {
                 }
                 r
             });
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            e.wait_until_blocked();
             if first_commits {
                 t1.commit().unwrap();
             } else {
@@ -908,7 +919,7 @@ fn concurrent_user_changes() {
             t2.abort().unwrap();
             r
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        e.wait_until_blocked();
         t1.commit().unwrap();
         h.join().unwrap()
     });

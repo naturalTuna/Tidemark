@@ -285,6 +285,8 @@ fn stat_replication(env: Option<Env<'_>>) -> ViewRows {
         ("flush_lsn", Text),
         ("replay_lsn", Text),
         ("sync_state", Text),
+        // Not in PostgreSQL, which has no reader nodes.
+        ("role", Text),
     ];
     let rows = env
         .and_then(|e| e.replication)
@@ -312,6 +314,12 @@ fn stat_replication(env: Option<Env<'_>>) -> ViewRows {
                 lsn(s.flushed),
                 lsn(s.replayed),
                 text(if s.sync { "sync" } else { "async" }),
+                // Known from the start request.
+                match (s.streaming, s.reader) {
+                    (false, _) => Value::Null,
+                    (true, true) => text("reader"),
+                    (true, false) => text("standby"),
+                },
             ]
         })
         .collect();

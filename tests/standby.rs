@@ -403,12 +403,15 @@ fn a_standby_replays_the_primary_across_restarts() {
     loop {
         let rows = c.query(
             "SELECT application_name, client_addr, state, sync_state, \
-             replay_lsn = pg_current_wal_lsn(), flush_lsn = write_lsn \
+             replay_lsn = pg_current_wal_lsn(), flush_lsn = write_lsn, role \
              FROM pg_stat_replication",
         );
         let row = rows.first().cloned().unwrap_or_default();
         if rows.len() == 1 && row.get(4).map(String::as_str) == Some("t") {
-            assert_eq!(row, ["s1", "127.0.0.1", "streaming", "sync", "t", "t"]);
+            assert_eq!(
+                row,
+                ["s1", "127.0.0.1", "streaming", "sync", "t", "t", "standby"]
+            );
             break;
         }
         assert!(Instant::now() < deadline, "{rows:?}");
@@ -1382,8 +1385,8 @@ fn wait_reader_caught_up(c: &mut Client) -> Vec<String> {
     let deadline = Instant::now() + common::DEADLINE;
     loop {
         let r = c.query(
-            "SELECT application_name, state, sync_state, replay_lsn = pg_current_wal_lsn() \
-             FROM pg_stat_replication",
+            "SELECT application_name, state, sync_state, replay_lsn = pg_current_wal_lsn(), \
+             role FROM pg_stat_replication",
         );
         if let Some(row) = r.first()
             && row[3] == "t"
@@ -1454,7 +1457,7 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     // that cannot be told apart from waiting for it.
     assert!(attached.elapsed() < Duration::from_secs(14));
     let row = wait_reader_caught_up(&mut c);
-    assert_eq!(row[..3], ["r1", "streaming", "async"]);
+    assert_eq!(row, ["r1", "streaming", "async", "t", "reader"]);
     // With only a reader attached, a sync writer commits without
     // waiting (degraded, no standby).
     insert(&mut c, 300..600);

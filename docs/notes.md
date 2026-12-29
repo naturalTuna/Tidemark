@@ -187,6 +187,60 @@ Decided by recommendation, to move into DESIGN when the user says so.
 - A standby waits at most 10s for each message of a primary up to its first
   keepalive, whatever wal_receiver_timeout says.
 
+### Window functions, ALTER TABLE and sequences (resume point 35)
+
+Awaiting the user's review for DESIGN ([SQL 실행], [제약], [카탈로그], [WAL]).
+
+Window functions
+- `Plan::Window` holds its whole input in memory, sorted by PARTITION BY
+  and ORDER BY; one node per distinct definition. PostgreSQL spills to disk;
+  here memory is the limit.
+- The default frame and other frames that only grow are aggregated once per
+  partition. A frame whose start moves is aggregated again for each row:
+  O(rows x frame), where PostgreSQL has inverse transition functions.
+- ROWS frames with offsets, and RANGE with UNBOUNDED and CURRENT ROW. RANGE
+  with an offset, GROUPS and EXCLUDE are 0A000.
+- A condition on PARTITION BY columns is pushed below the node.
+
+ALTER TABLE
+- Actions run in the order written; PostgreSQL sorts them into passes. Each
+  action that rewrites does so by itself.
+- ADD COLUMN without a default changes the catalogs only: shorter rows read
+  as NULL. With one the table is rewritten, where PostgreSQL 11+ keeps the
+  value of a constant default in pg_attribute.attmissingval.
+- DROP COLUMN rewrites and renumbers the columns; PostgreSQL only marks the
+  column dropped and keeps its space. The last column cannot be dropped.
+- A rewrite gives new files as TRUNCATE does: a Snapshot Isolation
+  transaction older than it sees the table empty. That is true of ADD COLUMN
+  in PostgreSQL too, but not of its DROP COLUMN.
+- A transaction that changed the catalogs reads them with its own snapshot
+  (r34). If under Snapshot Isolation that snapshot is older than a committed
+  change of the table, ALTER TABLE fails with 40001.
+- Not there: ALTER COLUMN TYPE, RENAME CONSTRAINT, NOT VALID, SET/DROP
+  IDENTITY.
+
+Sequences
+- As in PostgreSQL one page per sequence is changed in place, outside
+  transactions, and a WAL record covers the 32 calls after it. Redo always
+  rebuilds the page, and the first call after a checkpoint logs. Oracle
+  keeps the high-water mark in the row of SEQ$ and the cache in the SGA.
+- A statement that took a value whose record is not flushed makes its
+  transaction take an xid, so that the commit waits for the WAL (and for a
+  synchronous standby). PostgreSQL does it only in the call that logs.
+- How a sequence counts, and the column owning it, are in the new catalog
+  sys_sequence (PostgreSQL: pg_sequence and pg_depend). CACHE is accepted and
+  recorded, but a session takes one value at a time.
+- The sequence functions resolve their name when bound, so the name must be
+  a constant or a parameter. A DEFAULT keeps the name as text, and DROP
+  SEQUENCE searches the defaults for it.
+- Volatile expressions: evaluated after the sort, never pushed or copied. A
+  CTE that calls one can be referenced only once (0A000), as CTEs are inlined.
+- An identity column's default is `nextval` of its sequence, marked in
+  sys_attribute.attidentity; it needs no privilege on the sequence.
+- Not there: ALTER SEQUENCE, OWNED BY, TEMPORARY, pg_get_serial_sequence,
+  smallint columns (smallserial).
+- The data directory's format is 4.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

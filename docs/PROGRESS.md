@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-23 (4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-29 (윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -319,6 +319,18 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 702개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) 윈도 함수(row_number, rank, lag/lead, sum over), (2) ALTER TABLE ADD/DROP COLUMN·CONSTRAINT, (3) 시퀀스와 SERIAL/IDENTITY, (4) 기본 설정에서 PG와 지연 분포 비교.
 
+35. (완료, 2026-12-29) SQL 기능 10단위: 윈도 함수, ALTER TABLE, 시퀀스. 설계는 `docs/notes.md` "Window functions, ALTER TABLE and sequences"(DESIGN 반영 대기, 31·34번도 대기 중). **데이터 디렉터리 형식 4: initdb를 다시 해야 한다.**
+   - 단위 1~4: 윈도 함수. `row_number`, `rank`, `dense_rank`, 집계 `OVER`(FILTER 포함), `lag`/`lead`/`first_value`/`last_value`/`nth_value`/`ntile`/`percent_rank`/`cume_dist`, `WINDOW w AS`, `ROWS` 프레임.
+   - 단위 5~8: `ALTER TABLE` RENAME TO/COLUMN, SET·DROP DEFAULT, SET·DROP NOT NULL, ADD·DROP COLUMN, ADD·DROP CONSTRAINT(CHECK, UNIQUE, PRIMARY KEY, FOREIGN KEY; 기존 행 검사).
+   - 단위 9: `CREATE`/`DROP SEQUENCE`, `nextval`, `currval`, `lastval`, `setval`, `GRANT ... ON SEQUENCE`, 뷰 `tm_sequences`. 새 WAL rmgr `Sequence`, 새 카탈로그 `sys_sequence`.
+   - 단위 10: `SERIAL`/`BIGSERIAL`, `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`, `OVERRIDING`, `TRUNCATE ... RESTART IDENTITY`, `ALTER COLUMN ... ADD GENERATED`. 시퀀스는 컬럼·테이블과 함께 지워지고 소유자도 따라간다.
+   검증: PG 18의 답을 고정한 비교 테스트(`window_tests.rs`, `alter_tests.rs`, `sequence_tests.rs`). 실제 서버에 ALTER TABLE과 `nextval`을 걸어 두고 `kill -9`와 복구를 42회 반복(2회 실행, 확인된 ALTER 문장 46개, 시퀀스 값 752개): 컬럼은 마지막 ALTER의 앞 또는 뒤 상태였고 행 수는 그대로였으며, 시퀀스 값은 되풀이되지 않았다. 제약은 따로 40회 반복(ADD/DROP CONSTRAINT 352개): 복구 뒤 통째로 있거나 없었고, 있으면 위반 행을 거절했다. 프로세스 종료만 본 것이고 전원 차단은 시험하지 않았다.
+   동작이 바뀐 것: 중복 행 위의 CREATE UNIQUE INDEX는 이제 PG 문구(`could not create unique index`, 23505)로 실패한다.
+   테스트 수정: `statement_timeout_and_pg_sleep`이 전체 테스트 중 1회 실패했다. timeout까지 여유가 40ms뿐이었고 단독 69회는 모두 통과했다. 부하 중 지연으로 추정하고(실패 순간의 지연은 재지 못함) 여유를 900ms로 넓혔다. `concurrent_user_changes`도 1회 실패했다. 둘째 스레드가 50ms 안에 시작한다고 가정한 테스트였다(80ms 늦추면 같은 값으로 실패, 대기를 확인하고 진행하면 365회 모두 통과). 같은 방식의 테스트 5곳이 이제 잠금 대기가 보일 때까지 기다린다.
+   남은 한계: 윈도 입력은 전부 메모리, 시작이 움직이는 프레임은 행마다 다시 계산. RANGE offset·GROUPS·EXCLUDE 없음. 기본값 있는 ADD COLUMN과 DROP COLUMN은 테이블을 다시 쓰고, 그보다 오래된 Snapshot Isolation 트랜잭션은 빈 테이블을 본다(DROP COLUMN은 PG와 다름). ALTER COLUMN TYPE, NOT VALID, ALTER SEQUENCE, OWNED BY, smallserial 없음. 시퀀스 함수를 부르는 CTE는 한 번만 참조할 수 있다.
+   전체 테스트 728개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
+   다음 추천: (1) pg_catalog/information_schema 일부와 `pg_get_serial_sequence`(도구·ORM 접속), (2) 기본 설정에서 PG와 지연 분포 비교, (3) RIGHT/FULL JOIN과 USING, (4) ALTER COLUMN TYPE.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -337,7 +349,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - (해소, 2026-12-19) 종료 체크포인트 뒤 running-xacts 기록: 서버는 종료 체크포인트를 쓴 뒤에 WAL sender를 멈추므로, 그 사이 붙은 reader 때문에 sender가 체크포인트 뒤에 레코드를 쓰고 flush했다(재현: 종료 뒤 `log_running_xacts`가 성공). 기동은 WAL 끝까지 재생하므로 덮어쓰기는 없었지만, rewind의 로컬 소스는 "정상 종료한 WAL은 종료 체크포인트에서 끝난다"고 가정하고, 종료 뒤 체크포인트(base backup)는 control을 다시 InProduction으로 바꿀 수 있었다. 수정: 종료 체크포인트 레코드를 넣는 것과 같은 잠금(`Engine::closed`, checkpoint_lock과 별개)에서 WAL을 닫고, 그 뒤의 running-xacts와 체크포인트는 `RecoveryError::ShutDown`으로 거절(PG는 종료 뒤 삽입이 PANIC). sender는 이 오류를 조용히 건너뜀. 종료 control 쓰기도 한 번으로 줄임. 테스트 `wal::recovery::tests::nothing_is_logged_after_the_shutdown_checkpoint`. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
 
 기능 한계(SQL·운영):
-- 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, 윈도 함수, LATERAL 없음. (INTERSECT/EXCEPT는 재개 지점 34번에서 해소)
+- 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, LATERAL 없음. (INTERSECT/EXCEPT는 재개 지점 34번, 윈도 함수는 35번에서 해소)
 - information_schema/pg_catalog 없음(psql `\d`, GUI 도구, pg_dump 불가).
 - SASLprep, VALID UNTIL, 접속 수 제한 없음. 권한은 테이블 단위만(컬럼 권한, WITH GRANT OPTION, 역할 멤버십 없음). (테이블 권한 GRANT는 재개 지점 32번, pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
 
@@ -654,10 +666,10 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 크래시 당시 진행 중이던 CREATE의 파일은 고아로 남는다 (PG와 같은 한계).
 - unique 오류 후 트랜잭션은 abort해야 한다 (넣은 heap 행이 남음). (37번에서 완화) savepoint가 있으면 ROLLBACK TO로 되돌리고 블록을 이어 간다.
 - (9단계에서 해소) SQL DDL.
-- SQL 미지원: 윈도 함수, RIGHT/FULL JOIN, USING/NATURAL. (서브쿼리·CTE·UNION·EXPLAIN은 r35, RETURNING은 재개 지점 34번에서 해소)
-- 제약: ALTER TABLE ADD/DROP CONSTRAINT 없음 (r12). CHECK/DEFAULT는 문장마다 텍스트를 다시 파싱·바인딩한다 (캐시 없음). 이름 길이 63바이트 절단 없음. UNIQUE NULLS NOT DISTINCT 미지원.
+- SQL 미지원: RIGHT/FULL JOIN, USING/NATURAL. (윈도 함수·ALTER TABLE·시퀀스는 재개 지점 35번에서 해소, 서브쿼리·CTE·UNION·EXPLAIN은 r35, RETURNING은 재개 지점 34번에서 해소)
+- 제약: (ALTER TABLE ADD/DROP CONSTRAINT는 재개 지점 35번에서 해소) CHECK/DEFAULT는 문장마다 텍스트를 다시 파싱·바인딩한다 (캐시 없음). 이름 길이 63바이트 절단 없음. UNIQUE NULLS NOT DISTINCT 미지원.
 - 열 목록 없는 `INSERT INTO t SELECT * FROM 더 좁은 테이블`은 PG와 달리 오류 (VALUES와 명시적 select 목록은 PG처럼 앞 컬럼만 채움).
-- FK: NO ACTION도 행 단위 즉시 검사 (PG는 문장 끝 검사라 `UPDATE p SET id = id + 1`처럼 키를 밀어내는 문장이 PG에서는 되고 여기서는 실패할 수 있음, r13). 자식 쪽 검사도 행 단위라 한 INSERT 안에서 뒤 행을 참조하는 앞 행은 실패. MATCH FULL, DEFERRABLE, ALTER TABLE로 FK 추가 없음. 자식 인덱스가 없으면 부모 삭제마다 자식 전체 스캔.
+- FK: NO ACTION도 행 단위 즉시 검사 (PG는 문장 끝 검사라 `UPDATE p SET id = id + 1`처럼 키를 밀어내는 문장이 PG에서는 되고 여기서는 실패할 수 있음, r13). 자식 쪽 검사도 행 단위라 한 INSERT 안에서 뒤 행을 참조하는 앞 행은 실패. MATCH FULL, DEFERRABLE 없음. 자식 인덱스가 없으면 부모 삭제마다 자식 전체 스캔.
 - (13단계에서 해소) 키 잠금 상한, lock_timeout, autovacuum 설정은 tidemark.conf로 노출.
 - 통계(r14): 메모리에만 있어 재시작(정상 종료 포함)하면 초기화된다 (PG는 정상 종료 시 보존). vacuum이 덮어쓰는 동안 반영된 변경 일부가 사라질 수 있다(PG와 같은 경쟁). seq_scan/idx_scan 등 읽기 통계, n_mod_since_analyze, pg_stat_all_tables/sys 뷰 없음. 시각은 timestamp(UTC).
 - VACUUM은 테이블 하나 또는 전체만 (sqlparser가 `VACUUM a, b`와 `VACUUM (옵션)`을 파싱하지 못함). FULL 등 옵션 0A000. pg_stat_user_tables는 쓰기 시도 시 42P01(PG는 뷰 변경 오류).

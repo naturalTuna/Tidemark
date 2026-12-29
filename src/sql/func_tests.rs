@@ -876,3 +876,23 @@ fn regular_expressions() {
         ],
     );
 }
+
+#[test]
+fn bitwise_operators() {
+    let db = super::tests::db();
+    let mut s = db.session();
+    let mut one = |sql: &str| super::tests::q(&mut s, sql).remove(0);
+    assert_eq!(
+        one("SELECT 12 & 10, 12 | 10, 12 # 10, -1::bigint & 7::smallint, 1 | NULL"),
+        ["8", "14", "6", "7", "NULL"]
+    );
+    assert_eq!(one("SELECT 5 & 4 = 4, 1 + 2 & 1"), ["t", "1"]);
+    for wrong in [
+        "SELECT 1.5 & 1",
+        "SELECT 1::float8 | 1",
+        "SELECT true & true",
+    ] {
+        let e = s.execute(wrong).unwrap_err();
+        assert_eq!(e.code, super::error::code::UNDEFINED_FUNCTION, "{wrong}");
+    }
+}

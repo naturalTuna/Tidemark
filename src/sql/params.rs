@@ -91,8 +91,12 @@ impl ParamType {
     }
 }
 
+/// The type oid, whose values are bigint here, and the type oid[].
+const OID: u32 = 26;
+pub const OID_ARRAY: u32 = 1028;
+
 /// The array types: OID, and that of the elements.
-const ARRAYS: [(u32, u32); 15] = [
+const ARRAYS: [(u32, u32); 16] = [
     (1000, 16),
     (1001, 17),
     (1005, 21),
@@ -103,6 +107,7 @@ const ARRAYS: [(u32, u32); 15] = [
     (1016, 20),
     (1021, 700),
     (1022, 701),
+    (OID_ARRAY, OID),
     (1115, 1114),
     (1182, 1082),
     (1185, 1184),
@@ -311,6 +316,13 @@ fn decode_array(element: u32, b: &[u8]) -> Result<Option<String>> {
                     return Ok(None);
                 };
                 b = rest;
+                if element == OID {
+                    let Ok(v) = v.try_into() else {
+                        return Ok(None);
+                    };
+                    items.push(Some(u32::from_be_bytes(v).to_string()));
+                    continue;
+                }
                 Some(decode_binary(ParamType::from_oid(element), v)?)
             }
             None => return Ok(None),

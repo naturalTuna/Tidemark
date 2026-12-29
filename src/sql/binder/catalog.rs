@@ -8,7 +8,6 @@ use crate::sql::expr::{Lookup, Missing};
 use crate::sql::infoschema;
 use crate::sql::params;
 use crate::sql::pgcatalog::{self, Objects};
-use crate::sql::plan::TableFunc;
 use crate::sql::settings::Current;
 
 /// The types whose values are oids shown as names.
@@ -41,9 +40,16 @@ fn builtin_name(n: &ast::ObjectName) -> Option<&ast::Ident> {
 /// The name of a function, `pg_catalog.` left out, and
 /// `information_schema.` of the one that schema has here.
 pub(super) fn function_name(n: &ast::ObjectName) -> Result<String> {
-    match builtin_name(n) {
-        Some(i) => Ok(ident(i)),
-        None => object_name(n),
+    match (builtin_name(n), n.0.as_slice()) {
+        (Some(i), _) => Ok(ident(i)),
+        (
+            None,
+            [
+                ast::ObjectNamePart::Identifier(s),
+                ast::ObjectNamePart::Identifier(i),
+            ],
+        ) if ident(s) == "information_schema" && ident(i) == "_pg_expandarray" => Ok(ident(i)),
+        (None, _) => object_name(n),
     }
 }
 
@@ -241,7 +247,13 @@ impl Binder<'_> {
             CastTo::Type(t) => return Ok(BExpr::known(coerce(b, t, Coercion::Explicit)?, t)),
             CastTo::Array(t) => {
                 if let (Expr::Param(i), Ty::Unknown) = (&b.expr, &b.ty) {
-                    self.param_oids.push((*i, params::array_oid(t)));
+                    // asyncpg asks about types with `$1::oid[]`, and would
+                    // ask about any other array type first, without end.
+                    let oid = match to.to_string().eq_ignore_ascii_case("oid[]") {
+                        true => params::OID_ARRAY,
+                        false => params::array_oid(t),
+                    };
+                    self.param_oids.push((*i, oid));
                 }
                 return Ok(BExpr {
                     expr: coerce(b, DataType::Text, Coercion::Explicit)?,
@@ -402,6 +414,9 @@ impl Binder<'_> {
         clause: Clause,
     ) -> Result<BExpr> {
         let other = || SqlError::unsupported("field access other than one subscript");
+        if let [ast::AccessExpr::Dot(ast::Expr::Identifier(field))] = chain {
+            return self.bind_field(root, field, scope, clause);
+        }
         let Some((ast::AccessExpr::Subscript(ast::Subscript::Index { index }), names)) =
             chain.split_last()
         else {
@@ -711,51 +726,22 @@ impl Binder<'_> {
             } => ("unnest".to_owned(), array_exprs.clone(), alias),
             _ => return Ok(None),
         };
+        let unsupported =
+            |n| SqlError::unsupported(format!("function {name}() with {n} arguments in FROM"));
+        if name == "_pg_expandarray" {
+            return Err(unsupported(args.len()));
+        }
         // Columns of other FROM items are not visible (LATERAL).
-        let args = args
+        let bound = args
             .iter()
             .map(|e| self.bind_expr(e, &Scope::default(), Clause::Values))
             .collect::<Result<Vec<_>>>()?;
-        let (func, ty, args) = match (name.as_str(), args.len()) {
-            ("generate_series", 2 | 3) => {
-                let tys: Vec<&Ty> = args.iter().map(|a| &a.ty).collect();
-                let ty = match common_type(&tys, "generate_series")? {
-                    Ty::Known(DataType::Int8) => DataType::Int8,
-                    Ty::Known(DataType::Int2 | DataType::Int4) => DataType::Int4,
-                    _ if tys.iter().all(|t| matches!(t, Ty::Unknown)) => DataType::Int4,
-                    t => {
-                        return Err(SqlError::unsupported(format!(
-                            "generate_series of type {}",
-                            t.name()
-                        )));
-                    }
-                };
-                let args = args.into_iter().map(|a| coerce(a, ty, Coercion::Implicit));
-                (TableFunc::Series, ty, args.collect::<Result<Vec<_>>>()?)
-            }
-            ("unnest", 1) => {
-                let mut args = args;
-                let array = args.swap_remove(0);
-                let ty = match &array.ty {
-                    Ty::Array(t) => *t,
-                    Ty::Known(DataType::Text) | Ty::Unknown => DataType::Text,
-                    t => {
-                        return Err(err(
-                            code::UNDEFINED_FUNCTION,
-                            format!("function unnest({}) does not exist", t.name()),
-                        ));
-                    }
-                };
-                let array = coerce(array, DataType::Text, Coercion::Implicit)?;
-                (TableFunc::Unnest(ty), ty, vec![array])
-            }
-            _ => {
-                return Err(SqlError::unsupported(format!(
-                    "function {name}() with {} arguments in FROM",
-                    args.len()
-                )));
-            }
+        let Some((func, ty, args)) =
+            super::sets::set_call(&name, &args.iter().collect::<Vec<_>>(), bound)?
+        else {
+            return Err(unsupported(args.len()));
         };
+        let ty = known(&ty)?;
         // The alias names the only column too.
         let column = alias.as_ref().map_or(name.clone(), |a| ident(&a.name));
         let (label, names) = aliased(&name, vec![column], alias.as_ref())?;

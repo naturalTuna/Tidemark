@@ -146,6 +146,7 @@ fn qualify(plan: &Plan) -> bool {
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
             | Plan::Window { input, .. }
+            | Plan::ProjectSet { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::TidScan { input }
@@ -239,6 +240,7 @@ fn own_exprs(plan: &Plan) -> Vec<&Expr> {
         Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => filter.iter().collect(),
         Plan::Values { rows, .. } => rows.iter().flatten().collect(),
         Plan::Function { args, .. } => args.iter().collect(),
+        Plan::ProjectSet { calls, .. } => calls.iter().flat_map(|c| &c.args).collect(),
         Plan::Filter { pred, .. } => vec![pred],
         Plan::Project { exprs, .. } => exprs.iter().collect(),
         Plan::NestedLoop { on, .. } => on.iter().collect(),
@@ -458,6 +460,10 @@ fn node_with<'p>(
             inputs.push(input);
             "WindowAgg".to_owned()
         }
+        Plan::ProjectSet { input, .. } => {
+            inputs.push(input);
+            "ProjectSet".to_owned()
+        }
         Plan::Sort { input, keys, top } => {
             let l = labels(input, q);
             let keys: Vec<String> = keys.iter().map(|k| sort_key(k, &l)).collect();
@@ -552,6 +558,18 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
         | Plan::TidScan { input }
         | Plan::LockRows { input, .. }
         | Plan::Limit { input, .. } => labels(input, q),
+        Plan::ProjectSet { input, calls } => {
+            let mut l = labels(input, q);
+            let calls: Vec<String> = calls
+                .iter()
+                .map(|c| {
+                    let args: Vec<String> = c.args.iter().map(|a| expr(a, &l)).collect();
+                    format!("{}({})", c.func.name(), args.join(", "))
+                })
+                .collect();
+            l.extend(calls);
+            l
+        }
         Plan::Append { inputs } => inputs.first().map_or_else(Vec::new, |i| labels(i, q)),
         Plan::SetOp { left, .. } => labels(left, q),
         Plan::RecursiveUnion { base, .. } => labels(base, q),

@@ -521,3 +521,109 @@ fn array_agg_collects_values() {
         [["{10,10}"]]
     );
 }
+
+#[test]
+fn select_lists_may_return_sets() {
+    let db = db();
+    let mut s = db.session();
+    ok(
+        &mut s,
+        "CREATE TABLE t (a int, b int, c text, PRIMARY KEY (c, a))",
+    );
+    ok(
+        &mut s,
+        "INSERT INTO t VALUES (1, 3, 'x'), (2, 0, 'y'), (3, 1, 'z')",
+    );
+    // None for a row without results; the shorter ends in NULLs.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT a, generate_series(1, b) AS n, generate_series(1, 2) + 10 \
+             FROM t WHERE a <> 2 ORDER BY a, n"
+        ),
+        [
+            ["1", "1", "11"],
+            ["1", "2", "12"],
+            ["1", "3", "NULL"],
+            ["3", "1", "11"],
+            ["3", "NULL", "12"]
+        ]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT a, generate_series(1, b) FROM t WHERE a = 2"),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(ARRAY[3, 1, 2]) AS u ORDER BY u LIMIT 2"
+        ),
+        [["1"], ["2"]]
+    );
+    // Above an aggregation and window functions.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(array_agg(a ORDER BY a DESC)), count(*) FROM t"
+        ),
+        [["3", "3"], ["2", "3"], ["1", "3"]]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT a, generate_series(1, row_number() OVER (ORDER BY a)) FROM t ORDER BY 1, 2"
+        )
+        .len(),
+        6
+    );
+    // A condition on a result stays above it; one on the row does not.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT * FROM (SELECT a, generate_series(1, b) AS n FROM t) s WHERE n = 3 AND a = 1"
+        ),
+        [["1", "3"]]
+    );
+    // As drivers ask for the columns of a key.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT a.attname, (i.keys).n FROM pg_attribute a JOIN \
+             (SELECT indrelid, information_schema._pg_expandarray(indkey) AS keys \
+              FROM pg_index WHERE indisprimary) i \
+             ON a.attnum = (i.keys).x AND a.attrelid = i.indrelid ORDER BY 2"
+        ),
+        [["c", "1"], ["a", "2"]]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT unnest(indkey) + 0, generate_subscripts(indkey, 1), \
+             (information_schema._pg_expandarray(indkey)).n FROM pg_index \
+             WHERE indrelid = 't'::regclass"
+        ),
+        [["3", "0", "1"], ["1", "1", "2"]]
+    );
+    for (sql, code) in [
+        (
+            "SELECT a FROM t WHERE generate_series(1, 2) = 1",
+            code::FEATURE_NOT_SUPPORTED,
+        ),
+        (
+            "SELECT sum(generate_series(1, 2)) FROM t",
+            code::FEATURE_NOT_SUPPORTED,
+        ),
+        (
+            "SELECT sum(generate_series(1, 2)) OVER () FROM t",
+            code::FEATURE_NOT_SUPPORTED,
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY generate_series(1, 2)",
+            code::FEATURE_NOT_SUPPORTED,
+        ),
+        ("SELECT unnest(1)", code::UNDEFINED_FUNCTION),
+    ] {
+        let e = s.execute(sql).unwrap_err();
+        assert_eq!(e.code, code, "{sql}: {e}");
+    }
+}

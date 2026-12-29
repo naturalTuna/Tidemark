@@ -39,6 +39,7 @@ const AGG_MARK: usize = 1 << 40;
 
 mod catalog;
 mod sequence;
+mod sets;
 mod window;
 
 use catalog::{
@@ -2079,6 +2080,8 @@ pub struct Binder<'a> {
     aggs: Vec<AggCall>,
     in_agg: bool,
     windows: window::Windows,
+    /// Set-returning functions of the select being bound.
+    sets: Vec<super::plan::SetCall>,
     /// The session and database the statement runs in (none: system
     /// views are empty and session functions return defaults).
     env: Option<Env<'a>>,
@@ -2353,6 +2356,7 @@ impl<'a> Binder<'a> {
             aggs: Vec::new(),
             in_agg: false,
             windows: window::Windows::default(),
+            sets: Vec::new(),
             env: None,
             params: None,
             param_oids: Vec::new(),
@@ -3396,6 +3400,7 @@ impl<'a> Binder<'a> {
         let outer = std::mem::take(&mut self.outer);
         let aggs = std::mem::take(&mut self.aggs);
         let windows = std::mem::take(&mut self.windows);
+        let sets = std::mem::take(&mut self.sets);
         let in_agg = std::mem::take(&mut self.in_agg);
         let top = std::mem::take(&mut self.top);
         let recording = self.recording.take();
@@ -3406,6 +3411,7 @@ impl<'a> Binder<'a> {
         self.top = top;
         self.in_agg = in_agg;
         self.windows = windows;
+        self.sets = sets;
         self.aggs = aggs;
         self.outer = outer;
         self.ctes = ctes;
@@ -3539,6 +3545,7 @@ impl<'a> Binder<'a> {
 
         self.aggs.clear();
         self.windows = window::Windows::default();
+        self.sets.clear();
         self.bind_named_windows(&s.named_window, &scope)?;
         if selects_no_rows(&s.projection) {
             plan = Plan::Filter {
@@ -3618,6 +3625,8 @@ impl<'a> Binder<'a> {
                 "aggregate functions"
             } else if !self.windows.is_empty() {
                 "window functions"
+            } else if !self.sets.is_empty() {
+                "set-returning functions in the target list"
             } else {
                 ""
             };
@@ -3701,6 +3710,7 @@ impl<'a> Binder<'a> {
                 };
             }
         }
+        let mut window_columns = Vec::new();
         if !self.windows.is_empty() {
             let (p, columns) = self.window_plan(plan, |b, e| {
                 if aggregated {
@@ -3713,7 +3723,16 @@ impl<'a> Binder<'a> {
             for e in &mut exprs {
                 *e = window::place(e, &columns);
             }
+            window_columns = columns;
         }
+        plan = self.set_plan(plan, &mut exprs, |b, e| {
+            let e = if aggregated {
+                b.finish_agg(e, &groups, &scope)?
+            } else {
+                e.clone()
+            };
+            Ok(window::place(&e, &window_columns))
+        })?;
         let hidden = exprs.len() > visible;
         let shown = target.is_some().then(|| exprs[..visible].to_vec());
         if let Some(t) = &target {
@@ -4598,6 +4617,7 @@ impl<'a> Binder<'a> {
         let aggs = std::mem::take(&mut self.aggs);
         let in_agg = std::mem::replace(&mut self.in_agg, false);
         let windows = std::mem::take(&mut self.windows);
+        let sets = std::mem::take(&mut self.sets);
         self.outer.push(OuterQuery {
             scope: scope.clone(),
             params: Vec::new(),
@@ -4607,6 +4627,7 @@ impl<'a> Binder<'a> {
         self.aggs = aggs;
         self.in_agg = in_agg;
         self.windows = windows;
+        self.sets = sets;
         let (plan, columns) = r?;
         Ok((plan, columns, params))
     }
@@ -5222,6 +5243,9 @@ impl<'a> Binder<'a> {
         {
             return Ok(b);
         }
+        if sets::returns_set(&name) {
+            return self.bind_set(&name, &arg_asts, scope, clause);
+        }
         let args = arg_asts
             .iter()
             .map(|a| self.bind_expr(a, scope, clause))
@@ -5506,6 +5530,7 @@ impl<'a> Binder<'a> {
             order,
             filter,
         } = a;
+        let sets = self.sets.len();
         let filter = match filter {
             Some(f) => Some(self.bind_bool(f, scope, Clause::Filter)?),
             None => None,
@@ -5664,6 +5689,7 @@ impl<'a> Binder<'a> {
         if matches!(call.func, AggFunc::StringAgg | AggFunc::ArrayAgg) {
             call.order = order;
         }
+        self.no_sets_since(sets, "aggregate arguments")?;
         Ok((call, ty))
     }
 }
@@ -6165,6 +6191,9 @@ fn named_operator(name: &[String]) -> Result<ast::BinaryOperator> {
         "*" => B::Multiply,
         "/" => B::Divide,
         "%" => B::Modulo,
+        "&" => B::BitwiseAnd,
+        "|" => B::BitwiseOr,
+        "#" => B::PGBitwiseXor,
         "||" => B::StringConcat,
         "~" => B::PGRegexMatch,
         "~*" => B::PGRegexIMatch,
@@ -6246,6 +6275,9 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         B::Multiply => BinOp::Mul,
         B::Divide => BinOp::Div,
         B::Modulo => BinOp::Mod,
+        B::BitwiseAnd => BinOp::BitAnd,
+        B::BitwiseOr => BinOp::BitOr,
+        B::PGBitwiseXor => BinOp::BitXor,
         B::Eq => BinOp::Eq,
         B::NotEq => BinOp::NotEq,
         B::Lt => BinOp::Lt,
@@ -6346,12 +6378,14 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         _ => return Err(no_op(&l.ty, &r.ty)),
     };
     let ty = comparison_type(ty)?;
+    let bitwise = matches!(bop, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
     let valid = if bop.is_comparison() {
         true
     } else {
         match ty {
-            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric(_) => true,
-            DataType::Float8 => bop != BinOp::Mod,
+            DataType::Int2 | DataType::Int4 | DataType::Int8 => true,
+            DataType::Numeric(_) => !bitwise,
+            DataType::Float8 => !bitwise && bop != BinOp::Mod,
             _ => false,
         }
     };

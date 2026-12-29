@@ -25,6 +25,10 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    /// Of integers, as the two below (`&`, `|`, `#`).
+    BitAnd,
+    BitOr,
+    BitXor,
     Eq,
     NotEq,
     Lt,
@@ -51,6 +55,9 @@ impl BinOp {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "#",
             BinOp::Eq => "=",
             BinOp::NotEq => "<>",
             BinOp::Lt => "<",
@@ -424,6 +431,9 @@ pub(super) fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
                 BinOp::Div => x.checked_div(*y),
                 BinOp::Mod if *y == 0 => return Err(div_zero()),
                 BinOp::Mod => Some(x.checked_rem(*y).unwrap_or(0)),
+                BinOp::BitAnd => Some(x & y),
+                BinOp::BitOr => Some(x | y),
+                BinOp::BitXor => Some(x ^ y),
                 _ => None,
             }
             .ok_or_else(|| overflow("smallint"))?,
@@ -438,6 +448,9 @@ pub(super) fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
                 BinOp::Mod if *y == 0 => return Err(div_zero()),
                 // INT_MIN % -1 is 0 in PostgreSQL.
                 BinOp::Mod => Some(x.checked_rem(*y).unwrap_or(0)),
+                BinOp::BitAnd => Some(x & y),
+                BinOp::BitOr => Some(x | y),
+                BinOp::BitXor => Some(x ^ y),
                 _ => None,
             }
             .ok_or_else(|| overflow("integer"))?,
@@ -451,6 +464,9 @@ pub(super) fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
                 BinOp::Div => x.checked_div(*y),
                 BinOp::Mod if *y == 0 => return Err(div_zero()),
                 BinOp::Mod => Some(x.checked_rem(*y).unwrap_or(0)),
+                BinOp::BitAnd => Some(x & y),
+                BinOp::BitOr => Some(x | y),
+                BinOp::BitXor => Some(x ^ y),
                 _ => None,
             }
             .ok_or_else(|| overflow("bigint"))?,

@@ -316,6 +316,15 @@ fn push(plan: Plan, preds: Vec<Expr>) -> Plan {
             except,
             all,
         },
+        // What a call's results do not matter to is known before it.
+        Plan::ProjectSet { input, calls } => {
+            let width = input.width();
+            let (below, above) = preds.into_iter().partition(|p| {
+                !p.is_volatile() && column_span(p).is_some_and(|(_, last)| last < width)
+            });
+            let input = Box::new(push(*input, below));
+            filtered(Plan::ProjectSet { input, calls }, above)
+        }
         // A condition on PARTITION BY columns keeps or drops whole
         // partitions; any other must see the results of all rows.
         Plan::Window {
@@ -566,6 +575,10 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             input: boxed(*input, indexes)?,
             partition,
             order,
+            calls,
+        },
+        Plan::ProjectSet { input, calls } => Plan::ProjectSet {
+            input: boxed(*input, indexes)?,
             calls,
         },
         Plan::Append { inputs } => Plan::Append {

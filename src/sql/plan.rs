@@ -249,6 +249,18 @@ pub enum TableFunc {
     Series,
     /// unnest(array): the elements of an array in text form, as this type.
     Unnest(DataType),
+    /// generate_subscripts(array, dimension)
+    Subscripts,
+    /// information_schema._pg_expandarray(array): rows `(element,position)`
+    /// as text.
+    Expand,
+}
+
+/// A set-returning function in a select list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetCall {
+    pub func: TableFunc,
+    pub args: Vec<Expr>,
 }
 
 impl TableFunc {
@@ -256,6 +268,8 @@ impl TableFunc {
         match self {
             TableFunc::Series => "generate_series",
             TableFunc::Unnest(_) => "unnest",
+            TableFunc::Subscripts => "generate_subscripts",
+            TableFunc::Expand => "_pg_expandarray",
         }
     }
 }
@@ -342,6 +356,13 @@ pub enum Plan {
         order: Vec<SortKey>,
         calls: Vec<WindowCall>,
     },
+    /// The input's columns, then a column for each of `calls`: as many rows
+    /// for an input row as the call with the most, the others' then NULL
+    /// (PostgreSQL's ProjectSet).
+    ProjectSet {
+        input: Box<Plan>,
+        calls: Vec<SetCall>,
+    },
     Sort {
         input: Box<Plan>,
         keys: Vec<SortKey>,
@@ -426,6 +447,7 @@ impl Plan {
             Plan::Append { inputs } => inputs.first().map_or(0, Plan::width),
             Plan::TidScan { input } => input.width() + 1,
             Plan::Window { input, calls, .. } => input.width() + calls.len(),
+            Plan::ProjectSet { input, calls } => input.width() + calls.len(),
             Plan::LockRows { exprs, .. } => exprs.len(),
             Plan::SetOp { left, .. } => left.width(),
             Plan::RecursiveUnion { base, .. } => base.width(),
@@ -444,6 +466,7 @@ impl Plan {
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
             | Plan::Window { input, .. }
+            | Plan::ProjectSet { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::TidScan { input }
@@ -471,6 +494,7 @@ impl Plan {
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
             | Plan::Window { input, .. }
+            | Plan::ProjectSet { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
             | Plan::TidScan { input }
@@ -567,6 +591,13 @@ impl Plan {
                 for c in calls {
                     c.exprs_mut().try_for_each(&mut *f)?;
                 }
+                input.for_each_expr(f)
+            }
+            Plan::ProjectSet { input, calls } => {
+                calls
+                    .iter_mut()
+                    .flat_map(|c| &mut c.args)
+                    .try_for_each(&mut *f)?;
                 input.for_each_expr(f)
             }
             Plan::Sort { input, keys, .. } => {

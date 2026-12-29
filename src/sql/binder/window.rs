@@ -183,10 +183,12 @@ impl Binder<'_> {
         args: &[&ast::Expr],
         scope: &Scope,
     ) -> Result<WindowCall> {
+        let sets = self.sets.len();
         let args = args
             .iter()
             .map(|a| self.bind_expr(a, scope, Clause::Select))
             .collect::<Result<Vec<_>>>()?;
+        self.no_sets_since(sets, "window function arguments")?;
         let tys: Vec<String> = args.iter().map(|a| a.ty.name()).collect();
         let no_func = || {
             err(

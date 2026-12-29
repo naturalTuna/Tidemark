@@ -22,7 +22,7 @@ use super::expr::{
 use super::keys::KeySet;
 use super::lock_rows::LockRows;
 use super::plan::{
-    AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey, TableFunc, WindowCall,
+    AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SetCall, SortKey, TableFunc, WindowCall,
     tid_value,
 };
 use super::window::Window;
@@ -746,14 +746,15 @@ impl Operator for Series {
     }
 }
 
-/// The rows of a function in FROM.
-fn function_rows(func: TableFunc, args: &[Expr]) -> Result<Box<dyn Operator>> {
+/// The rows of a set-returning function whose arguments, over `row`, are
+/// `args`.
+fn function_rows(func: TableFunc, args: &[Expr], row: &[Value]) -> Result<Box<dyn Operator>> {
     let none = || {
         Box::new(Values {
             rows: Vec::new().into_iter(),
         })
     };
-    let args = eval_all(args, &[])?;
+    let args = eval_all(args, row)?;
     if args.iter().any(Value::is_null) {
         return Ok(none());
     }
@@ -791,7 +792,77 @@ fn function_rows(func: TableFunc, args: &[Expr]) -> Result<Box<dyn Operator>> {
                 rows: rows.into_iter(),
             }))
         }
+        (TableFunc::Subscripts, [Value::Text(s), dimension]) => {
+            let (items, first) = super::arrays::elements(s)?;
+            if items.is_empty() || int(dimension)? != 1 {
+                return Ok(none());
+            }
+            Ok(Box::new(Series {
+                next: Some(first),
+                stop: first + items.len() as i64 - 1,
+                step: 1,
+                int4: true,
+            }))
+        }
+        (TableFunc::Expand, [Value::Text(s)]) => {
+            let rows = super::arrays::elements(s)?.0.into_iter().enumerate();
+            let rows: Vec<_> = rows
+                .map(|(i, v)| {
+                    let row = format!("({},{})", v.unwrap_or_default(), i + 1);
+                    vec![Expr::Const(Value::Text(row))]
+                })
+                .collect();
+            Ok(Box::new(Values {
+                rows: rows.into_iter(),
+            }))
+        }
         _ => Err(SqlError::internal("function arguments")),
+    }
+}
+
+/// See [`Plan::ProjectSet`].
+struct ProjectSet {
+    input: Box<dyn Operator>,
+    calls: Vec<SetCall>,
+    /// The input row, and what each call still has for it (`None`: it
+    /// ended).
+    row: Row,
+    sets: Vec<Option<Box<dyn Operator>>>,
+}
+
+impl Operator for ProjectSet {
+    fn next(&mut self) -> Result<Option<Row>> {
+        loop {
+            let mut any = false;
+            let mut out = Vec::with_capacity(self.row.len() + self.calls.len());
+            out.extend_from_slice(&self.row);
+            for set in &mut self.sets {
+                let next = match set {
+                    Some(s) => s.next()?,
+                    None => None,
+                };
+                any |= next.is_some();
+                if next.is_none() {
+                    *set = None;
+                }
+                out.push(
+                    next.and_then(|r| r.into_iter().next())
+                        .unwrap_or(Value::Null),
+                );
+            }
+            if any {
+                return Ok(Some(out));
+            }
+            let Some(row) = self.input.next()? else {
+                return Ok(None);
+            };
+            self.sets = self
+                .calls
+                .iter()
+                .map(|c| function_rows(c.func, &c.args, &row).map(Some))
+                .collect::<Result<_>>()?;
+            self.row = row;
+        }
     }
 }
 
@@ -2041,7 +2112,7 @@ fn build_checked(
         Plan::Values { rows, .. } => Box::new(Values {
             rows: rows.clone().into_iter(),
         }),
-        Plan::Function { func, args } => function_rows(*func, args)?,
+        Plan::Function { func, args } => function_rows(*func, args, &[])?,
         Plan::Filter { input, pred } => Box::new(Filter {
             input: build_for(input, env, ins.as_deref_mut(), need.and([pred]))?,
             pred: pred.clone(),
@@ -2127,6 +2198,16 @@ fn build_checked(
                 calls.clone(),
                 env.clone(),
             ))
+        }
+        Plan::ProjectSet { input, calls } => {
+            let args = calls.iter().flat_map(|c| &c.args);
+            let need = need.split(input.width()).0.and(args);
+            Box::new(ProjectSet {
+                input: build_for(input, env, ins.as_deref_mut(), need)?,
+                calls: calls.clone(),
+                row: Vec::new(),
+                sets: Vec::new(),
+            })
         }
         Plan::Sort { input, keys, top } => {
             let keyed = Need::of(input.width(), keys.iter().map(|k| &k.expr));

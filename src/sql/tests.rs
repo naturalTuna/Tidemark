@@ -791,6 +791,7 @@ fn nodes(p: &plan::Plan) -> Vec<String> {
         P::Append { inputs } => ("Append".into(), inputs.iter().collect()),
         P::RecursiveUnion { base, step, .. } => ("RecursiveUnion".into(), vec![base, step]),
         P::Window { input, .. } => ("Window".into(), vec![input]),
+        P::ProjectSet { input, .. } => ("ProjectSet".into(), vec![input]),
         P::WorkTable { name, .. } => (format!("WorkTable {name}"), vec![]),
         P::Function { func, .. } => (func.name().to_owned(), vec![]),
     };

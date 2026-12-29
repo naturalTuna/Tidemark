@@ -16,8 +16,56 @@ use super::error::Result;
 use super::expr::{BinOp, Expr, SubPlan};
 use super::plan::{JoinKind, KeyRange, Plan};
 use crate::access::btree::key::{KeyOrder, encode_ordered_key};
-use crate::catalog::{IndexInfo, RelationInfo};
+use crate::catalog::{CatalogError, IndexInfo, RelationInfo, RowTest};
 use crate::types::{DataType, Value};
+
+/// The condition of a partial index: all of the conjuncts.
+#[derive(Debug)]
+pub struct Predicate(Vec<Expr>);
+
+impl Predicate {
+    pub fn new(e: Expr) -> Self {
+        let mut all = Vec::new();
+        conjuncts(e, &mut all);
+        Self(all)
+    }
+
+    /// Whether each of the conjuncts is among those of `filter`. (PostgreSQL
+    /// also sees that `a > 5` implies `a > 3`.)
+    pub fn within(&self, filter: &[&Expr]) -> bool {
+        self.0.iter().all(|p| filter.contains(&p))
+    }
+}
+
+impl RowTest for Predicate {
+    fn holds(&self, row: &[Value]) -> std::result::Result<bool, CatalogError> {
+        for e in &self.0 {
+            let v = e
+                .eval(row)
+                .map_err(|e| CatalogError::Predicate(Box::new(e)))?;
+            if v != Value::Bool(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Whether all rows satisfying the conjuncts `filter` are in the index.
+pub fn usable(index: &IndexInfo, filter: &[&Expr]) -> bool {
+    match &index.predicate {
+        None => true,
+        Some(p) => p
+            .test()
+            .ok()
+            .and_then(|t| t.as_any().downcast_ref::<Predicate>())
+            .is_some_and(|p| p.within(filter)),
+    }
+}
 
 /// Supplies the indexes of a table.
 pub type IndexLookup<'a> = dyn FnMut(&RelationInfo) -> Result<Vec<IndexInfo>> + 'a;
@@ -57,7 +105,7 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
 }
 
 /// Splits an AND tree into references to its conjuncts.
-fn conjunct_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub fn conjunct_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     match e {
         Expr::And(l, r) => {
             conjunct_refs(l, out);
@@ -779,7 +827,9 @@ type IndexChoice = (usize, Vec<KeyRange>);
 /// Picks the index with the most leading columns fixed by equalities
 /// (rather one without an IN among them, then one with a range on the next
 /// column) and builds its key ranges. An IN gives a range for each of its
-/// values; only one is used, so that they do not multiply.
+/// values; only one is used, so that they do not multiply. A partial index
+/// all of whose rows may be wanted serves without a condition on its columns,
+/// and is better than another as good: it has fewer entries.
 fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> Option<IndexChoice> {
     let mut preds = Vec::new();
     conjunct_refs(filter, &mut preds);
@@ -788,8 +838,12 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
         .filter_map(|p| index_cond(p))
         .filter(|k| k.fits(table.columns[k.col].ty))
         .collect();
-    let mut best: Option<((usize, bool, bool), IndexChoice)> = None;
+    let mut best: Option<((usize, bool, bool, bool), IndexChoice)> = None;
     for (pos, idx) in indexes.iter().enumerate() {
+        if !usable(idx, &preds) {
+            continue;
+        }
+        let partial = idx.predicate.is_some();
         let cols: Vec<usize> = idx.columns.iter().map(|&c| usize::from(c) - 1).collect();
         let mut types = Vec::new();
         // The values of the leading columns, one set per range.
@@ -892,10 +946,10 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
                 ranges.push((lower, upper));
             }
         }
-        if eqs == 0 && !ranged {
+        if eqs == 0 && !ranged && !partial {
             continue;
         }
-        let score = (eqs, !listed, ranged);
+        let score = (eqs, !listed, ranged, partial);
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((score, (pos, ranges)));
         }

@@ -15,8 +15,8 @@ use super::expr::Expr;
 use super::session::{QueryResult, Session, check_not_view};
 use super::{ri, sequence, view};
 use crate::catalog::{
-    Catalog, CatalogError, Column, ConstraintInfo, ConstraintKind, Identity, RelationInfo,
-    SequenceDef, compatible_key_types,
+    Catalog, CatalogError, Column, ConstraintInfo, ConstraintKind, Identity, IndexInfo,
+    RelationInfo, SequenceDef, compatible_key_types,
 };
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
@@ -721,7 +721,7 @@ fn drop_column(
         cat.drop_constraint(txn, c)?;
     }
     for x in cat.indexes_of(txn, t.oid)? {
-        if x.columns.contains(&n) {
+        if x.columns.contains(&n) || condition_uses(cat, txn, t, &x, i)? {
             cat.drop_plain_index(txn, &x)?;
         }
     }
@@ -731,6 +731,23 @@ fn drop_column(
         Ok::<_, SqlError>(row)
     })?;
     Ok(notices)
+}
+
+/// Whether the partial index `x` of `t` has column `i` in its condition.
+fn condition_uses(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+    x: &IndexInfo,
+    i: usize,
+) -> Result<bool> {
+    let Some(p) = &x.predicate else {
+        return Ok(false);
+    };
+    let e = Binder::new(cat, txn).bind_index_predicate(t, &parse_expr(&p.text)?)?;
+    let mut uses = false;
+    e.walk(&mut |e| uses |= *e == Expr::Column(i));
+    Ok(uses)
 }
 
 /// Whether every value of type `from` is stored, and ordered in an index,
@@ -785,7 +802,11 @@ fn set_type(
             checks.push((k.name, e));
         }
     }
-    let alike = using.is_none() && stored_alike(old.ty, ty);
+    let mut alike = using.is_none() && stored_alike(old.ty, ty);
+    for x in cat.indexes_of(txn, t.oid)? {
+        // Its condition may come to mean something else.
+        alike &= !condition_uses(cat, txn, t, &x, i)?;
+    }
     // The foreign keys the column is part of, by the table they are on.
     let mut keys = Vec::new();
     if !alike {
@@ -908,7 +929,8 @@ fn contains_nulls(t: &RelationInfo, column: &str) -> SqlError {
     )
 }
 
-/// Changes the column references in the text of `t`'s CHECK constraints
+/// Changes the column references in the text of `t`'s CHECK constraints and
+/// of its partial indexes' conditions
 /// (PostgreSQL stores expression trees, which name columns by number).
 /// `f` gets the parts of each: `[column]` or `[table, column]`.
 fn rewrite_checks(
@@ -917,10 +939,7 @@ fn rewrite_checks(
     t: &RelationInfo,
     f: &mut dyn FnMut(&mut [ast::Ident]),
 ) -> Result<()> {
-    for c in cat.constraints_of(txn, t.oid)? {
-        let Some(text) = &c.check else {
-            continue;
-        };
+    let mut change = |text: &str| -> Result<Option<String>> {
         let mut e = parse_expr(text)?;
         let _ = ast::visit_expressions_mut(&mut e, |e| {
             match e {
@@ -931,8 +950,20 @@ fn rewrite_checks(
             ControlFlow::<()>::Continue(())
         });
         let new = e.to_string();
-        if new != *text {
+        Ok((new != text).then_some(new))
+    };
+    for c in cat.constraints_of(txn, t.oid)? {
+        if let Some(text) = &c.check
+            && let Some(new) = change(text)?
+        {
             cat.change_check(txn, t, c.oid, &new)?;
+        }
+    }
+    for x in cat.indexes_of(txn, t.oid)? {
+        if let Some(p) = &x.predicate
+            && let Some(new) = change(&p.text)?
+        {
+            cat.change_predicate(txn, t, x.oid, &new)?;
         }
     }
     Ok(())

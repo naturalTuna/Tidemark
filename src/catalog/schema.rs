@@ -138,7 +138,8 @@ pub fn privilege_desc() -> TupleDesc {
 }
 
 /// sys_index: indexrelid, indrelid, indkey, indisunique, indisprimary,
-/// indoption (per column: 1 for DESC, plus 2 for NULLS FIRST).
+/// indoption (per column: 1 for DESC, plus 2 for NULLS FIRST), indpred
+/// (the condition of a partial index as SQL text).
 pub fn index_desc() -> TupleDesc {
     TupleDesc {
         attrs: vec![
@@ -147,6 +148,7 @@ pub fn index_desc() -> TupleDesc {
             DataType::Text,
             DataType::Bool,
             DataType::Bool,
+            DataType::Text,
             DataType::Text,
         ],
     }
@@ -299,6 +301,7 @@ pub fn sys_tables() -> [SysTable; 8] {
                 ("indisunique", DataType::Bool),
                 ("indisprimary", DataType::Bool),
                 ("indoption", DataType::Text),
+                ("indpred", DataType::Text),
             ],
         ),
         (

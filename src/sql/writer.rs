@@ -170,7 +170,12 @@ impl<'a> Writer<'a> {
         // columns' binary values; the encoded keys do the same here).
         let mut hot = true;
         for (idx, _) in &tw.indexes {
-            if Catalog::index_key(&tw.table, idx, old)? != Catalog::index_key(&tw.table, idx, new)?
+            // Nor may the row enter or leave a partial index.
+            let covered = idx.covers(old)?;
+            if covered != idx.covers(new)?
+                || covered
+                    && Catalog::index_key(&tw.table, idx, old)?
+                        != Catalog::index_key(&tw.table, idx, new)?
             {
                 hot = false;
                 break;
@@ -352,6 +357,7 @@ pub fn row_lock_index<'a>(
     indexes
         .filter(|i| {
             i.unique
+                && i.predicate.is_none()
                 && i.columns.iter().all(|&c| {
                     table
                         .columns

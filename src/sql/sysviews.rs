@@ -634,6 +634,7 @@ fn tm_indexes(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
         ("is_unique", Bool),
         ("is_primary", Bool),
         ("size_bytes", Int8),
+        ("predicate", Text),
     ];
     let mut rows = Vec::new();
     for t in cat.tables(txn)? {
@@ -646,6 +647,7 @@ fn tm_indexes(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
                 Value::Bool(i.unique),
                 Value::Bool(i.primary),
                 size_bytes(cat, i.rel),
+                i.predicate.as_ref().map_or(Value::Null, |p| text(&p.text)),
             ]);
         }
     }

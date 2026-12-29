@@ -10,18 +10,20 @@
 
 mod alter;
 mod cache;
+mod predicate;
 mod privilege;
 pub mod schema;
 mod sequence;
 mod view;
 
 pub use cache::CacheStats;
+pub use predicate::{IndexPredicate, PredicateBinder, RowTest};
 pub use privilege::{Grant, PUBLIC_OID, Privileges};
 pub use sequence::{SequenceDef, SequenceInfo, SequenceType};
 pub use view::ViewDef;
 
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::access::btree::key::{KeyError, KeyOrder, encode_key, encode_ordered_key};
 use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint, UniqueCheck};
@@ -48,6 +50,10 @@ pub enum CatalogError {
 
     #[error(transparent)]
     BTree(#[from] BTreeError),
+
+    /// From binding or evaluating a partial index's condition.
+    #[error("{0}")]
+    Predicate(Box<dyn std::error::Error + Send + Sync>),
 
     #[error(transparent)]
     Tuple(#[from] TupleError),
@@ -325,6 +331,8 @@ pub struct IndexInfo {
     pub columns: Vec<u16>,
     /// The order of each of them.
     pub order: Vec<KeyOrder>,
+    /// Of a partial index: which rows it has.
+    pub predicate: Option<Arc<IndexPredicate>>,
     pub unique: bool,
     pub primary: bool,
     /// The index's root block as last seen, shared by every opener of this
@@ -347,6 +355,8 @@ pub struct IndexDef {
     /// The order of each of them.
     pub order: Vec<KeyOrder>,
     pub unique: bool,
+    /// The condition of a partial index as SQL text.
+    pub predicate: Option<String>,
 }
 
 impl IndexDef {
@@ -356,6 +366,7 @@ impl IndexDef {
             order: vec![KeyOrder::default(); columns.len()],
             columns,
             unique,
+            predicate: None,
         }
     }
 }
@@ -591,6 +602,7 @@ fn index_row(indexrelid: u32, indrelid: u32, def: &IndexDef, primary: bool) -> V
         Value::Bool(def.unique),
         Value::Bool(primary),
         Value::Text(format_indoption(&def.order)),
+        def.predicate.clone().map_or(Value::Null, Value::Text),
     ]
 }
 
@@ -669,6 +681,8 @@ pub struct Catalog {
     /// `None` on a reader node: replayed catalog changes do not advance a
     /// generation there.
     cache: Option<CatalogCache>,
+    /// Makes the conditions of partial indexes from their text.
+    predicates: OnceLock<PredicateBinder>,
 }
 
 /// What a catalog read sees: a snapshot and the reading transaction.
@@ -722,6 +736,7 @@ impl Catalog {
             sequence: HeapFile::open(SYS_SEQUENCE, pool.clone())?,
             view: HeapFile::open(SYS_VIEW, pool.clone())?,
             indexes,
+            predicates: OnceLock::new(),
             cache: engine.as_ref().map(|_| CatalogCache::default()),
             pool,
             tm,
@@ -1162,7 +1177,7 @@ impl Catalog {
             .find(|i| {
                 let mut cols = i.columns.clone();
                 cols.sort_unstable();
-                i.unique && cols == wanted
+                i.unique && i.predicate.is_none() && cols == wanted
             })
             .ok_or_else(|| {
                 CatalogError::InvalidForeignKey(format!(
@@ -1325,10 +1340,12 @@ impl Catalog {
         unique: bool,
     ) -> Result<IndexInfo> {
         let order = vec![KeyOrder::default(); columns.len()];
-        self.create_index_with(txn, name, table, columns, order, unique)
+        self.create_index_with(txn, name, table, columns, order, unique, None)
     }
 
-    /// [`Catalog::create_index`] with the order of each column.
+    /// [`Catalog::create_index`] with the order of each column and the
+    /// condition of a partial index.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_index_with(
         &self,
         txn: &mut Transaction,
@@ -1337,6 +1354,7 @@ impl Catalog {
         columns: &[&str],
         order: Vec<KeyOrder>,
         unique: bool,
+        predicate: Option<String>,
     ) -> Result<IndexInfo> {
         let t = self
             .lookup_relation(txn, table)?
@@ -1362,6 +1380,7 @@ impl Catalog {
             columns,
             order,
             unique,
+            predicate,
         };
         self.build_index(txn, name, &t, def, false)
     }
@@ -1395,10 +1414,12 @@ impl Catalog {
             table: t.oid,
             columns: def.columns,
             order: def.order,
+            predicate: def.predicate.map(|p| Arc::new(IndexPredicate::new(p))),
             unique: def.unique,
             primary,
             root: Arc::default(),
         };
+        self.bind_predicates(txn, t, std::slice::from_ref(&info))?;
 
         // Index every version some snapshot may still see. A version of a
         // HOT chain is indexed at the chain's root, once per distinct key:
@@ -1527,7 +1548,7 @@ impl Catalog {
         tid: Tid,
     ) -> Result<()> {
         let heap = HeapFile::open(table.rel, self.pool.clone())?;
-        for idx in self.indexes_of(txn, table.oid)? {
+        for idx in self.bound_indexes(txn, table)? {
             let tree = idx.open_tree(&self.pool);
             self.insert_entry(txn, table, &idx, &tree, &heap, row, tid)?;
         }
@@ -1542,7 +1563,7 @@ impl Catalog {
         table: &RelationInfo,
     ) -> Result<Vec<(IndexInfo, BTree)>> {
         Ok(self
-            .indexes_of(txn, table.oid)?
+            .bound_indexes(txn, table)?
             .into_iter()
             .map(|i| {
                 let tree = i.open_tree(&self.pool);
@@ -1564,6 +1585,9 @@ impl Catalog {
         row: &[Value],
         tid: Tid,
     ) -> Result<()> {
+        if !idx.covers(row)? {
+            return Ok(());
+        }
         let key = Self::index_key(table, idx, row)?;
         // NULLs never conflict in a unique index (as in PostgreSQL).
         let has_null = idx
@@ -1583,8 +1607,8 @@ impl Catalog {
             let matches = |t: &[u8]| {
                 deform_tuple(&desc, t)
                     .map_err(CatalogError::from)
-                    .and_then(|r| Self::index_key(table, idx, &r))
-                    .map_or(true, |k| k == key)
+                    .and_then(|r| Ok(idx.covers(&r)? && Self::index_key(table, idx, &r)? == key))
+                    .unwrap_or(true)
             };
             let check = |t| {
                 heap.unique_check(t, Some(xid), txn.tm(), &matches)
@@ -1616,6 +1640,7 @@ impl Catalog {
             .columns
             .iter()
             .any(|&c| row.get(usize::from(c) - 1).is_some_and(Value::is_null))
+            || !idx.covers(row)?
         {
             return Ok(None);
         }
@@ -1624,8 +1649,8 @@ impl Catalog {
         let matches = |t: &[u8]| {
             deform_tuple(&desc, t)
                 .map_err(CatalogError::from)
-                .and_then(|r| Self::index_key(table, idx, &r))
-                .map_or(true, |k| k == key)
+                .and_then(|r| Ok(idx.covers(&r)? && Self::index_key(table, idx, &r)? == key))
+                .unwrap_or(true)
         };
         loop {
             let mut wait = None;
@@ -2209,6 +2234,7 @@ impl Catalog {
                 table: int(&r, 1)? as u32,
                 columns: parse_indkey(&text(&r, 2)?)?,
                 order: parse_indoption(&text(&r, 5)?)?,
+                predicate: opt_text(&r, 6)?.map(|p| Arc::new(IndexPredicate::new(p))),
                 unique: boolean(&r, 3)?,
                 primary: boolean(&r, 4)?,
                 root: Arc::default(),

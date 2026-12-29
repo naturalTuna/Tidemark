@@ -21,8 +21,8 @@ use super::sequence::SeqFunc;
 use super::sysviews;
 use crate::access::btree::key::KeyOrder;
 use crate::catalog::{
-    Catalog, Column, FkAction, Identity, IndexInfo, Privileges, RelKind, RelationInfo, SequenceDef,
-    SequenceType,
+    Catalog, CatalogError, Column, FkAction, Identity, IndexInfo, Privileges, RelKind,
+    RelationInfo, RowTest, SequenceDef, SequenceType,
 };
 use crate::lock::LockMode;
 use crate::stats::StatsCollector;
@@ -251,6 +251,7 @@ pub enum Utility {
         name: Option<String>,
         table: String,
         columns: Vec<(String, KeyOrder)>,
+        predicate: Option<Box<ast::Expr>>,
         unique: bool,
         if_not_exists: bool,
     },
@@ -914,6 +915,22 @@ pub(super) fn sequence_type(t: DataType) -> Result<SequenceType> {
     }
 }
 
+/// Binds the text of a partial index's condition, for the catalog
+/// ([`Catalog::set_predicate_binder`]).
+pub fn index_predicate(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    table: &RelationInfo,
+    text: &str,
+) -> std::result::Result<Arc<dyn RowTest>, CatalogError> {
+    let bound =
+        parse_expr(text).and_then(|e| Binder::new(cat, txn).bind_index_predicate(table, &e));
+    match bound {
+        Ok(e) => Ok(Arc::new(super::planner::Predicate::new(e))),
+        Err(e) => Err(CatalogError::Predicate(Box::new(e))),
+    }
+}
+
 /// Parses a query stored as SQL text in the catalog.
 pub(super) fn parse_query(text: &str) -> Result<ast::Query> {
     Ok(
@@ -1097,7 +1114,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             }
         }
         S::CreateIndex(ci) => {
-            if ci.concurrently || ci.predicate.is_some() || !ci.include.is_empty() {
+            if ci.concurrently || !ci.include.is_empty() {
                 return Err(SqlError::unsupported(format!("statement {stmt}")));
             }
             if let Some(u) = &ci.using
@@ -1128,6 +1145,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                 name: ci.name.as_ref().map(object_name).transpose()?,
                 table: object_name(&ci.table_name)?,
                 columns,
+                predicate: ci.predicate.clone().map(Box::new),
                 unique: ci.unique,
                 if_not_exists: ci.if_not_exists,
             }
@@ -1880,6 +1898,8 @@ enum Clause {
     /// An offset in a window frame.
     Frame,
     Check,
+    /// WHERE of a partial index.
+    IndexPredicate,
     Default,
     /// USING of ALTER COLUMN ... TYPE.
     Transform,
@@ -1903,6 +1923,7 @@ impl Clause {
             Clause::Limit => "LIMIT",
             Clause::Frame => "window ROWS",
             Clause::Check => "check constraints",
+            Clause::IndexPredicate => "index predicates",
             Clause::Default => "DEFAULT expressions",
             Clause::Transform => "transform expressions",
             Clause::Filter => "FILTER",
@@ -3307,7 +3328,7 @@ impl<'a> Binder<'a> {
                 "FOR UPDATE on a table without a primary key or a unique index on NOT NULL columns",
             ));
         }
-        indexes.retain(|i| i.unique);
+        indexes.retain(|i| i.unique && i.predicate.is_none());
         Ok(LockTarget {
             table: table.clone(),
             indexes,
@@ -3921,6 +3942,28 @@ impl<'a> Binder<'a> {
         to_bool(b, "CHECK")
     }
 
+    /// Binds the condition of a partial index of `table`, which may depend
+    /// on nothing but the row.
+    pub fn bind_index_predicate(&mut self, table: &RelationInfo, e: &ast::Expr) -> Result<Expr> {
+        let columns = table.columns.iter().map(|c| (c.name.clone(), c.ty));
+        let scope = scope_of(&table.name, columns);
+        let (reusable, volatile) = (self.reusable, self.volatile);
+        self.reusable = true;
+        let b = self.bind_expr(e, &scope, Clause::IndexPredicate);
+        let fixed = self.reusable && self.volatile == volatile;
+        self.reusable = reusable;
+        let e = to_bool(b?, "WHERE")?;
+        let mut started = false;
+        e.walk(&mut |e| started |= *e == Expr::TxnStart);
+        if !fixed || started {
+            return Err(err(
+                code::INVALID_OBJECT_DEFINITION,
+                "functions in index predicate must be marked IMMUTABLE",
+            ));
+        }
+        Ok(e)
+    }
+
     /// Binds a DEFAULT expression for column `col` (no column references).
     pub fn bind_default(&mut self, col: &Column, e: &ast::Expr) -> Result<Expr> {
         // An identity column's sequence is part of the table.
@@ -4115,18 +4158,22 @@ impl<'a> Binder<'a> {
     ) -> Result<OnConflict> {
         let unique: Vec<_> = self
             .cat
-            .indexes_of(self.txn, table.oid)?
+            .bound_indexes(self.txn, table)?
             .into_iter()
             .filter(|i| i.unique)
             .collect();
         let arbiters: Vec<(u32, String)> = match &c.conflict_target {
             None => unique.into_iter().map(|i| (i.oid, i.name)).collect(),
-            Some(ast::ConflictTarget::Columns {
-                predicate: Some(_), ..
-            }) => {
-                return Err(SqlError::unsupported("ON CONFLICT with a predicate"));
-            }
-            Some(ast::ConflictTarget::Columns { columns, .. }) => {
+            Some(ast::ConflictTarget::Columns { columns, predicate }) => {
+                // With it a partial index may be meant too.
+                let given = match predicate {
+                    Some(e) => Some(self.bind_index_predicate(table, e)?),
+                    None => None,
+                };
+                let mut conds = Vec::new();
+                if let Some(e) = &given {
+                    super::planner::conjunct_refs(e, &mut conds);
+                }
                 let mut want = Vec::new();
                 for n in columns.iter().map(ident) {
                     let i = table.columns.iter().position(|c| c.name == n);
@@ -4145,7 +4192,7 @@ impl<'a> Binder<'a> {
                     .filter(|i| {
                         let mut have = i.columns.clone();
                         have.sort_unstable();
-                        have == want
+                        have == want && super::planner::usable(i, &conds)
                     })
                     .map(|i| (i.oid, i.name))
                     .collect();
@@ -4359,10 +4406,15 @@ impl<'a> Binder<'a> {
         scope: &Scope,
         clause: Clause,
     ) -> Result<(Plan, Vec<OutCol>, Vec<Expr>)> {
-        if clause == Clause::Transform {
+        let refused = match clause {
+            Clause::Transform => Some("transform expression"),
+            Clause::IndexPredicate => Some("index predicate"),
+            _ => None,
+        };
+        if let Some(place) = refused {
             return Err(err(
                 code::FEATURE_NOT_SUPPORTED,
-                "cannot use subquery in transform expression",
+                format!("cannot use subquery in {place}"),
             ));
         }
         if matches!(clause, Clause::Check | Clause::Default | Clause::Limit) {
@@ -4836,7 +4888,10 @@ impl<'a> Binder<'a> {
                 // Filled in for each execution (params::instantiate).
                 return Ok(BExpr::known(Expr::TxnStart, DataType::Timestamp));
             }
-            if matches!(v, Value::Timestamp(_)) || name == "pg_current_wal_lsn" {
+            if matches!(v, Value::Timestamp(_))
+                || name == "pg_current_wal_lsn"
+                || clause == Clause::IndexPredicate
+            {
                 self.reusable = false;
             }
             let ty = match v {

@@ -290,6 +290,10 @@ impl From<CatalogError> for SqlError {
         match e {
             CatalogError::Heap(h) => h.into(),
             CatalogError::BTree(b) => b.into(),
+            CatalogError::Predicate(e) => match e.downcast::<SqlError>() {
+                Ok(e) => *e,
+                Err(_) => Self::internal(msg),
+            },
             CatalogError::Tuple(t) => t.into(),
             CatalogError::Key(k) => k.into(),
             CatalogError::Sequence(SequenceError::Buffer(BufferError::Dropped { .. })) => {

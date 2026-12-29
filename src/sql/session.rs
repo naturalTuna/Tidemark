@@ -215,6 +215,7 @@ impl Database {
         reader: Option<Arc<Reader>>,
         opts: DbOptions,
     ) -> Result<Arc<Self>> {
+        catalog.set_predicate_binder(super::binder::index_predicate);
         Ok(Arc::new(Self {
             catalog,
             reader,
@@ -2131,6 +2132,7 @@ impl Session {
                 name,
                 table,
                 columns,
+                predicate,
                 unique,
                 if_not_exists,
             } => {
@@ -2178,7 +2180,8 @@ impl Session {
                     }
                 };
                 let order = columns.iter().map(|(_, o)| *o).collect();
-                cat.create_index_with(txn, &name, table, &cols, order, *unique)?;
+                let predicate = predicate.as_ref().map(ToString::to_string);
+                cat.create_index_with(txn, &name, table, &cols, order, *unique, predicate)?;
                 Ok(QueryResult::tag("CREATE INDEX"))
             }
             Utility::DropIndex { names, if_exists } => {
@@ -2537,7 +2540,7 @@ impl Session {
 
     fn optimize(&self, txn: &mut Transaction, plan: Plan) -> Result<Plan> {
         let cat = &self.db.catalog;
-        planner::optimize(plan, &mut |t| Ok(cat.indexes_of(txn, t.oid)?))
+        planner::optimize(plan, &mut |t| Ok(cat.bound_indexes(txn, t)?))
     }
 
     fn env(&self, txn: &mut Transaction) -> Arc<ExecEnv> {
@@ -2922,7 +2925,7 @@ impl Session {
         };
         let cat = &self.db.catalog;
         for e in exprs {
-            planner::optimize_expr(e, &mut |t| Ok(cat.indexes_of(txn, t.oid)?))?;
+            planner::optimize_expr(e, &mut |t| Ok(cat.bound_indexes(txn, t)?))?;
         }
         let taken = std::mem::replace(
             plan,

@@ -4,6 +4,10 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r46 (2026-12-29)
+  - [추가] [행 처리] (재개 지점 39번): 필요한 컬럼만 해석, 행 버퍼 재사용, 키 해시 테이블, 인덱스 스캔 묶어 읽기. (구현 중 추천대로 정함, 사용자 승인으로 docs/notes.md에서 이동)
+  - [추가] [pg_catalog와 information_schema] (재개 지점 40번): 범위는 psql의 `\d` 계열과 기본 information_schema(A안). open_questions의 "pg_catalog 호환 범위"를 이 항목으로 옮김. (범위는 사용자 승인, 세부는 구현 중 추천대로 정함)
+  - [수정] [카탈로그 조회 뷰]의 "스키마 한정 이름은 없다: psql `\d`는 여전히 동작하지 않는다"(r34)를 위 항목으로 대체.
 - r45 (2026-12-29)
   - [추가] [인덱스 순서] (재개 지점 38번): 정렬을 인덱스 순서로 대신하는 규칙(A안), 역방향 스캔, top-N 정렬, min/max. (사용자 승인)
   - [수정] [B+Tree]의 "플래너는 아직 인덱스 순서로 정렬을 대신하지 않으므로"(r44)를 대체.
@@ -533,7 +537,19 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 뷰는 문장의 MVCC 스냅샷으로 읽어 자기 트랜잭션의 미커밋 DDL이 보인다 (PG와 같음). size_bytes는 파일의 블록 수 × 8192 (읽지 못하면 NULL; 빈 공간은 계산하지 않음).
 - 뷰 이름은 예약어다: 같은 이름의 CREATE TABLE/INDEX는 42P07.
 - SHOW TABLES(사용자 테이블, 컬럼 table_name, 정렬), DESCRIBE/DESC t, SHOW COLUMNS FROM|IN t(column_name, data_type, not_null, default_value; 시스템 뷰도 됨). 바인더에서 tm_* 뷰와 같은 행의 상수 질의로 바인딩한다 (extended Describe와 reader 노드에서도 동작). 테이블에 AccessShare lock, 없으면 42P01, 태그 `SELECT n`. LIKE/LIMIT/FULL/FROM 형식과 EXPLAIN t는 0A000. 모델은 MySQL (PG는 psql의 \dt/\d, Oracle은 SQL*Plus DESCRIBE).
-- 스키마 한정 이름(information_schema.*, pg_catalog.*)은 없다: psql `\d`는 여전히 동작하지 않는다. GUI 도구 호환이 필요해지면 다시 본다 (r32).
+- PG 이름의 카탈로그와 스키마 한정 이름은 [pg_catalog와 information_schema] (r46).
+
+[pg_catalog와 information_schema] (r46, 재개 지점 40번)
+- 범위: psql 18의 `\d` 계열(`\d [이름]`, `\dt`, `\di`, `\dv`, `\ds`, `\dn`, `\du`, `\dp`, `\l`과 `+`)과 기본 information_schema 뷰 12개(schemata, tables, columns, views, table_constraints, key_column_usage, constraint_column_usage, referential_constraints, check_constraints, sequences, table_privileges 등). 모든 도구의 모든 질의를 받는 것은 목표가 아니다.
+- 저장하지 않는다: 바인딩할 때 sys_* 테이블을 문장의 스냅샷으로 한 번 읽어 뷰의 행을 계산한다(`tm_*`와 같음). PG는 pg_catalog가 저장 구조 자체이고 information_schema가 그 위의 뷰다. Oracle(obj$ 위의 ALL_*/USER_*)에 가깝다. 대가: 질의마다 카탈로그 전체를 읽고, 이런 질의의 계획은 재사용하지 않는다.
+- 내용이 있을 수 없는 카탈로그(트리거, 정책, publication, 상속, 확장, 함수 등)는 컬럼만 있는 빈 뷰다. pg_proc에 내장 함수는 없다.
+- 스키마는 public, pg_catalog, information_schema 셋으로 고정이다. `public.t`, `pg_catalog.x`를 테이블·함수·타입·연산자(`OPERATOR(pg_catalog.~)`) 이름에 받는다. pg_catalog 이름은 한정 없이도 찾고, information_schema는 한정해야 한다. pg_catalog 뷰의 이름은 예약어다(42P07).
+- oid는 타입이 아니라 bigint다. `regclass`, `regtype`, `regnamespace`는 바인더에만 있는 타입으로 값은 oid이고, 결과로 나갈 때와 문자열이 필요할 때 이름이 된다. `x::regclass`는 바인딩 때의 카탈로그로 만든 oid→이름 표를 식에 넣는다: 실행기는 카탈로그를 읽지 않는다. pg_get_indexdef 등도 같다.
+- 배열 타입은 없다. 배열은 PG 표기의 텍스트(`{1,2}`)이고 `= ANY`, `<> ALL`, `ARRAY[...]`, `ARRAY(SELECT ...)`, 첨자, `||`, array_to_string, array_length, array_upper, unnest만 이를 배열로 읽는다. 컬럼 타입으로는 쓸 수 없다. 상수 배열의 `= ANY`는 IN 목록과 같은 계획이 되어 인덱스를 쓴다. PG의 int2vector(indkey, indoption)는 `1 2`로 적고 첨자가 0부터다.
+- FROM의 함수는 generate_series(정수)와 unnest. 인자에서 다른 FROM 항목의 컬럼은 보이지 않는다(LATERAL 없음).
+- 정규식(`~`, `~*`, `!~`, `!~*`)은 자체 엔진이다: Pike NFA로 시간이 패턴 길이 × 문자열 길이에 비례한다. PG(Spencer)는 역참조와 lookaround를 지원하고 패턴에 따라 느려질 수 있다. 여기서는 둘 다 0A000이다. 새 의존성을 피했다.
+- 권한: pg_catalog는 PG처럼 모두에게 모든 객체를 보인다(암호 verifier는 없음). information_schema는 소유하거나 권한이 있는 relation만 보인다.
+- PG와 다른 출력: 기본값·CHECK·뷰 정의는 입력한 표현 그대로(PG는 해석된 식을 다시 적음), NOT NULL은 pg_constraint에 행이 없음, 카탈로그 뷰 자신은 pg_class에 없음.
 
 [뷰] (r44, 재개 지점 37번; PG의 pg_rewrite·pg_depend, Oracle의 VIEW$와 비교)
 - `CREATE [OR REPLACE] VIEW v [(컬럼)] AS 질의`, `DROP VIEW [IF EXISTS] v [, ...] [CASCADE]`. relkind v인 sys_class 행(파일 없음), 컬럼은 sys_attribute, 질의와 그것이 이름을 부르는 relation의 oid 목록은 시스템 테이블 `sys_view`(rel 2618: viewrelid, viewquery, viewuses).
@@ -609,6 +625,14 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - top-N: LIMIT 바로 아래의 Sort는 LIMIT + OFFSET개만 남긴다. 최대 2배를 모았다가 정렬해 자르는 방식이고(PG는 힙), 같은 키의 행도 전체 정렬과 같은 순서로 나온다. 행을 건너뛸 수 있는 LockRows 아래에서는 쓰지 않는다. EXPLAIN은 `Top-N: n`으로 보인다.
 - GROUP BY 없는 집계가 min/max뿐이고 각각에 위 규칙의 인덱스가 있으면, `컬럼 IS NOT NULL`을 더해 인덱스의 끝 한 행만 읽는다. 여럿이면 한 행짜리 집계들을 nested loop로 붙인다(PG는 InitPlan).
 - `컬럼 IS NOT NULL`은 인덱스 범위를 좁히지만, 그것만으로 인덱스를 고르지는 않는다.
+
+[행 처리] (r46, 재개 지점 39번)
+- 실행 모델은 Volcano 그대로다(한 번에 한 행). 바뀐 것은 행 하나의 비용이다. 벡터화(DuckDB)나 JIT(PG)는 하지 않는다.
+- 연산자 트리를 만들 때 각 노드의 출력 중 읽히는 컬럼을 함께 넘긴다. 아무도 읽지 않는 컬럼의 값은 정해지지 않는다(오류도 NULL도 아님). 스캔은 조건의 컬럼을 먼저 해석하고, 통과한 행만 나머지를 해석한다.
+- `Operator::next_into`는 호출자의 행 버퍼를 다시 쓰고, `next_if`는 top-N이 정렬 키만 보고 행을 거절하게 하며, `skip`은 OFFSET을 처리한다. 셋 다 기본 구현이 있어 연산자는 `next`만 있으면 된다.
+- `KeySet`은 키에 번호를 매기고 키를 버퍼 하나에 둔다(GROUP BY, DISTINCT, 집합 연산, hash join). 해시는 테이블마다 무작위 seed를 쓰는 곱셈-접기 방식으로, 충돌을 노린 키를 막지만 전에 쓰던 SipHash보다 약하다.
+- 인덱스 스캔은 같은 heap 페이지의 연속 엔트리를 함께 읽는다(1개에서 시작해 최대 64개). 호출자가 요청하기 전에 행이 복사될 수 있다(순차 스캔은 원래 그렇다).
+- top-N 정렬은 단순 컬럼 프로젝션 아래로 내려가고 EXPLAIN에 그대로 보인다.
 
 [EXPLAIN] (r35, 33단계)
 - `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`는 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(태그 EXPLAIN). 바인딩은 실행할 때와 같은 lock을 잡고 DML은 실행하지 않는다. prepared 문장(실행마다의 파라미터 값)과 reader 노드에서도 동작한다.
@@ -1092,10 +1116,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 내 답에 대해 impact_review_protocol에 따라 검토하라. 확정되면 decisions로 옮긴다.
 
 [답변했으나 검토 조건에 대한 확인 대기]
-- pg_catalog 호환 범위. (답변: 기본)
-  제안: "psql 접속 + 단순 쿼리 + JDBC/psycopg 접속 성공"을 1차 범위로, psql \d는 2차.
-  내부 카탈로그는 자체 구조, pg_catalog는 그 위의 뷰.
-  (타입 OID 고정은 r4에서 decisions로 이동)
+- pg_catalog 호환 범위. (답변: A안, psql `\d` 계열과 기본 information_schema) r46에서 decisions [pg_catalog와 information_schema]로 이동.
 - 관측성. (요청: 추천)
   제안: 로그 우선. tracing 크레이트로 1단계부터 구조화 로그(세션 ID, xid, LSN 필드).
   통계 뷰(pg_stat_activity, pg_stat_user_tables, pg_locks)는 12단계 통계 수집 시 함께 노출.

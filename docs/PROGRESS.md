@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-29 (행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-29 (pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -370,7 +370,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 771개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) 행 처리 비용: 많은 행을 읽는 질의가 PG보다 7~9배 느리다(전체 스캔 top-N 163 대 23.5 ms, 인덱스로 1만 행 16.5 대 1.8 ms). 행마다의 `Vec` 할당과 모든 컬럼 해석이 의심되지만 프로파일은 하지 않았다. (2) pg_catalog/information_schema 일부(도구·ORM 접속), (3) 4 vCPU 8 클라이언트 점 조회 격차의 원인.
 
-39. (완료, 2026-12-29) 행 처리 비용 줄이기. 실행 모델은 그대로 Volcano(행 단위)이고 데이터 형식도 그대로다. 설계 요약은 `docs/notes.md`(DESIGN 반영은 사용자 승인 대기).
+39. (완료, 2026-12-29) 행 처리 비용 줄이기. 실행 모델은 그대로 Volcano(행 단위)이고 데이터 형식도 그대로다. 설계는 DESIGN r46 [행 처리].
    원인(perf): 행마다의 할당·해제, 쓰지 않는 컬럼까지 해석(`count(*)`도 모든 컬럼을 만들었다), 값 복제, 그룹이 하나여도 하던 SipHash, 비교마다 키 `Vec`을 따라가는 정렬.
    - 스캔: 위 연산자가 읽는 컬럼만 해석하고, 조건의 컬럼을 먼저 해석해 떨어지는 행은 거기서 끝낸다. 보이는 튜플은 페이지 단위로 재사용 버퍼에 복사한다.
    - 연산자: `next_into`(행 버퍼 재사용), `next_if`(top-N이 남길 행만 나머지 컬럼을 해석), `skip`(OFFSET).
@@ -383,6 +383,17 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    남은 한계: 버퍼 풀에 없는 테이블의 전체 스캔은 한 페이지씩 읽는다(미리 읽기 없음). 인덱스로 많은 행을 읽으면 아직 PG의 약 2.6배. 병렬 질의 없음. 쓰지 않는 컬럼의 손상된 값은 그 질의에서 드러나지 않는다(PG도 같다).
    전체 테스트 781개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음: `pg_catalog`/`information_schema` 1차 범위(사용자가 별도 작업으로 정함). 그 뒤 후보: 순차 스캔 미리 읽기, 4 vCPU 8 클라이언트 점 조회 격차.
+
+40. (완료, 2026-12-29) `pg_catalog`/`information_schema` 1차 범위. 설계는 DESIGN r46 [pg_catalog와 information_schema].
+   - 정규식 `~ ~* !~ !~*`(자체 엔진), `OPERATOR(pg_catalog.~)`, `COLLATE`(C 계열만).
+   - 배열 보조 기능(배열은 텍스트): `= ANY`, `<> ALL`, `ARRAY[...]`, `ARRAY(SELECT ...)`, 첨자, `||`, array_to_string 등. FROM의 generate_series와 unnest.
+   - pg_catalog 뷰 32개와 함수(format_type, pg_get_indexdef, pg_get_constraintdef 등), `regclass`·`regtype`·`regnamespace`, 스키마 한정 이름.
+   - information_schema 뷰 12개: 소유하거나 권한이 있는 relation만 보인다.
+   검증: 같은 DDL을 PG 18과 Tidemark에 넣고 psql 명령 35개의 출력과 information_schema 11개 뷰를 비교(남은 차이는 아래 한계와 서버 자체의 차이). 정규식은 무작위 6,000쌍을 PG와 비교해 판정이 모두 같음(역참조가 든 틀린 패턴 7개는 오류 코드만 다름). 실물 psql 테스트 `psql_describe` 추가.
+   남은 한계: 배열·oid 타입 없음. array_agg, current_setting, pg_settings, has_table_privilege, `ANY`의 `=` 외 연산자(`<> ALL` 제외) 없음. `\df`는 비어 있음. `\d+`에 NOT NULL 제약 이름 없음, 기본값·CHECK·뷰 정의는 입력한 그대로. constraint_column_usage에 CHECK의 컬럼 없음. LATERAL 함수 인자 없음. JDBC·GUI 도구는 실물로 확인하지 않았다.
+   성능: 점 조회(simple, 1 클라이언트)의 트랜잭션당 서버 CPU는 전 97.5, 후 94.6 µs로 차이를 볼 수 없다(회차 편차가 더 큼).
+   전체 테스트 795개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), 실물 psql 테스트 4개, clippy, fmt 통과.
+   다음 추천: (1) 순차 스캔 미리 읽기(재기동 뒤 첫 전체 스캔이 느림), (2) JDBC·psycopg·GUI 도구 실물 확인과 빠진 함수, (3) 4 vCPU 8 클라이언트 점 조회 격차.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -403,7 +414,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 
 기능 한계(SQL·운영):
 - 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, LATERAL 없음. (INTERSECT/EXCEPT는 재개 지점 34번, 윈도 함수는 35번에서 해소)
-- information_schema/pg_catalog 없음(psql `\d`, GUI 도구, pg_dump 불가).
+- pg_catalog는 psql `\d` 계열과 기본 information_schema까지(재개 지점 40번). GUI 도구와 ORM은 실물로 확인하지 않았고 pg_dump는 되지 않는다.
 - SASLprep, VALID UNTIL, 접속 수 제한 없음. 권한은 테이블 단위만(컬럼 권한, WITH GRANT OPTION, 역할 멤버십 없음). (테이블 권한 GRANT는 재개 지점 32번, pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
 
 빌드·배포(사용자 지적, 2026-12-16):

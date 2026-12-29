@@ -512,3 +512,39 @@ fn ordered_reads_answer_as_postgres() {
         ],
     );
 }
+
+#[test]
+fn offset_passes_over_the_rows_it_should() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE o (id int PRIMARY KEY, v int, t text)");
+    ok(
+        &mut s,
+        "INSERT INTO o SELECT * FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL
+             SELECT i + 1 FROM n WHERE i < 500) SELECT i, i % 7, 'row ' || i::text FROM n) r",
+    );
+    ok(&mut s, "DELETE FROM o WHERE id % 5 = 0");
+    // By index, by scan, sorted, filtered, and with something to compute.
+    for (select, all) in [
+        ("SELECT id, t FROM o ORDER BY id", 400),
+        ("SELECT id, t FROM o ORDER BY id DESC", 400),
+        ("SELECT t, id FROM o WHERE v = 3 ORDER BY id", 57),
+        ("SELECT t, v FROM o ORDER BY v, id", 400),
+        ("SELECT id + 1, t || '!' FROM o ORDER BY id", 400),
+        ("SELECT id, t FROM o", 400),
+    ] {
+        let every = q(&mut s, select);
+        assert_eq!(every.len(), all, "{select}");
+        for offset in [0, 1, 56, 57, 399, 400, 401] {
+            for limit in [0, 1, 20, 1000] {
+                let sql = format!("{select} LIMIT {limit} OFFSET {offset}");
+                let from = offset.min(all);
+                let to = (from + limit).min(all);
+                assert_eq!(q(&mut s, &sql), every[from..to], "{sql}");
+            }
+        }
+    }
+    // An error in a row passed over is still one.
+    let e = s.execute("SELECT 1 / (id - 1) FROM o ORDER BY id LIMIT 1 OFFSET 3");
+    assert!(e.is_err());
+}

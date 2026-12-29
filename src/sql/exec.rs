@@ -71,6 +71,31 @@ pub trait Operator {
         }
         Ok(false)
     }
+
+    /// Passes over the next `n` rows (OFFSET). Returns how many there were.
+    fn skip(&mut self, n: u64) -> Result<u64> {
+        let mut row = Row::new();
+        for done in 0..n {
+            if !self.next_into(&mut row)? {
+                return Ok(done);
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// [`Operator::skip`] of a scan: a row passed over is not decoded further
+/// than it takes to know that it is one.
+fn skip_rows(scan: &mut dyn Operator, n: u64) -> Result<u64> {
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut left = n;
+    scan.next_if(&mut Row::new(), &mut |_| {
+        left -= 1;
+        Ok(left == 0)
+    })?;
+    Ok(n - left)
 }
 
 /// Which columns of an input's rows are read, so that scans decode only
@@ -363,6 +388,10 @@ impl Operator for SeqScan {
     ) -> Result<bool> {
         Ok(self.advance(row, accept)?.is_some())
     }
+
+    fn skip(&mut self, n: u64) -> Result<u64> {
+        skip_rows(self, n)
+    }
 }
 
 /// Index scan: TIDs in key order from the index ranges, each fetched from
@@ -388,6 +417,8 @@ pub struct IndexScan {
     /// How many entries to fetch together next, if they are on one page:
     /// few at first, for a scan that is not run to its end.
     batch: usize,
+    /// The key of the row being looked at.
+    key: Vec<u8>,
     /// If the rows must come in the order of the index: to compute a row's
     /// key.
     keyed: Option<(Arc<RelationInfo>, Arc<IndexInfo>)>,
@@ -483,6 +514,7 @@ impl IndexScan {
             row: 0,
             origin: Vec::new(),
             batch: 1,
+            key: Vec::new(),
             keyed,
             backward,
             seen: SeenTids::default(),
@@ -567,7 +599,10 @@ impl IndexScan {
                     continue;
                 }
                 let at_its_place = |row: &[Value]| match &self.keyed {
-                    Some((table, index)) => Ok(Catalog::index_key(table, index, row)? == *key),
+                    Some((table, index)) => {
+                        Catalog::index_key_into(table, index, row, &mut self.key)?;
+                        Ok(self.key == *key)
+                    }
                     None => Ok(true),
                 };
                 if self.reader.read(t, row, at_its_place, &mut accept)? {
@@ -601,6 +636,10 @@ impl Operator for IndexScan {
         accept: &mut dyn FnMut(&[Value]) -> Result<bool>,
     ) -> Result<bool> {
         Ok(self.advance(row, accept)?.is_some())
+    }
+
+    fn skip(&mut self, n: u64) -> Result<u64> {
+        skip_rows(self, n)
     }
 }
 
@@ -751,6 +790,19 @@ impl Operator for Project {
             });
         }
         Ok(true)
+    }
+
+    fn skip(&mut self, n: u64) -> Result<u64> {
+        if self.moved.iter().all(Option::is_some) {
+            return self.input.skip(n); // nothing to compute
+        }
+        let mut row = Row::new();
+        for done in 0..n {
+            if !self.next_into(&mut row)? {
+                return Ok(done);
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -1552,12 +1604,10 @@ impl Operator for Limit {
         if self.remaining == Some(0) {
             return Ok(None);
         }
-        let mut skipped = Row::new();
-        while self.skip > 0 {
-            if !self.input.next_into(&mut skipped)? {
-                return Ok(None);
-            }
-            self.skip -= 1;
+        let skip = std::mem::take(&mut self.skip);
+        if self.input.skip(skip)? < skip {
+            self.remaining = Some(0);
+            return Ok(None);
         }
         let r = self.input.next()?;
         if r.is_some()

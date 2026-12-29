@@ -123,51 +123,56 @@ pub fn encode_ordered_key(
         });
     }
     for (i, (ty, v)) in attrs.iter().zip(values).enumerate() {
-        ty.validate(v)?;
-        let order = order.get(i).copied().unwrap_or_default();
-        match v {
-            Value::Null => {
-                out.push(if order.nulls_first { NULL_FIRST } else { NULL });
-                continue;
-            }
-            _ => out.push(NOT_NULL),
+        encode_part(*ty, order.get(i).copied().unwrap_or_default(), v, out)?;
+    }
+    Ok(())
+}
+
+/// Appends the encoding of one column's value.
+pub fn encode_part(ty: DataType, order: KeyOrder, v: &Value, out: &mut Vec<u8>) -> Result<()> {
+    ty.validate(v)?;
+    match v {
+        Value::Null => {
+            out.push(if order.nulls_first { NULL_FIRST } else { NULL });
+            return Ok(());
         }
-        let start = out.len();
-        match v {
-            Value::Null => {}
-            Value::Int2(x) => out.extend_from_slice(&((*x as u16) ^ SIGN16).to_be_bytes()),
-            Value::Int4(x) | Value::Date(x) => {
-                out.extend_from_slice(&((*x as u32) ^ SIGN32).to_be_bytes());
-            }
-            Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => {
-                out.extend_from_slice(&((*x as u64) ^ SIGN64).to_be_bytes());
-            }
-            Value::Bool(b) => out.push(u8::from(*b)),
-            Value::Float8(x) => out.extend_from_slice(&float_key(*x).to_be_bytes()),
-            Value::Text(s) => {
-                out.extend_from_slice(s.as_bytes());
-                out.push(TEXT_END);
-            }
-            Value::Bpchar(s) => {
-                out.extend_from_slice(unpadded(s).as_bytes());
-                out.push(TEXT_END);
-            }
-            Value::Uuid(u) => out.extend_from_slice(u),
-            Value::Bytea(b) => {
-                for &x in b {
-                    out.push(x);
-                    if x == 0 {
-                        out.push(BYTEA_ZERO);
-                    }
+        _ => out.push(NOT_NULL),
+    }
+    let start = out.len();
+    match v {
+        Value::Null => {}
+        Value::Int2(x) => out.extend_from_slice(&((*x as u16) ^ SIGN16).to_be_bytes()),
+        Value::Int4(x) | Value::Date(x) => {
+            out.extend_from_slice(&((*x as u32) ^ SIGN32).to_be_bytes());
+        }
+        Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => {
+            out.extend_from_slice(&((*x as u64) ^ SIGN64).to_be_bytes());
+        }
+        Value::Bool(b) => out.push(u8::from(*b)),
+        Value::Float8(x) => out.extend_from_slice(&float_key(*x).to_be_bytes()),
+        Value::Text(s) => {
+            out.extend_from_slice(s.as_bytes());
+            out.push(TEXT_END);
+        }
+        Value::Bpchar(s) => {
+            out.extend_from_slice(unpadded(s).as_bytes());
+            out.push(TEXT_END);
+        }
+        Value::Uuid(u) => out.extend_from_slice(u),
+        Value::Bytea(b) => {
+            for &x in b {
+                out.push(x);
+                if x == 0 {
+                    out.push(BYTEA_ZERO);
                 }
-                out.extend_from_slice(&[0, BYTEA_END]);
             }
-            Value::Numeric(n) => numeric_key(n, out),
+            out.extend_from_slice(&[0, BYTEA_END]);
         }
-        if order.desc {
-            for b in &mut out[start..] {
-                *b = !*b;
-            }
+        Value::Numeric(n) => numeric_key(n, out),
+    }
+    if order.desc {
+        for b in &mut out[start..] {
+            *b = !*b;
         }
     }
     Ok(())

@@ -25,7 +25,7 @@ pub use view::ViewDef;
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
-use crate::access::btree::key::{KeyError, KeyOrder, encode_key, encode_ordered_key};
+use crate::access::btree::key::{KeyError, KeyOrder, encode_key, encode_part};
 use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint, UniqueCheck};
 use crate::access::heap::TmResult;
 use crate::access::heap::{HeapError, HeapFile};
@@ -1536,26 +1536,28 @@ impl Catalog {
 
     /// Encodes `idx`'s key for a row of `table`.
     pub fn index_key(table: &RelationInfo, idx: &IndexInfo, row: &[Value]) -> Result<Vec<u8>> {
-        let mut types = Vec::with_capacity(idx.columns.len());
-        let mut values = Vec::with_capacity(idx.columns.len());
-        for &c in &idx.columns {
-            let i = usize::from(c) - 1;
-            types.push(
-                table
-                    .columns
-                    .get(i)
-                    .ok_or(CatalogError::Corrupt("indkey out of range"))?
-                    .ty,
-            );
-            values.push(
-                row.get(i)
-                    .cloned()
-                    .ok_or(CatalogError::Corrupt("row too short"))?,
-            );
-        }
         let mut k = Vec::new();
-        encode_ordered_key(&types, &idx.order, &values, &mut k)?;
+        Self::index_key_into(table, idx, row, &mut k)?;
         Ok(k)
+    }
+
+    /// As [`Catalog::index_key`], into `out` in place of what it held.
+    pub fn index_key_into(
+        table: &RelationInfo,
+        idx: &IndexInfo,
+        row: &[Value],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        out.clear();
+        for (n, &c) in idx.columns.iter().enumerate() {
+            let i = usize::from(c) - 1;
+            let column =
+                (table.columns.get(i)).ok_or(CatalogError::Corrupt("indkey out of range"))?;
+            let value = row.get(i).ok_or(CatalogError::Corrupt("row too short"))?;
+            let order = idx.order.get(n).copied().unwrap_or_default();
+            encode_part(column.ty, order, value, out)?;
+        }
+        Ok(())
     }
 
     /// Adds the index entries for a row just inserted at `tid` into

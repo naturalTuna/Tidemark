@@ -217,16 +217,36 @@ impl Catalog {
     ) -> Result<()> {
         let mut def = s.def.clone();
         def.owned_by = Some((table, column));
+        self.redefine_sequence(txn, s, &def)
+    }
+
+    /// Changes the definition of `s`, not its state.
+    pub fn redefine_sequence(
+        &self,
+        txn: &mut Transaction,
+        s: &SequenceInfo,
+        def: &SequenceDef,
+    ) -> Result<()> {
         for (tid, _) in self.rows_of(txn, SYS_SEQUENCE_SEQRELID_INDEX, s.oid)? {
-            self.replace_row(txn, SYS_SEQUENCE, tid, &sequence_row(s.oid, &def), &s.name)?;
+            self.replace_row(txn, SYS_SEQUENCE, tid, &sequence_row(s.oid, def), &s.name)?;
         }
         txn.next_command();
         Ok(())
     }
 
-    /// Sets `s` back to its start. Unlike setval() this is transactional:
-    /// the sequence gets a new file.
+    /// Sets `s` back to its start.
     pub fn restart_sequence(&self, txn: &mut Transaction, s: &SequenceInfo) -> Result<()> {
+        self.rewrite_sequence(txn, s, State::at(s.def.start, false))
+    }
+
+    /// Gives `s` the state `state`. Unlike setval() this is transactional:
+    /// the sequence gets a new file.
+    pub fn rewrite_sequence(
+        &self,
+        txn: &mut Transaction,
+        s: &SequenceInfo,
+        state: State,
+    ) -> Result<()> {
         txn.lock_relation(RelFileId(s.oid), LockMode::AccessExclusive)?;
         txn.write_xid()?;
         let rel = RelFileId(self.engine()?.allocate_oid()?);
@@ -235,7 +255,7 @@ impl Catalog {
         })?;
         self.engine()?.create_relation(rel)?;
         txn.drop_on_abort(rel);
-        sequence::create(&self.pool, rel, State::at(s.def.start, false))?;
+        sequence::create(&self.pool, rel, state)?;
         txn.drop_on_commit(s.rel);
         txn.next_command();
         Ok(())

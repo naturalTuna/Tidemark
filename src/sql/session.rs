@@ -134,6 +134,7 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::CreateIndex { .. } => "CREATE INDEX",
             Utility::DropIndex { .. } => "DROP INDEX",
             Utility::CreateSequence { .. } => "CREATE SEQUENCE",
+            Utility::AlterSequence(_) => "ALTER SEQUENCE",
             Utility::DropSequence { .. } => "DROP SEQUENCE",
             Utility::Vacuum { .. } => "VACUUM",
             Utility::SwitchWal { .. } => "pg_switch_wal()",
@@ -605,7 +606,8 @@ impl Drop for Session {
 ///
 /// As `Parser::parse_statements`, except that `CREATE USER` is read as
 /// PostgreSQL does (`CREATE ROLE ... LOGIN`): sqlparser reads it in
-/// Snowflake's syntax under every dialect.
+/// Snowflake's syntax under every dialect. ALTER SEQUENCE is read here too,
+/// as sqlparser does not know it.
 pub fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
     let dialect = PostgreSqlDialect {};
     let mut p = Parser::new(&dialect).try_with_sql(sql)?;
@@ -631,6 +633,9 @@ pub fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
             let mut role = p.parse_create_role(ast::RoleKeyword::Role)?;
             role.login.get_or_insert(true);
             ast::Statement::CreateRole(role)
+        } else if is_kw(0, Keyword::ALTER) && is_kw(1, Keyword::SEQUENCE) {
+            let _ = p.parse_keywords(&[Keyword::ALTER, Keyword::SEQUENCE]);
+            sequence::parse_alter(&mut p)?
         } else {
             p.parse_statement()?
         };
@@ -1948,8 +1953,10 @@ impl Session {
             Utility::CreateSequence {
                 name,
                 def,
+                owned,
                 if_not_exists,
-            } => sequence::create(self, txn, name, def, *if_not_exists),
+            } => sequence::create(self, txn, name, def, owned.as_ref(), *if_not_exists),
+            Utility::AlterSequence(a) => sequence::alter(self, txn, a),
             Utility::DropSequence { names, if_exists } => {
                 sequence::drop(self, txn, names, *if_exists)
             }
@@ -3136,6 +3143,7 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
                 | Utility::CreateIndex { .. }
                 | Utility::DropIndex { .. }
                 | Utility::CreateSequence { .. }
+                | Utility::AlterSequence(_)
                 | Utility::DropSequence { .. }
                 | Utility::CreateRole { .. }
                 | Utility::AlterRole { .. }

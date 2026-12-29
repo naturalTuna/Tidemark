@@ -1,4 +1,4 @@
-//! Sequences: CREATE and DROP SEQUENCE, and what nextval(), currval(),
+//! Sequences: CREATE, ALTER and DROP SEQUENCE, and what nextval(), currval(),
 //! lastval() and setval() do.
 //!
 //! Taking a value changes the sequence's page at once, outside the
@@ -11,8 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use sqlparser::ast;
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
 
-use super::binder::{Binder, data_type, function_names, parse_expr};
+use super::binder::{Binder, data_type, function_names, ident, object_name, parse_expr};
 use super::error::{Result, SqlError, code};
 use super::expr::Expr;
 use super::session::{QueryResult, Session, check_not_view};
@@ -229,11 +232,24 @@ fn number(e: &ast::Expr) -> Result<i64> {
 }
 
 /// The definition the options of CREATE SEQUENCE or IDENTITY give; `ty`
-/// without AS (PostgreSQL's init_params).
+/// without AS.
 pub fn definition(options: &[ast::SequenceOptions], ty: SequenceType) -> Result<SequenceDef> {
+    define(options, ty, None)
+}
+
+/// The definition `options` give a new sequence of type `ty`, or make of
+/// `old` (PostgreSQL's init_params). OWNED BY is not looked at.
+fn define(
+    options: &[ast::SequenceOptions],
+    ty: SequenceType,
+    old: Option<&SequenceDef>,
+) -> Result<SequenceDef> {
     use ast::SequenceOptions as O;
     let mut ty = ty;
-    let (mut increment, mut cache, mut cycle) = (1, 1, false);
+    let (mut increment, mut cache, mut cycle) = old.map_or((1, 1, false), |d| {
+        (d.steps.increment, d.cache, d.steps.cycle)
+    });
+    // Of MINVALUE and MAXVALUE: Some(None) is NO.
     let (mut min, mut max, mut start) = (None, None, None);
     for o in options {
         match o {
@@ -250,14 +266,13 @@ pub fn definition(options: &[ast::SequenceOptions], ty: SequenceType) -> Result<
                 }
             }
             O::IncrementBy(e, _) => increment = number(e)?,
-            O::MinValue(e) => min = e.as_ref().map(number).transpose()?,
-            O::MaxValue(e) => max = e.as_ref().map(number).transpose()?,
+            O::MinValue(e) => min = Some(e.as_ref().map(number).transpose()?),
+            O::MaxValue(e) => max = Some(e.as_ref().map(number).transpose()?),
             O::StartWith(e, _) => start = Some(number(e)?),
             O::Cache(e) => cache = number(e)?,
             // The parser's flag is for NO CYCLE.
             O::Cycle(no) => cycle = !no,
-            O::OwnedBy(None) => {}
-            O::OwnedBy(Some(_)) => return Err(SqlError::unsupported("OWNED BY a column")),
+            O::OwnedBy(_) => {}
         }
     }
     if increment == 0 {
@@ -265,34 +280,52 @@ pub fn definition(options: &[ast::SequenceOptions], ty: SequenceType) -> Result<
     }
     let (low, high) = ty.range();
     let up = increment > 0;
+    // A bound at the end of the old type moves to that of the new one.
+    let old_range = old.filter(|d| d.ty != ty).map(|d| d.ty.range());
+    let max = match (max, old) {
+        (Some(Some(v)), _) => v,
+        (None, Some(d)) if old_range.is_none_or(|(_, h)| h != d.steps.max) => d.steps.max,
+        (None, Some(_)) => high,
+        _ => {
+            if up {
+                high
+            } else {
+                -1
+            }
+        }
+    };
+    let min = match (min, old) {
+        (Some(Some(v)), _) => v,
+        (None, Some(d)) if old_range.is_none_or(|(l, _)| l != d.steps.min) => d.steps.min,
+        (None, Some(_)) => low,
+        _ => {
+            if up {
+                1
+            } else {
+                low
+            }
+        }
+    };
     for (v, what) in [(max, "MAXVALUE"), (min, "MINVALUE")] {
-        if let Some(v) = v
-            && !(low..=high).contains(&v)
-        {
+        if !(low..=high).contains(&v) {
             return Err(invalid(format!(
                 "{what} ({v}) is out of range for sequence data type {}",
                 ty.name()
             )));
         }
     }
-    let max = max.unwrap_or(if up { high } else { -1 });
-    let min = min.unwrap_or(if up { 1 } else { low });
     if min >= max {
         return Err(invalid(format!(
             "MINVALUE ({min}) must be less than MAXVALUE ({max})"
         )));
     }
-    let start = start.unwrap_or(if up { min } else { max });
-    if start < min {
-        return Err(invalid(format!(
-            "START value ({start}) cannot be less than MINVALUE ({min})"
-        )));
-    }
-    if start > max {
-        return Err(invalid(format!(
-            "START value ({start}) cannot be greater than MAXVALUE ({max})"
-        )));
-    }
+    let start = match (start, old) {
+        (Some(v), _) => v,
+        (None, Some(d)) => d.start,
+        (None, None) if up => min,
+        (None, None) => max,
+    };
+    within("START", start, min, max)?;
     if cache <= 0 {
         return Err(invalid(format!(
             "CACHE ({cache}) must be greater than zero"
@@ -308,8 +341,321 @@ pub fn definition(options: &[ast::SequenceOptions], ty: SequenceType) -> Result<
             cycle,
         },
         cache,
-        owned_by: None,
+        owned_by: old.and_then(|d| d.owned_by),
     })
+}
+
+fn within(what: &str, v: i64, min: i64, max: i64) -> Result<()> {
+    if v < min {
+        return Err(invalid(format!(
+            "{what} value ({v}) cannot be less than MINVALUE ({min})"
+        )));
+    }
+    if v > max {
+        return Err(invalid(format!(
+            "{what} value ({v}) cannot be greater than MAXVALUE ({max})"
+        )));
+    }
+    Ok(())
+}
+
+/// What OWNED BY names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    None,
+    Column { table: String, column: String },
+}
+
+/// The OWNED BY among `options`.
+pub fn owner(options: &[ast::SequenceOptions]) -> Result<Option<Owner>> {
+    let name = options.iter().find_map(|o| match o {
+        ast::SequenceOptions::OwnedBy(n) => Some(n),
+        _ => None,
+    });
+    let name = match name {
+        None => return Ok(None),
+        Some(None) => return Ok(Some(Owner::None)),
+        Some(Some(n)) => n,
+    };
+    match name.0.as_slice() {
+        [table @ .., ast::ObjectNamePart::Identifier(c)] if !table.is_empty() => {
+            Ok(Some(Owner::Column {
+                table: object_name(&ast::ObjectName(table.to_vec()))?,
+                column: ident(c),
+            }))
+        }
+        _ => Err(SqlError::new(code::SYNTAX_ERROR, "invalid OWNED BY option")),
+    }
+}
+
+/// ALTER SEQUENCE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alter {
+    pub name: String,
+    pub if_exists: bool,
+    options: Vec<ast::SequenceOptions>,
+    owner: Option<Owner>,
+    /// RESTART, with a value or back to the start.
+    restart: Option<Option<i64>>,
+}
+
+/// Parses ALTER SEQUENCE, which sqlparser does not know. The parser stands
+/// after the two words.
+///
+/// The statement travels as an ALTER EXTERNAL TABLE, which PostgreSQL's
+/// dialect never gives: one operation holds the options, and a second,
+/// with RESTART, sets or drops a default ([`altered`] reads it back).
+pub fn parse_alter(p: &mut Parser<'_>) -> Result<ast::Statement> {
+    use ast::SequenceOptions as O;
+    let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let name = p.parse_object_name(false)?;
+    for (word, what) in [
+        (Keyword::RENAME, "ALTER SEQUENCE ... RENAME"),
+        (Keyword::OWNER, "ALTER SEQUENCE ... OWNER TO"),
+        (Keyword::SET, "ALTER SEQUENCE ... SET"),
+    ] {
+        if p.parse_keyword(word) {
+            return Err(SqlError::unsupported(what));
+        }
+    }
+    let mut options: Vec<O> = Vec::new();
+    let mut restart = None;
+    loop {
+        let option = if p.parse_keyword(Keyword::RESTART) {
+            let with = p.parse_keyword(Keyword::WITH);
+            let op = if with || starts_number(p) {
+                ast::AlterColumnOperation::SetDefault {
+                    value: signed_number(p)?,
+                }
+            } else {
+                ast::AlterColumnOperation::DropDefault
+            };
+            if restart.replace(op).is_some() {
+                return Err(redundant());
+            }
+            continue;
+        } else if p.parse_keyword(Keyword::INCREMENT) {
+            let by = p.parse_keyword(Keyword::BY);
+            O::IncrementBy(signed_number(p)?, by)
+        } else if p.parse_keyword(Keyword::MINVALUE) {
+            O::MinValue(Some(signed_number(p)?))
+        } else if p.parse_keywords(&[Keyword::NO, Keyword::MINVALUE]) {
+            O::MinValue(None)
+        } else if p.parse_keyword(Keyword::MAXVALUE) {
+            O::MaxValue(Some(signed_number(p)?))
+        } else if p.parse_keywords(&[Keyword::NO, Keyword::MAXVALUE]) {
+            O::MaxValue(None)
+        } else if p.parse_keyword(Keyword::START) {
+            let with = p.parse_keyword(Keyword::WITH);
+            O::StartWith(signed_number(p)?, with)
+        } else if p.parse_keyword(Keyword::CACHE) {
+            O::Cache(signed_number(p)?)
+        } else if p.parse_keywords(&[Keyword::NO, Keyword::CYCLE]) {
+            O::Cycle(true)
+        } else if p.parse_keyword(Keyword::CYCLE) {
+            O::Cycle(false)
+        } else if p.parse_keyword(Keyword::AS) {
+            O::DataType(p.parse_data_type()?)
+        } else if p.parse_keywords(&[Keyword::OWNED, Keyword::BY]) {
+            let owner = p.parse_object_name(false)?;
+            let none = matches!(owner.0.as_slice(), [ast::ObjectNamePart::Identifier(i)]
+                if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("none"));
+            O::OwnedBy((!none).then_some(owner))
+        } else {
+            break;
+        };
+        if options
+            .iter()
+            .any(|o| std::mem::discriminant(o) == std::mem::discriminant(&option))
+        {
+            return Err(redundant());
+        }
+        options.push(option);
+    }
+    if options.is_empty() && restart.is_none() {
+        p.expected_ref::<()>("a sequence option", p.peek_token_ref())?;
+    }
+    let operation = |op| ast::AlterTableOperation::AlterColumn {
+        column_name: ast::Ident::new("sequence"),
+        op,
+    };
+    let given = ast::AlterColumnOperation::AddGenerated {
+        generated_as: None,
+        sequence_options: Some(options),
+    };
+    Ok(ast::Statement::AlterTable(ast::AlterTable {
+        name,
+        if_exists,
+        only: false,
+        operations: std::iter::once(given)
+            .chain(restart)
+            .map(operation)
+            .collect(),
+        location: None,
+        on_cluster: None,
+        table_type: Some(ast::AlterTableType::External),
+        end_token: ast::helpers::attached_token::AttachedToken::empty(),
+    }))
+}
+
+fn redundant() -> SqlError {
+    SqlError::new(code::SYNTAX_ERROR, "conflicting or redundant options")
+}
+
+fn starts_number(p: &Parser<'_>) -> bool {
+    matches!(
+        p.peek_token_ref().token,
+        Token::Number(..) | Token::Minus | Token::Plus
+    )
+}
+
+fn signed_number(p: &mut Parser<'_>) -> Result<ast::Expr> {
+    if !starts_number(p) {
+        p.expected_ref::<()>("a number", p.peek_token_ref())?;
+    }
+    let minus = p.consume_token(&Token::Minus);
+    if !minus {
+        let _ = p.consume_token(&Token::Plus);
+    }
+    let n = ast::Expr::Value(p.parse_number_value()?);
+    Ok(if minus {
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr: Box::new(n),
+        }
+    } else {
+        n
+    })
+}
+
+/// The ALTER SEQUENCE that [`parse_alter`] made `s` from, if it did.
+pub fn altered(s: &ast::AlterTable) -> Result<Option<Alter>> {
+    use ast::AlterColumnOperation as C;
+    if s.table_type != Some(ast::AlterTableType::External) {
+        return Ok(None);
+    }
+    let mut a = Alter {
+        name: object_name(&s.name)?,
+        if_exists: s.if_exists,
+        options: Vec::new(),
+        owner: None,
+        restart: None,
+    };
+    for o in &s.operations {
+        match o {
+            ast::AlterTableOperation::AlterColumn { op, .. } => match op {
+                C::AddGenerated {
+                    sequence_options: Some(o),
+                    ..
+                } => {
+                    a.owner = owner(o)?;
+                    a.options.clone_from(o);
+                }
+                C::SetDefault { value } => a.restart = Some(Some(number(value)?)),
+                C::DropDefault => a.restart = Some(None),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(a))
+}
+
+/// Runs ALTER SEQUENCE. It is transactional: a changed sequence gets a new
+/// file, and those who would take a value wait.
+pub fn alter(s: &Session, txn: &mut Transaction, a: &Alter) -> Result<QueryResult> {
+    let cat = s.catalog();
+    let done = QueryResult::tag("ALTER SEQUENCE");
+    let Some(r) = cat.lookup_relation(txn, &a.name)? else {
+        if a.if_exists {
+            return Ok(done.with_notice(format!(
+                "NOTICE: relation \"{}\" does not exist, skipping",
+                a.name
+            )));
+        }
+        return Err(SqlError::new(
+            code::UNDEFINED_TABLE,
+            format!("relation \"{}\" does not exist", a.name),
+        ));
+    };
+    let what = format!("sequence {}", a.name);
+    if r.kind == RelKind::Sequence {
+        access::Actor::new(cat, txn, s.user())?.require_owner(&r, &what)?;
+    }
+    let r = Binder::new(cat, txn).open_relation(
+        &a.name,
+        RelKind::Sequence,
+        LockMode::AccessExclusive,
+    )?;
+    access::Actor::new(cat, txn, s.user())?.require_owner(&r, &what)?;
+    let info = cat.sequence(txn, &r)?;
+    let mut def = define(&a.options, info.def.ty, Some(&info.def))?;
+    let state =
+        sequence::read(cat.pool(), info.rel).map_err(|e| failed(e, SeqFunc::Nextval, &a.name))?;
+    let state = match a.restart {
+        Some(v) => State::at(v.unwrap_or(def.start), false),
+        None => State::at(state.last_value, state.is_called),
+    };
+    within("RESTART", state.last_value, def.steps.min, def.steps.max)?;
+    if let Some(o) = &a.owner {
+        def.owned_by = owner_column(cat, txn, &info, o)?;
+    }
+    cat.redefine_sequence(txn, &info, &def)?;
+    let only_owner = |o: &ast::SequenceOptions| matches!(o, ast::SequenceOptions::OwnedBy(_));
+    if a.restart.is_some() || !a.options.iter().all(only_owner) {
+        cat.rewrite_sequence(txn, &info, state)?;
+    }
+    Ok(done)
+}
+
+/// The column OWNED BY names for the sequence `s` (PostgreSQL's
+/// process_owned_by).
+fn owner_column(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    s: &SequenceInfo,
+    to: &Owner,
+) -> Result<Option<(u32, u16)>> {
+    if let Some((t, c)) = s.def.owned_by
+        && let Some(t) = cat.lookup_oid(txn, t)?
+        && let Some(c) = t.columns.get(usize::from(c).wrapping_sub(1))
+        && c.identity.is_some()
+    {
+        return Err(SqlError::new(
+            code::FEATURE_NOT_SUPPORTED,
+            "cannot change ownership of identity sequence",
+        ));
+    }
+    let Owner::Column { table, column } = to else {
+        return Ok(None);
+    };
+    if cat
+        .lookup_relation(txn, table)?
+        .is_some_and(|t| t.kind != RelKind::Table || t.oid < FIRST_OID)
+    {
+        return Err(SqlError::new(
+            code::WRONG_OBJECT_TYPE,
+            format!("sequence cannot be owned by relation \"{table}\""),
+        ));
+    }
+    let t = Binder::new(cat, txn).open_relation(table, RelKind::Table, LockMode::AccessShare)?;
+    if t.owner != s.owner {
+        return Err(SqlError::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "sequence must have same owner as table it is linked to",
+        ));
+    }
+    let i = t
+        .columns
+        .iter()
+        .position(|c| c.name == *column)
+        .ok_or_else(|| {
+            SqlError::new(
+                code::UNDEFINED_COLUMN,
+                format!("column \"{column}\" of relation \"{table}\" does not exist"),
+            )
+        })?;
+    Ok(Some((t.oid, i as u16 + 1)))
 }
 
 /// Runs CREATE SEQUENCE.
@@ -318,6 +664,7 @@ pub fn create(
     txn: &mut Transaction,
     name: &str,
     def: &SequenceDef,
+    owned: Option<&Owner>,
     if_not_exists: bool,
 ) -> Result<QueryResult> {
     let cat = s.catalog();
@@ -329,7 +676,12 @@ pub fn create(
     }
     check_not_view(name)?;
     let owner = access::user_oid(cat, txn, s.user())?;
-    cat.create_sequence(txn, name, def, owner)?;
+    let made = cat.create_sequence(txn, name, def, owner)?;
+    if let Some(o) = owned
+        && let Some((table, column)) = owner_column(cat, txn, &made, o)?
+    {
+        cat.own_sequence(txn, &made, table, column)?;
+    }
     Ok(done)
 }
 

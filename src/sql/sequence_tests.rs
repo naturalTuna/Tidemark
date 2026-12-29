@@ -723,3 +723,193 @@ fn a_reader_sees_a_sequence_but_takes_no_values() {
         code::UNDEFINED_TABLE
     );
 }
+
+#[test]
+fn alter_sequence_answers_as_postgres() {
+    check(
+        "create table t (id int primary key, n int, i int generated always as identity); create table o (a serial, b int); \
+         create sequence s; create sequence d increment -1; create sequence m maxvalue 5 cycle;",
+        &[
+            ("select nextval('s'), nextval('s')", "1|2"),
+            ("alter sequence s increment by 10", ""),
+            ("select nextval('s'), nextval('s')", "12|22"),
+            ("alter sequence s restart", ""),
+            ("select nextval('s')", "1"),
+            ("alter sequence s restart with 100 increment 5", ""),
+            ("select nextval('s'), nextval('s')", "100|105"),
+            ("alter sequence s start with 7", ""),
+            ("select nextval('s')", "110"),
+            ("alter sequence s restart", ""),
+            ("select nextval('s')", "7"),
+            ("alter sequence s maxvalue 20", ""),
+            (
+                "alter sequence s maxvalue 5",
+                "!22023: START value (7) cannot be greater than MAXVALUE (5)",
+            ),
+            (
+                "alter sequence s minvalue 8",
+                "!22023: START value (7) cannot be less than MINVALUE (8)",
+            ),
+            (
+                "alter sequence s restart 21",
+                "!22023: RESTART value (21) cannot be greater than MAXVALUE (20)",
+            ),
+            (
+                "alter sequence s restart 0",
+                "!22023: RESTART value (0) cannot be less than MINVALUE (1)",
+            ),
+            ("alter sequence s no maxvalue", ""),
+            ("alter sequence s as smallint", ""),
+            (
+                "alter sequence s maxvalue 40000",
+                "!22023: MAXVALUE (40000) is out of range for sequence data type smallint",
+            ),
+            ("alter sequence s as integer", ""),
+            ("alter sequence s maxvalue 40000", ""),
+            (
+                "alter sequence s as smallint",
+                "!22023: MAXVALUE (40000) is out of range for sequence data type smallint",
+            ),
+            (
+                "alter sequence s as text",
+                "!22023: sequence type must be smallint, integer, or bigint",
+            ),
+            (
+                "alter sequence s increment 0",
+                "!22023: INCREMENT must not be zero",
+            ),
+            (
+                "alter sequence s cache 0",
+                "!22023: CACHE (0) must be greater than zero",
+            ),
+            ("alter sequence s cache 5", ""),
+            ("alter sequence s cycle", ""),
+            ("alter sequence s no cycle", ""),
+            (
+                "alter sequence s increment 1 increment 2",
+                "!42601: conflicting or redundant options",
+            ),
+            (
+                "alter sequence s restart restart",
+                "!42601: conflicting or redundant options",
+            ),
+            (
+                "alter sequence nope restart",
+                "!42P01: relation \"nope\" does not exist",
+            ),
+            ("alter sequence if exists nope restart", ""),
+            ("alter sequence s owned by t.n", ""),
+            ("drop sequence s", ""),
+            ("create sequence s owned by t.n", ""),
+            ("alter sequence s owned by none", ""),
+            (
+                "alter sequence s owned by t.nope",
+                "!42703: column \"nope\" of relation \"t\" does not exist",
+            ),
+            (
+                "alter sequence s owned by nope.n",
+                "!42P01: relation \"nope\" does not exist",
+            ),
+            (
+                "alter sequence s owned by n",
+                "!42601: invalid OWNED BY option",
+            ),
+            (
+                "alter sequence s owned by t_pkey.id",
+                "!42809: sequence cannot be owned by relation \"t_pkey\"",
+            ),
+            (
+                "alter sequence s owned by s.n",
+                "!42809: sequence cannot be owned by relation \"s\"",
+            ),
+            (
+                "create sequence s2 owned by t.nope",
+                "!42703: column \"nope\" of relation \"t\" does not exist",
+            ),
+            ("create sequence s2 owned by t.n", ""),
+            ("select nextval('s2')", "1"),
+            ("alter table t drop column n", ""),
+            (
+                "select nextval('s2')",
+                "!42P01: relation \"s2\" does not exist",
+            ),
+            ("create sequence s3 owned by t.id", ""),
+            ("drop table t", ""),
+            (
+                "select nextval('s3')",
+                "!42P01: relation \"s3\" does not exist",
+            ),
+            ("alter sequence o_a_seq owned by none", ""),
+            ("drop table o", ""),
+            ("select nextval('o_a_seq')", "1"),
+            ("alter sequence o_a_seq restart with 50", ""),
+            ("select nextval('o_a_seq')", "50"),
+            (
+                "create table i (x int generated always as identity, y int)",
+                "",
+            ),
+            (
+                "alter sequence i_x_seq owned by none",
+                "!0A000: cannot change ownership of identity sequence",
+            ),
+            (
+                "alter sequence i_x_seq owned by i.y",
+                "!0A000: cannot change ownership of identity sequence",
+            ),
+            ("alter sequence i_x_seq restart with 30", ""),
+            ("insert into i (y) values (1) returning x", "30"),
+            ("select nextval('d'), nextval('d')", "-1|-2"),
+            ("alter sequence d increment 1", ""),
+            (
+                "alter sequence d increment 1 restart no maxvalue no minvalue",
+                "!22023: START value (-1) cannot be less than MINVALUE (1)",
+            ),
+            ("alter sequence d as smallint", ""),
+            ("select nextval('m'), nextval('m')", "1|2"),
+            ("alter sequence m no maxvalue no cycle", ""),
+            ("select nextval('m')", "3"),
+        ],
+    );
+}
+
+#[test]
+fn alter_sequence_is_transactional_and_the_owners() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE SEQUENCE m");
+    ok(&mut s, "CREATE TABLE t (a INT)");
+    assert_eq!(q(&mut s, "SELECT nextval('m')"), [["1"]]);
+    ok(&mut s, "BEGIN");
+    ok(&mut s, "ALTER SEQUENCE m RESTART WITH 1000 INCREMENT 5");
+    assert_eq!(q(&mut s, "SELECT nextval('m')"), [["1000"]]);
+    assert_eq!(q(&mut s, "SELECT nextval('m')"), [["1005"]]);
+    ok(&mut s, "ROLLBACK");
+    assert_eq!(q(&mut s, "SELECT nextval('m')"), [["2"]]);
+    let e = s.execute("ALTER SEQUENCE t RESTART").unwrap_err();
+    assert_eq!(e.code, code::WRONG_OBJECT_TYPE);
+    for sql in ["ALTER SEQUENCE m", "ALTER SEQUENCE m RESTART x"] {
+        assert_eq!(
+            s.execute(sql).unwrap_err().code,
+            code::SYNTAX_ERROR,
+            "{sql}"
+        );
+    }
+    let e = s.execute("ALTER SEQUENCE m RENAME TO n").unwrap_err();
+    assert_eq!(e.code, code::FEATURE_NOT_SUPPORTED);
+    let r = s.execute("ALTER SEQUENCE IF EXISTS nope RESTART").unwrap();
+    assert_eq!(
+        r[0].notices,
+        ["NOTICE: relation \"nope\" does not exist, skipping"]
+    );
+    ok(&mut s, "CREATE USER u");
+    let mut u = db.session();
+    u.set_identity("u", "db");
+    let e = u.execute("ALTER SEQUENCE m RESTART").unwrap_err();
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        (code::INSUFFICIENT_PRIVILEGE, "must be owner of sequence m")
+    );
+    ok(&mut u, "CREATE SEQUENCE own");
+    let e = u.execute("ALTER SEQUENCE own OWNED BY t.a").unwrap_err();
+    assert_eq!(e.code, code::OBJECT_NOT_IN_PREREQUISITE_STATE);
+}

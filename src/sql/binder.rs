@@ -218,9 +218,11 @@ pub enum Utility {
         names: Vec<String>,
         if_exists: bool,
     },
+    AlterSequence(Box<super::sequence::Alter>),
     CreateSequence {
         name: String,
         def: SequenceDef,
+        owned: Option<super::sequence::Owner>,
         if_not_exists: bool,
     },
     DropSequence {
@@ -1030,6 +1032,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
         } => Utility::CreateSequence {
             name: object_name(name)?,
             def: super::sequence::definition(sequence_options, SequenceType::BigInt)?,
+            owned: super::sequence::owner(sequence_options)?,
             if_not_exists: *if_not_exists,
         },
         S::Truncate(t) => {
@@ -1133,6 +1136,10 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
         S::CreateRole(r) => create_role(r)?,
         S::Grant(g) => Utility::Grant(GrantStmt::grant(g)?),
         S::Revoke(r) => Utility::Grant(GrantStmt::revoke(r)?),
+        S::AlterTable(a) if a.table_type.is_some() => match super::sequence::altered(a)? {
+            Some(a) => Utility::AlterSequence(Box::new(a)),
+            None => return Err(SqlError::unsupported(format!("statement {stmt}"))),
+        },
         S::AlterTable(ast::AlterTable {
             name,
             if_exists,

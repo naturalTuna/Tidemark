@@ -156,6 +156,7 @@ fn privilege(a: &ast::Action) -> Result<Privileges> {
         A::Update { columns } => (Privileges::UPDATE, columns),
         A::References { columns } => (Privileges::REFERENCES, columns),
         A::Delete => return Ok(Privileges::DELETE),
+        A::Truncate => return Ok(Privileges::TRUNCATE),
         A::Usage => return Ok(Privileges::USAGE),
         other => return Err(SqlError::unsupported(format!("privilege {other}"))),
     };
@@ -383,6 +384,26 @@ pub fn lock_owned(
     let t = Binder::new(cat, txn).open_table(name, mode)?;
     user_table(&t)?;
     Actor::new(cat, txn, user)?.require_owner(&t, what)?;
+    Ok(t)
+}
+
+/// Locks table `name` for TRUNCATE, which its owner and those granted it may
+/// do; checked twice like [`lock_owned`].
+pub fn lock_to_truncate(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    user: &str,
+    name: &str,
+) -> Result<Arc<RelationInfo>> {
+    if let Some(t) = cat.lookup_relation(txn, name)?
+        && t.kind == RelKind::Table
+    {
+        user_table(&t)?;
+        Actor::new(cat, txn, user)?.require(cat, txn, &t, Privileges::TRUNCATE)?;
+    }
+    let t = Binder::new(cat, txn).open_table(name, LockMode::AccessExclusive)?;
+    user_table(&t)?;
+    Actor::new(cat, txn, user)?.require(cat, txn, &t, Privileges::TRUNCATE)?;
     Ok(t)
 }
 

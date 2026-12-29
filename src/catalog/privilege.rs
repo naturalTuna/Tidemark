@@ -17,11 +17,12 @@ pub struct Privileges(u8);
 
 /// Each privilege with its letter in sys_privilege (PostgreSQL's ACL
 /// letters) and its SQL name.
-const ALL: [(Privileges, char, &str); 6] = [
+const ALL: [(Privileges, char, &str); 7] = [
     (Privileges::SELECT, 'r', "SELECT"),
     (Privileges::INSERT, 'a', "INSERT"),
     (Privileges::UPDATE, 'w', "UPDATE"),
     (Privileges::DELETE, 'd', "DELETE"),
+    (Privileges::TRUNCATE, 'D', "TRUNCATE"),
     (Privileges::REFERENCES, 'x', "REFERENCES"),
     (Privileges::USAGE, 'U', "USAGE"),
 ];
@@ -35,8 +36,9 @@ impl Privileges {
     pub const REFERENCES: Self = Self(1 << 4);
     /// Sequences only.
     pub const USAGE: Self = Self(1 << 5);
+    pub const TRUNCATE: Self = Self(1 << 6);
     /// What a table has.
-    pub const ALL: Self = Self(0b1_1111);
+    pub const ALL: Self = Self(0b101_1111);
     /// What a sequence has.
     pub const SEQUENCE: Self = Self(1 | 1 << 2 | 1 << 5);
 
@@ -102,7 +104,7 @@ mod tests {
         let p = Privileges::SELECT.union(Privileges::DELETE);
         assert_eq!(p.letters(), "rd");
         assert_eq!(Privileges::from_letters("rd").unwrap(), p);
-        assert_eq!(Privileges::from_letters("rawdx").unwrap(), Privileges::ALL);
+        assert_eq!(Privileges::from_letters("rawdDx").unwrap(), Privileges::ALL);
         assert!(Privileges::from_letters("q").is_err());
     }
 
@@ -113,7 +115,7 @@ mod tests {
         assert!(!p.contains(Privileges::SELECT.union(Privileges::UPDATE)));
         assert_eq!(
             p.names().collect::<Vec<_>>(),
-            ["SELECT", "INSERT", "DELETE", "REFERENCES"]
+            ["SELECT", "INSERT", "DELETE", "TRUNCATE", "REFERENCES"]
         );
     }
 }

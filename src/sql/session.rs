@@ -3031,14 +3031,7 @@ impl Session {
                 result =
                     result.with_notice(format!("NOTICE: truncate cascades to table \"{name}\""));
             }
-            let t = access::lock_owned(
-                cat,
-                txn,
-                &self.user,
-                &name,
-                &format!("table {name}"),
-                LockMode::AccessExclusive,
-            )?;
+            let t = access::lock_to_truncate(cat, txn, &self.user, &name)?;
             for c in cat.referencing(txn, t.oid)? {
                 let Some(child) = cat.lookup_oid(txn, c.table)? else {
                     continue;
@@ -3060,6 +3053,11 @@ impl Session {
             cat.truncate_table(txn, t)?;
             if restart {
                 for s in cat.owned_sequences(txn, t.oid)? {
+                    // The privilege is for the table, not for this.
+                    if let Some(r) = cat.lookup_oid(txn, s.oid)? {
+                        let what = format!("sequence {}", s.name);
+                        Actor::new(cat, txn, &self.user)?.require_owner(&r, &what)?;
+                    }
                     cat.restart_sequence(txn, &s)?;
                 }
             }

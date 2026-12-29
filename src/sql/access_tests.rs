@@ -40,8 +40,8 @@ fn grant_and_revoke_change_sys_privilege() {
         grants(&mut s),
         rows(&[
             &["t", "f", "ra"],
-            &["t", "t", "rawdx"],
-            &["u", "t", "rawdx"]
+            &["t", "t", "rawdDx"],
+            &["u", "t", "rawdDx"]
         ])
     );
     assert_eq!(
@@ -89,7 +89,7 @@ fn grant_and_revoke_change_sys_privilege() {
             "REVOKE GRANT OPTION FOR SELECT ON t FROM alice",
             code::FEATURE_NOT_SUPPORTED,
         ),
-        ("GRANT TRUNCATE ON t TO alice", code::FEATURE_NOT_SUPPORTED),
+        ("GRANT TRUNCATE (a) ON t TO alice", code::SYNTAX_ERROR),
         ("GRANT alice TO tidemark", code::FEATURE_NOT_SUPPORTED),
     ] {
         assert_eq!(fails(&mut s, sql).code, want, "{sql}");
@@ -353,5 +353,50 @@ fn views_show_owners_and_grants() {
             &["t", "tidemark"],
             &["u", "tidemark"],
         ])
+    );
+}
+
+#[test]
+fn truncate_takes_its_own_privilege() {
+    let db = db();
+    let mut root = db.session();
+    ok(
+        &mut root,
+        "CREATE USER alice; CREATE TABLE p (id serial PRIMARY KEY); \
+         CREATE TABLE c (id int REFERENCES p); INSERT INTO p VALUES (DEFAULT); \
+         INSERT INTO c VALUES (1); GRANT DELETE ON p, c TO alice",
+    );
+    let mut s = as_user(&db, "alice");
+    assert_eq!(
+        denied(&mut s, "TRUNCATE c"),
+        "permission denied for table c"
+    );
+    ok(&mut root, "GRANT TRUNCATE ON c TO alice");
+    ok(&mut s, "TRUNCATE c");
+    assert_eq!(
+        denied(&mut s, "TRUNCATE p CASCADE"),
+        "permission denied for table p"
+    );
+    ok(
+        &mut root,
+        "REVOKE TRUNCATE ON c FROM alice; GRANT TRUNCATE ON p TO alice",
+    );
+    assert_eq!(
+        denied(&mut s, "TRUNCATE p CASCADE"),
+        "permission denied for table c"
+    );
+    ok(&mut root, "GRANT ALL ON c TO alice");
+    assert_eq!(
+        denied(&mut s, "TRUNCATE p RESTART IDENTITY CASCADE"),
+        "must be owner of sequence p_id_seq"
+    );
+    ok(&mut s, "TRUNCATE p CASCADE");
+    assert_eq!(q(&mut root, "SELECT count(*) FROM p"), rows(&[&["0"]]));
+    assert_eq!(
+        q(
+            &mut root,
+            "SELECT privilege FROM tm_privileges WHERE table_name = 'p' ORDER BY 1"
+        ),
+        rows(&[&["DELETE"], &["TRUNCATE"]])
     );
 }

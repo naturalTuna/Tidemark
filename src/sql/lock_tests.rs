@@ -273,7 +273,7 @@ fn truncate_swaps_files() {
     a.execute("VACUUM p").unwrap();
     assert_eq!(answer(&mut a, "SELECT * FROM p WHERE id = 3"), "3|3");
 
-    a.execute("CREATE ROLE w LOGIN; GRANT ALL ON p TO w")
+    a.execute("CREATE ROLE w LOGIN; GRANT SELECT, DELETE ON p TO w")
         .unwrap();
     b.set_identity("w", "tidemark");
     assert!(answer(&mut b, "TRUNCATE p").starts_with("!42501"));

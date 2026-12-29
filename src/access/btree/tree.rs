@@ -39,7 +39,7 @@ use super::page::{
 };
 use super::{BTreeError, Result};
 use crate::access::tuple::Tid;
-use crate::buffer::{BufferPool, BufferTag, PageMut, PinGuard};
+use crate::buffer::{BufferPool, BufferTag, PageMut, PinGuard, ReadAhead};
 use crate::storage::backend::RelFileId;
 use crate::storage::page::BlockNumber;
 use crate::txn::Xid;
@@ -428,6 +428,7 @@ impl BTree {
     /// can move to a block already passed.
     pub fn bulk_delete(&self, dead: &dyn Fn(Tid) -> bool) -> Result<usize> {
         let mut removed = 0;
+        let mut ahead = ReadAhead::default();
         let mut blk = META_BLOCK + 1;
         loop {
             let n = self.pool.nblocks(self.rel)?;
@@ -435,6 +436,7 @@ impl BTree {
                 return Ok(removed);
             }
             while blk < n {
+                ahead.before(&self.pool, self.rel, blk, n);
                 removed += self.bulk_delete_page(blk, dead)?;
                 blk += 1;
             }
@@ -488,7 +490,9 @@ impl BTree {
     pub fn delete_empty_pages(&self) -> Result<usize> {
         let mut deleted = 0;
         let n = self.pool.nblocks(self.rel)?;
+        let mut ahead = ReadAhead::default();
         for blk in META_BLOCK + 1..n {
+            ahead.before(&self.pool, self.rel, blk, n);
             let state = {
                 let pin = self.fetch(blk)?;
                 let page = pin.read();

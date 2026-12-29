@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::access::btree::{BTree, BTreeError};
 use crate::access::heap::{HeapError, HeapFile};
 use crate::access::tuple::Tid;
+use crate::buffer::ReadAhead;
 use crate::lock::LockMode;
 use crate::storage::page::BlockNumber;
 use crate::storage::slotted::SlotId;
@@ -80,11 +81,13 @@ pub fn vacuum(heap: &HeapFile, indexes: &[&BTree], txn: &mut Transaction) -> Res
     };
 
     let mut dead: BTreeMap<BlockNumber, Vec<SlotId>> = BTreeMap::new();
+    let mut ahead = ReadAhead::default();
     for blk in 0..stats.heap_pages {
         // Stopping here or before the index pass leaves only pruned pages
         // behind; the next vacuum picks up the dead line pointers. Once
         // index entries go, the pass runs to the end.
         txn.check_interrupt()?;
+        heap.read_ahead(&mut ahead, blk, stats.heap_pages);
         let p = heap.prune_page(BlockNumber(blk), horizon, tm)?;
         stats.live_tuples += p.live;
         stats.recently_dead_tuples += p.recently_dead;

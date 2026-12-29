@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::tuple::infomask;
 use super::tuple::{self, MAX_TUPLE_SIZE, Tid, TupleError, TupleHeader};
 use super::visibility::{Me, satisfies_mvcc};
-use crate::buffer::{BufferError, BufferPool, BufferTag, PageMut};
+use crate::buffer::{BufferError, BufferPool, BufferTag, PageMut, ReadAhead};
 use crate::storage::StorageError;
 use crate::storage::backend::RelFileId;
 use crate::storage::page::{self, BlockNumber, PageKind, is_new_page, page_flags};
@@ -907,6 +907,12 @@ impl HeapFile {
         Ok(self.pool.nblocks(self.rel)?)
     }
 
+    /// To be called by a pass over the blocks below `end`, in ascending
+    /// order, before it looks at `blk` (see [`ReadAhead`]).
+    pub fn read_ahead(&self, ahead: &mut ReadAhead, blk: u32, end: u32) {
+        ahead.before(&self.pool, self.rel, blk, end);
+    }
+
     /// Prunes block `blk`: tuples dead to everyone (by `horizon`) become
     /// DEAD line pointers and the page is compacted; slot numbers stay, so
     /// index entries still point at the dead slots until index vacuum.
@@ -1141,6 +1147,7 @@ impl HeapFile {
             tm,
             nblocks: self.pool.nblocks(self.rel)?,
             next_blk: 0,
+            ahead: ReadAhead::default(),
             buffered: Vec::new().into_iter(),
         })
     }
@@ -1247,6 +1254,7 @@ impl HeapFile {
             heap: self,
             nblocks: self.pool.nblocks(self.rel)?,
             next_blk: 0,
+            ahead: ReadAhead::default(),
             buffered: Vec::new().into_iter(),
         })
     }
@@ -1707,6 +1715,7 @@ pub struct HeapScan<'a> {
     heap: &'a HeapFile,
     nblocks: u32,
     next_blk: u32,
+    ahead: ReadAhead,
     buffered: std::vec::IntoIter<(Tid, Vec<u8>)>,
 }
 
@@ -1722,6 +1731,8 @@ impl Iterator for HeapScan<'_> {
                 return None;
             }
             let blk = BlockNumber(self.next_blk);
+            self.heap
+                .read_ahead(&mut self.ahead, self.next_blk, self.nblocks);
             self.next_blk += 1;
             match self.heap.read_page(blk) {
                 Ok(tuples) => self.buffered = tuples.into_iter(),
@@ -1742,6 +1753,7 @@ pub struct HeapMvccScan<'a> {
     tm: &'a dyn TransactionManager,
     nblocks: u32,
     next_blk: u32,
+    ahead: ReadAhead,
     buffered: std::vec::IntoIter<(Tid, Vec<u8>)>,
 }
 
@@ -1757,6 +1769,8 @@ impl Iterator for HeapMvccScan<'_> {
                 return None;
             }
             let blk = BlockNumber(self.next_blk);
+            self.heap
+                .read_ahead(&mut self.ahead, self.next_blk, self.nblocks);
             self.next_blk += 1;
             match self.heap.read_page_mvcc(blk, &self.snap, &self.me, self.tm) {
                 Ok(tuples) => self.buffered = tuples.into_iter(),

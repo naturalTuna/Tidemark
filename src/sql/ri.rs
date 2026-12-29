@@ -24,7 +24,7 @@ use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{Tid, TupleHeader, deform_tuple, infomask};
 use crate::access::visibility::{Me, satisfies_mvcc};
-use crate::buffer::BufferPool;
+use crate::buffer::{BufferPool, ReadAhead};
 use crate::catalog::{Catalog, FkAction, IndexInfo, RelationInfo};
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
@@ -446,7 +446,10 @@ pub fn referencing_rows(
                     }
                 }
                 None => {
-                    for blk in 0..heap.nblocks()? {
+                    let end = heap.nblocks()?;
+                    let mut ahead = ReadAhead::default();
+                    for blk in 0..end {
+                        heap.read_ahead(&mut ahead, blk, end);
                         heap.visit_page(BlockNumber(blk), &mut look)?;
                     }
                 }

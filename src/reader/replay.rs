@@ -28,7 +28,7 @@ use std::time::Duration;
 use super::index::WalIndex;
 use super::redo_for_page;
 use crate::access::RedoError;
-use crate::buffer::{BufferError, BufferPool, BufferTag, PageSource};
+use crate::buffer::{BufferError, BufferPool, BufferTag, PageSource, run_pages};
 use crate::storage::StorageError;
 use crate::storage::backend::StorageBackend;
 use crate::storage::disk::DiskManager;
@@ -170,7 +170,34 @@ impl PageSource for LazyReplay {
     }
 
     fn load(&self, tag: BufferTag, page: &mut [u8]) -> crate::buffer::Result<()> {
-        self.build(tag, page)?;
+        self.load_from(tag, page, None)
+    }
+
+    fn load_run(&self, first: BufferTag, buf: &mut [u8]) -> Vec<bool> {
+        // Read before the disk, as for a single page.
+        let floor = self.index.floor();
+        let read = self.disk.read_unverified(first.rel, first.blk, buf).is_ok();
+        run_pages(first, buf)
+            .map(|(tag, page)| {
+                // A page that does not verify may be one the writer was
+                // writing: it is read again on its own.
+                let good = read && DiskManager::verify(tag.blk, page).is_ok();
+                self.load_from(tag, page, good.then_some(floor)).is_ok()
+            })
+            .collect()
+    }
+}
+
+impl LazyReplay {
+    /// Builds the page `tag`. If it was read into `page` already, `read`
+    /// is the index's floor from before that.
+    fn load_from(
+        &self,
+        tag: BufferTag,
+        page: &mut [u8],
+        read: Option<Lsn>,
+    ) -> crate::buffer::Result<()> {
+        self.build(tag, page, read)?;
         // Checked last: a drop indexed while the page was built took the
         // page's records away from under it.
         if self.index.is_dropped(tag.rel) {
@@ -178,18 +205,25 @@ impl PageSource for LazyReplay {
         }
         Ok(())
     }
-}
 
-impl LazyReplay {
     /// The page from disk and the records the index names for it.
-    fn build(&self, tag: BufferTag, page: &mut [u8]) -> crate::buffer::Result<()> {
+    fn build(
+        &self,
+        tag: BufferTag,
+        page: &mut [u8],
+        mut read: Option<Lsn>,
+    ) -> crate::buffer::Result<()> {
         'again: loop {
-            let floor = self.index.floor();
+            let mut floor = self.index.floor();
             let mut pending = self.index.pending(tag, None);
             if pending.rebuilds {
                 page.fill(0);
+                read = None;
             } else {
-                self.read_disk(tag, page)?;
+                match read.take() {
+                    Some(before) => floor = before,
+                    None => self.read_disk(tag, page)?,
+                }
                 // The position is read after the page: replay only moves
                 // forward, so a page past it was written ahead of it.
                 if page_lsn(page) > self.index.indexed() {
@@ -460,6 +494,46 @@ mod tests {
         assert_eq!(r.pool.is_dirty(tag), Some(false));
         assert!(matches!(r.pool.extend(HEAP), Err(BufferError::ReadOnly)));
         assert_eq!(r.pool.flush_all().unwrap().written, 0);
+    }
+
+    #[test]
+    fn a_scan_reads_runs_and_replays_each_page_of_them() {
+        let (mem, e) = writer();
+        load(&e, 0..1500);
+        let redo = e.checkpoint().unwrap();
+        // Changes that are in the WAL only: on old pages and new ones.
+        let mut r = TestReader::new(&mem, redo, 512);
+        load(&e, 1500..2500);
+        r.follow();
+        let blocks = r.pool.nblocks(HEAP).unwrap();
+        assert!(blocks > 40);
+        let reads = mem.reads();
+        let heap = HeapFile::open(HEAP, r.pool.clone()).unwrap();
+        assert_eq!(heap.scan().unwrap().count(), 2500);
+        let on_disk = mem.reads() - reads;
+        // The records it replays are read from the WAL as well.
+        let wal = r.replay.index().tags().len();
+        assert!(wal > 0 && on_disk > 0);
+        assert_same_pages(&e, &r);
+
+        // A page of a run caught mid-write is read again on its own.
+        let r = TestReader::new(&mem, redo, 512);
+        let key = FileKey::Relation(HEAP);
+        let at = 9 * PAGE_SIZE;
+        let good = mem.raw(key, at, PAGE_SIZE);
+        mem.overwrite(key, at + PAGE_SIZE / 2, &[0xAB; 64]);
+        // Block 9 is first read in the fourth request (0, 1-2, 3-6, 7-14).
+        mem.repair_after(key, at, &good, 5);
+        let mut ahead = crate::buffer::ReadAhead::default();
+        for blk in 0..15 {
+            ahead.before(&r.pool, HEAP, blk, 15);
+        }
+        let tag = BufferTag {
+            rel: HEAP,
+            blk: BlockNumber(9),
+        };
+        assert_eq!(r.pool.pin_count(tag), Some(0));
+        assert_eq!(&r.pool.fetch(tag).unwrap().read()[..], &good[..]);
     }
 
     #[test]

@@ -75,11 +75,27 @@ impl DiskManager {
     /// `buf` must be `PAGE_SIZE` bytes and `IO_ALIGN`-aligned.
     pub fn read_page(&self, rel: RelFileId, blk: BlockNumber, buf: &mut [u8]) -> Result<()> {
         page::check_page_len(buf)?;
+        self.read_unverified(rel, blk, buf)?;
+        Self::verify(blk, buf)
+    }
+
+    /// Reads consecutive blocks starting at `first` in one request; `buf`
+    /// takes whole pages. The caller must [`DiskManager::verify`] each.
+    pub fn read_unverified(
+        &self,
+        rel: RelFileId,
+        first: BlockNumber,
+        buf: &mut [u8],
+    ) -> Result<()> {
         self.backend
-            .read_at(FileKey::Relation(rel), blk.byte_offset(), buf)?;
-        verify_checksum(buf, blk)?;
-        if !is_new_page(buf) {
-            PageHeader::decode(buf)?;
+            .read_at(FileKey::Relation(rel), first.byte_offset(), buf)
+    }
+
+    /// Verifies the checksum and header of a page read from block `blk`.
+    pub fn verify(blk: BlockNumber, page: &[u8]) -> Result<()> {
+        verify_checksum(page, blk)?;
+        if !is_new_page(page) {
+            PageHeader::decode(page)?;
         }
         Ok(())
     }

@@ -26,8 +26,11 @@ mod error;
 pub mod fsm;
 mod guard;
 mod pool;
+mod readahead;
 
+pub(crate) use control::run_pages;
 pub use control::{FlushControl, PageSource, SingleModeFlush};
 pub use error::{BufferError, Result};
 pub use guard::{PageMut, PageRef, PinGuard};
 pub use pool::{BufferPool, BufferTag, FlushOutcome, FlushStats, MAX_USAGE_COUNT, NUM_PARTITIONS};
+pub use readahead::{MAX_READ_AHEAD, ReadAhead};

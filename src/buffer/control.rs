@@ -10,7 +10,7 @@ use std::fmt;
 
 use super::pool::BufferTag;
 use crate::storage::backend::{FenceSource, FenceToken};
-use crate::storage::page::Lsn;
+use crate::storage::page::{BlockNumber, Lsn, PAGE_SIZE};
 
 /// Policy consulted on every page flush; also supplies the fencing token
 /// passed to the storage backend.
@@ -44,6 +44,22 @@ impl FenceSource for SingleModeFlush {
     }
 }
 
+/// The pages of `buf`, which holds consecutive blocks starting at `first`.
+pub(crate) fn run_pages(
+    first: BufferTag,
+    buf: &mut [u8],
+) -> impl Iterator<Item = (BufferTag, &mut [u8])> {
+    (first.blk.0..)
+        .zip(buf.as_chunks_mut::<PAGE_SIZE>().0)
+        .map(move |(blk, page)| {
+            let tag = BufferTag {
+                rel: first.rel,
+                blk: BlockNumber(blk),
+            };
+            (tag, &mut page[..])
+        })
+}
+
 /// Where the pages of a read-only pool come from (a reader node,
 /// DESIGN: lazy replay). The pool calls [`PageSource::load`] instead of
 /// reading the disk itself; the source hands back the page as of the
@@ -55,6 +71,15 @@ pub trait PageSource: Send + Sync + fmt::Debug {
     /// Fills `page` (`PAGE_SIZE` bytes, I/O aligned) with the contents of
     /// `tag`.
     fn load(&self, tag: BufferTag, page: &mut [u8]) -> super::Result<()>;
+
+    /// Fills `buf` with the consecutive pages starting at `first`, and
+    /// tells for each whether that worked. The answer for a page is what
+    /// [`PageSource::load`] would have given at some point during the call.
+    fn load_run(&self, first: BufferTag, buf: &mut [u8]) -> Vec<bool> {
+        run_pages(first, buf)
+            .map(|(tag, page)| self.load(tag, page).is_ok())
+            .collect()
+    }
 
     /// Whether `rel` has been dropped as of the source's position: its
     /// file, if still there, no longer tells how long the relation was.

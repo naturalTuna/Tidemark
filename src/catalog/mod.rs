@@ -1452,10 +1452,13 @@ impl Catalog {
         let heap = HeapFile::open(t.rel, self.pool.clone())?;
         let horizon = txn.tm().oldest_xmin();
         let desc = t.desc();
-        for blk in 0..heap.nblocks()? {
+        let end = heap.nblocks()?;
+        let mut ahead = crate::buffer::ReadAhead::default();
+        for blk in 0..end {
             // Between pages: a cancel aborts the transaction, which
             // deletes the new index file.
             txn.check_interrupt()?;
+            heap.read_ahead(&mut ahead, blk, end);
             let mut done: std::collections::HashSet<(crate::access::tuple::Tid, Vec<u8>)> =
                 std::collections::HashSet::new();
             for (root, _, tuple) in heap.page_chains(crate::storage::page::BlockNumber(blk))? {

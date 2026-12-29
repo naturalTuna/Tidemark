@@ -29,7 +29,7 @@ use crate::access::btree::{BTree, ScanCursor};
 use crate::access::heap::{HeapFile, PageRows};
 use crate::access::tuple::{Columns, Tid, TupleDesc, deform_columns};
 use crate::access::visibility::Me;
-use crate::buffer::BufferPool;
+use crate::buffer::{BufferPool, ReadAhead};
 use crate::catalog::{Catalog, IndexInfo, RelationInfo};
 use crate::interrupt::Interrupt;
 use crate::storage::page::BlockNumber;
@@ -323,6 +323,7 @@ pub struct SeqScan {
     reader: RowReader,
     nblocks: u32,
     next_blk: u32,
+    ahead: ReadAhead,
     /// The visible tuples of the block read last, and the next one to look
     /// at.
     page: PageRows,
@@ -338,6 +339,7 @@ impl SeqScan {
             reader,
             nblocks,
             next_blk: 0,
+            ahead: ReadAhead::default(),
             page: PageRows::default(),
             pos: 0,
         })
@@ -361,6 +363,8 @@ impl SeqScan {
             }
             self.env.check()?;
             let blk = BlockNumber(self.next_blk);
+            self.heap
+                .read_ahead(&mut self.ahead, self.next_blk, self.nblocks);
             self.next_blk += 1;
             self.pos = 0;
             let env = &self.env;

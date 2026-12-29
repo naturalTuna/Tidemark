@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex, RwLock};
 
-use super::control::FlushControl;
+use super::control::{FlushControl, run_pages};
 use super::guard::PinGuard;
 use super::{BufferError, Result};
 use crate::stats::wait::{WaitCounter, WaitEventStats};
@@ -158,6 +158,8 @@ pub struct BufferPool {
     read_waits: WaitCounter,
     /// Dirty victims written by the session that needed the frame.
     evict_waits: WaitCounter,
+    /// Frames pinned by reads ahead now (see [`BufferPool::read_run`]).
+    run_frames: AtomicUsize,
 }
 
 impl BufferPool {
@@ -192,6 +194,7 @@ impl BufferPool {
             source: None,
             read_waits: WaitCounter::default(),
             evict_waits: WaitCounter::default(),
+            run_frames: AtomicUsize::new(0),
         })
     }
 
@@ -721,32 +724,118 @@ impl BufferPool {
             }
             res
         };
-        match res {
-            Ok(()) => {
-                let mut h = frame.hdr.lock();
-                h.valid = true;
-                h.io_in_progress = false;
-                drop(h);
-                frame.io_done.notify_all();
-                Ok(())
+        self.finish_load(tag, fid, res.is_ok());
+        res
+    }
+
+    /// Ends the load of the installed frame `fid`: its page is usable, or
+    /// the frame is unmapped and the caller's pin dropped. Wakes waiters.
+    fn finish_load(&self, tag: BufferTag, fid: FrameId, loaded: bool) {
+        let frame = self.frame(fid);
+        if loaded {
+            let mut h = frame.hdr.lock();
+            h.valid = true;
+            h.io_in_progress = false;
+            drop(h);
+            frame.io_done.notify_all();
+            return;
+        }
+        {
+            let mut part = self.partition(tag).write();
+            if part.get(&tag) == Some(&fid) {
+                part.remove(&tag);
             }
-            Err(e) => {
-                {
-                    let mut part = self.partition(tag).write();
-                    if part.get(&tag) == Some(&fid) {
-                        part.remove(&tag);
-                    }
-                    let mut h = frame.hdr.lock();
-                    h.tag = None;
-                    h.valid = false;
-                    h.io_in_progress = false;
-                    h.usage_count = 0;
-                }
-                frame.io_done.notify_all();
-                self.unpin(fid);
-                Err(e)
+            let mut h = frame.hdr.lock();
+            h.tag = None;
+            h.valid = false;
+            h.io_in_progress = false;
+            h.usage_count = 0;
+        }
+        frame.io_done.notify_all();
+        self.unpin(fid);
+    }
+
+    /// Whether `tag` is mapped (it may still be loading).
+    pub(super) fn is_resident(&self, tag: BufferTag) -> bool {
+        self.partition(tag).read().contains_key(&tag)
+    }
+
+    /// Reads the consecutive blocks starting at `first`, as many as `buf`
+    /// has room for, in one request and leaves them in the pool unpinned.
+    /// Returns how many it took on: fewer if a block turns out to be
+    /// resident or frames are short. A block whose read failed is not
+    /// resident afterwards; whoever fetches it gets the error.
+    ///
+    /// All reads ahead together pin at most an eighth of the pool, so they
+    /// do not exhaust it for the others.
+    pub(super) fn read_run(&self, first: BufferTag, buf: &mut [u8]) -> usize {
+        let want = buf.len() / PAGE_SIZE;
+        let limit = self.frames.len() / 8;
+        let before = self.run_frames.fetch_add(want, Ordering::Relaxed);
+        let n = want.min(limit.saturating_sub(before));
+        let read = if n < 2 {
+            0
+        } else {
+            self.read_run_of(first, &mut buf[..n * PAGE_SIZE])
+        };
+        self.run_frames.fetch_sub(want, Ordering::Relaxed);
+        read
+    }
+
+    fn read_run_of(&self, first: BufferTag, buf: &mut [u8]) -> usize {
+        // All victims are taken before the first block is mapped: writing
+        // a dirty one back takes time, and whoever wants a mapped block
+        // waits for it. Without a victim the run is just shorter.
+        let mut victims = Vec::with_capacity(buf.len() / PAGE_SIZE);
+        while victims.len() < buf.len() / PAGE_SIZE {
+            match self.get_victim() {
+                Ok(v) => victims.push(v),
+                Err(_) => break,
             }
         }
+        let mut run: Vec<(BufferTag, FrameId)> = Vec::with_capacity(victims.len());
+        let mut contiguous = true;
+        for ((fid, old), blk) in victims.into_iter().zip(first.blk.0..) {
+            let tag = BufferTag {
+                rel: first.rel,
+                blk: BlockNumber(blk),
+            };
+            contiguous = contiguous && matches!(self.replace(fid, old, tag), Replace::Installed);
+            if contiguous {
+                // The fetch to come counts as the first use.
+                self.frame(fid).hdr.lock().usage_count = 0;
+                run.push((tag, fid));
+            } else {
+                self.unpin(fid);
+            }
+        }
+        if run.is_empty() {
+            return 0;
+        }
+        let buf = &mut buf[..run.len() * PAGE_SIZE];
+        let began = Instant::now();
+        let loaded: Vec<bool> = match &self.source {
+            Some(source) => source.load_run(first, buf),
+            None => match self.disk.read_unverified(first.rel, first.blk, buf) {
+                Ok(()) => run_pages(first, buf)
+                    .map(|(tag, page)| DiskManager::verify(tag.blk, page).is_ok())
+                    .collect(),
+                Err(_) => Vec::new(),
+            },
+        };
+        self.read_waits.record_since(began);
+        let pages = buf.as_chunks::<PAGE_SIZE>().0;
+        for (i, (&(tag, fid), page)) in run.iter().zip(pages).enumerate() {
+            let ok = loaded.get(i).copied().unwrap_or(false);
+            if ok {
+                self.frame(fid).content.write().copy_from_slice(page);
+            }
+            self.finish_load(tag, fid, ok);
+            if ok {
+                self.unpin(fid);
+            }
+        }
+        run.len()
     }
 
     /// Writes a pinned frame back if it is dirty.
@@ -1002,6 +1091,7 @@ fn pick<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::ReadAhead;
     use crate::buffer::control::SingleModeFlush;
     use crate::storage::backend::{FenceSource, FenceToken, FileKey};
     use crate::storage::checksum::verify_checksum;
@@ -1725,5 +1815,124 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Passes over blocks `0..end` with read-ahead, checking each page,
+    /// and returns the number of read requests it took.
+    fn pass(mem: &MemBackend, pool: &BufferPool, end: u32) -> usize {
+        let before = mem.reads();
+        let mut ahead = ReadAhead::default();
+        for b in 0..end {
+            ahead.before(pool, REL, b, end);
+            assert_eq!(item(&fetch_or_fail(pool, b).read()), vec![b as u8; 16]);
+        }
+        mem.reads() - before
+    }
+
+    #[test]
+    fn a_pass_reads_in_growing_runs() {
+        let (mem, pool) = setup(1024, 200);
+        // 1, 2, 4, 8, 16, 32, 64, and the 73 left in two.
+        assert_eq!(pass(&mem, &pool, 200), 9);
+        // Everything is resident, unpinned and used once.
+        assert_eq!(pass(&mem, &pool, 200), 0);
+        for b in 0..200 {
+            assert_eq!(pool.pin_count(tag(b)), Some(0));
+        }
+    }
+
+    #[test]
+    fn a_pass_ends_its_runs_at_resident_blocks() {
+        let (mem, pool) = setup(1024, 40);
+        drop(pool.fetch(tag(5)).unwrap());
+        modify(&pool, 20, 20);
+        // 0, 1-2, 3-4 | 6-13, 14-19 | 21-39.
+        assert_eq!(pass(&mem, &pool, 40), 6);
+        // The page changed in memory was not read over.
+        assert_eq!(pool.is_dirty(tag(20)), Some(true));
+    }
+
+    #[test]
+    fn a_pass_goes_past_the_pool_size_and_writes_back_dirty_victims() {
+        let (mem, pool) = setup(64, 200);
+        for b in 0..60 {
+            modify(&pool, b, b as u8);
+        }
+        let writes = mem.writes();
+        let reads = pass(&mem, &pool, 200);
+        // 140 blocks are missing: 1, 2, 4, then an eighth of the pool each.
+        assert_eq!(reads, 20);
+        assert_eq!(mem.writes() - writes, 60);
+        assert_eq!(pool.run_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_small_or_pinned_pool_reads_one_block_at_a_time() {
+        let (mem, pool) = setup(8, 30);
+        assert_eq!(pass(&mem, &pool, 30), 30);
+        let (mem, pool) = setup(32, 100);
+        let pins: Vec<_> = (70..100).map(|b| pool.fetch(tag(b)).unwrap()).collect();
+        // Two frames left.
+        assert!(pass(&mem, &pool, 70) >= 35);
+        drop(pins);
+    }
+
+    #[test]
+    fn a_bad_block_in_a_run_is_reported_by_its_own_fetch() {
+        let (mem, pool) = setup(1024, 40);
+        mem.corrupt(
+            FileKey::Relation(REL),
+            BlockNumber(10).byte_offset() as usize + 100,
+        );
+        // The file is shorter than the pass believes, too.
+        let end = 50;
+        let mut ahead = ReadAhead::default();
+        for b in 0..end {
+            ahead.before(&pool, REL, b, end);
+            let got = pool.fetch(tag(b));
+            match b {
+                10 => assert!(matches!(
+                    got,
+                    Err(BufferError::Storage(StorageError::ChecksumMismatch { .. }))
+                )),
+                40.. => assert!(matches!(
+                    got,
+                    Err(BufferError::Storage(StorageError::ShortRead { .. }))
+                )),
+                _ => assert_eq!(item(&got.unwrap().read()), vec![b as u8; 16]),
+            }
+        }
+        assert_eq!(pool.pin_count(tag(10)), None);
+        // Every frame is usable again.
+        let pins: Vec<_> = (0..1024).map(|_| pool.get_victim().unwrap().0).collect();
+        for fid in pins {
+            pool.unpin(fid);
+        }
+    }
+
+    #[test]
+    fn concurrent_passes_and_writers_agree() {
+        const PAGES: u32 = 150;
+        let (mem, pool) = setup(96, PAGES);
+        std::thread::scope(|s| {
+            for t in 0..3 {
+                let (mem, pool) = (&mem, &pool);
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        if t == 0 {
+                            for b in (0..PAGES).step_by(3) {
+                                modify(pool, b, b as u8);
+                            }
+                        } else {
+                            pass(mem, pool, PAGES);
+                        }
+                    }
+                });
+            }
+        });
+        for b in 0..PAGES {
+            assert_eq!(pool.pin_count(tag(b)).unwrap_or(0), 0);
+        }
+        assert_eq!(pool.run_frames.load(Ordering::Relaxed), 0);
     }
 }

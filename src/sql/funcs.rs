@@ -3,12 +3,14 @@
 //! locale). Functions with special typing (abs, round, coalesce, ...) are
 //! bound in the binder.
 
+use super::arrays;
 use super::datum::{
     EPOCH_2000_DAYS, USECS_PER_DAY, civil_from_days, days_from_civil, escape, format_value, hex,
     parse_escaped, parse_hex,
 };
 use super::error::{Result, SqlError, code};
 use super::expr::{Func, compare, float_result};
+use super::pgcatalog;
 use crate::types::{DataType, Numeric, TimestampMicros, Value};
 
 /// One overload: argument types, result type.
@@ -81,6 +83,14 @@ const SIGS: &[Sig] = &[
     sig("encode", &[B, T], T, Func::Encode),
     sig("decode", &[T, T], B, Func::Decode),
     sig("gen_random_uuid", &[], DataType::Uuid, Func::GenRandomUuid),
+    // Arrays are text here (see `arrays`).
+    sig("array_to_string", &[T, T], T, Func::ArrayToString),
+    sig("array_to_string", &[T, T, T], T, Func::ArrayToString),
+    sig("array_length", &[T, I4], I4, Func::ArrayLength),
+    sig("array_upper", &[T, I4], I4, Func::ArrayLength),
+    sig("quote_ident", &[T], T, Func::QuoteIdent),
+    sig("pg_size_pretty", &[I8], T, Func::SizePretty),
+    sig("format_type", &[I8, I4], T, Func::FormatType),
     sig("floor", &[F8], F8, Func::Floor),
     sig("floor", &[NUM], NUM, Func::Floor),
     sig("ceil", &[F8], F8, Func::Ceil),
@@ -181,6 +191,10 @@ impl Func {
             Func::Least => "LEAST",
             Func::Concat => "concat",
             Func::ConcatWs => "concat_ws",
+            Func::InArray => "= ANY",
+            Func::ArrayItem => "array_item",
+            Func::ArrayCat => "array_cat",
+            Func::ArrayOf => "ARRAY",
             f => SIGS.iter().find(|s| s.func == f).map_or("?", |s| s.name),
         }
     }
@@ -189,7 +203,14 @@ impl Func {
     pub fn strict(self) -> bool {
         !matches!(
             self,
-            Func::Greatest | Func::Least | Func::Concat | Func::ConcatWs
+            Func::Greatest
+                | Func::Least
+                | Func::Concat
+                | Func::ConcatWs
+                | Func::ArrayCat
+                | Func::ArrayOf
+                | Func::ArrayToString
+                | Func::FormatType
         )
     }
 }
@@ -375,11 +396,93 @@ fn logarithm(x: f64, f: fn(f64) -> f64) -> Result<Value> {
     Ok(Value::Float8(f(x)))
 }
 
+/// pg_size_pretty(): a size in the largest unit in which it has at least
+/// two digits.
+fn size_pretty(bytes: i64) -> String {
+    if bytes.unsigned_abs() < 10 * 1024 {
+        return format!("{bytes} bytes");
+    }
+    // Kept in half units, to round halves away from zero at the end.
+    let mut halves = bytes / 512;
+    for unit in ["kB", "MB", "GB", "TB"] {
+        if halves.unsigned_abs() < 20 * 1024 - 1 {
+            return format!("{} {unit}", (halves + halves.signum()) / 2);
+        }
+        halves /= 1024;
+    }
+    format!("{} PB", (halves + halves.signum()) / 2)
+}
+
+/// The functions of arrays in text form, `None` for another function.
+fn array_call(f: Func, args: &[Value]) -> Result<Option<Value>> {
+    use Value::{Int4, Null, Text};
+    let element = |v: Option<&Option<String>>| match v {
+        Some(Some(s)) => Text(s.clone()),
+        _ => Null,
+    };
+    Ok(Some(match (f, args) {
+        (Func::InArray, [Text(x), Text(a)]) => {
+            let (items, _) = arrays::elements(a)?;
+            if items.iter().flatten().any(|i| i == x) {
+                Value::Bool(true)
+            } else if items.contains(&None) {
+                Null
+            } else {
+                Value::Bool(false)
+            }
+        }
+        (Func::ArrayItem, [Text(a), Int4(i)]) => {
+            let (items, first) = arrays::elements(a)?;
+            let i = usize::try_from(i64::from(*i) - first).ok();
+            element(i.and_then(|i| items.get(i)))
+        }
+        (Func::ArrayCat, [Null, a] | [a, Null]) => a.clone(),
+        (Func::ArrayCat, [Text(a), Text(b)]) => {
+            let mut items = arrays::parse(a)?;
+            items.extend(arrays::parse(b)?);
+            Text(arrays::format(items))
+        }
+        (Func::ArrayOf, items) => Text(arrays::format(items.iter().map(format_value))),
+        (Func::ArrayToString, [Null, ..] | [_, Null, ..]) => Null,
+        (Func::ArrayToString, [Text(a), Text(sep), rest @ ..]) => {
+            let null = match rest {
+                [Text(s)] => Some(s.clone()),
+                _ => None,
+            };
+            let items: Vec<String> = arrays::elements(a)?
+                .0
+                .into_iter()
+                .filter_map(|i| i.or_else(|| null.clone()))
+                .collect();
+            Text(items.join(sep))
+        }
+        (Func::ArrayLength, [Text(a), Int4(dimension)]) => match arrays::elements(a)?.0.len() {
+            0 => Null,
+            _ if *dimension != 1 => Null,
+            n => Int4(i32::try_from(n).unwrap_or(i32::MAX)),
+        },
+        _ => return Ok(None),
+    }))
+}
+
 /// Evaluates `f` (not one of those evaluated in `Expr::eval`).
 pub fn call(f: Func, args: &[Value]) -> Result<Value> {
     use Value::{Float8, Int2, Int4, Int8, Numeric as Num, Text};
     let text = |s: &str| Ok(Text(s.to_owned()));
+    if let Some(v) = array_call(f, args)? {
+        return Ok(v);
+    }
     match (f, args) {
+        (Func::QuoteIdent, [Text(s)]) => Ok(Text(pgcatalog::quote_ident(s))),
+        (Func::SizePretty, [Int8(n)]) => Ok(Text(size_pretty(*n))),
+        (Func::FormatType, [Value::Null, _]) => Ok(Value::Null),
+        (Func::FormatType, [Int8(oid), m]) => Ok(Text(pgcatalog::format_type(
+            *oid,
+            match m {
+                Int4(m) => Some(*m),
+                _ => None,
+            },
+        ))),
         (Func::Greatest | Func::Least, vals) => {
             let mut best = Value::Null;
             for v in vals.iter().filter(|v| !v.is_null()) {

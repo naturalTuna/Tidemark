@@ -238,7 +238,7 @@ pub enum FkAction {
 }
 
 impl FkAction {
-    fn letter(self) -> &'static str {
+    pub fn letter(self) -> &'static str {
         match self {
             FkAction::NoAction => "a",
             FkAction::Restrict => "r",

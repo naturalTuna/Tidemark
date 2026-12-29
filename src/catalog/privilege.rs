@@ -69,7 +69,7 @@ impl Privileges {
     }
 
     /// The form stored in sys_privilege.
-    pub(super) fn letters(self) -> String {
+    pub fn letters(self) -> String {
         ALL.into_iter()
             .filter(|(p, _, _)| self.contains(*p))
             .map(|(_, c, _)| c)

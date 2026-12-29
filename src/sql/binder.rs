@@ -14,9 +14,11 @@ use sqlparser::ast;
 use super::access::{self, Actor, GrantStmt, RoleRef};
 use super::datum::parse_value;
 use super::error::{Result, SqlError, code};
-use super::expr::{BinOp, CastMode, Expr, Func, SubKind, SubPlan, cast};
+use super::expr::{BinOp, CastMode, Expr, Func, Lookup, SubKind, SubPlan, cast};
 use super::params::{self, ParamType};
+use super::pgcatalog::Objects;
 use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, RowWait, SortKey};
+use super::regex::Regex;
 use super::sequence::SeqFunc;
 use super::sysviews;
 use crate::access::btree::key::KeyOrder;
@@ -35,8 +37,13 @@ use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 /// aggregation layout is known (no real row is this wide).
 const AGG_MARK: usize = 1 << 40;
 
+mod catalog;
 mod sequence;
 mod window;
+
+use catalog::{
+    CastTo, concat_arrays, function_name, in_list, plain_ty, relation_name, selects_no_rows,
+};
 pub use sequence::function_names;
 use window::WIN_MARK;
 
@@ -442,6 +449,10 @@ enum Ty {
     Known(DataType),
     /// A string literal or NULL, typed by context (PostgreSQL's unknown).
     Unknown,
+    /// An array in text form, of elements of the type.
+    Array(DataType),
+    /// An oid (int8) that is shown as a name.
+    Reg(Arc<Lookup>),
 }
 
 impl Ty {
@@ -449,6 +460,8 @@ impl Ty {
         match self {
             Ty::Known(t) => t.to_string(),
             Ty::Unknown => "unknown".to_owned(),
+            Ty::Array(t) => format!("{t}[]"),
+            Ty::Reg(names) => names.name.to_owned(),
         }
     }
 }
@@ -1804,6 +1817,19 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
         CastMode::Assignment
     };
     match &b.ty {
+        Ty::Array(_) => coerce(BExpr::known(b.expr, DataType::Text), to, mode),
+        Ty::Reg(names) if is_string(to) => {
+            let known = matches!(b.expr, Expr::Const(_));
+            let mut name = Expr::Lookup {
+                arg: Box::new(b.expr),
+                from: names.clone(),
+            };
+            if known {
+                name = Expr::Const(name.eval(&[])?);
+            }
+            coerce(BExpr::known(name, DataType::Text), to, mode)
+        }
+        Ty::Reg(_) => coerce(BExpr::known(b.expr, DataType::Int8), to, mode),
         Ty::Unknown => match b.expr {
             Expr::Const(Value::Null) => Ok(Expr::Const(Value::Null)),
             // An unspecified-type parameter is text converted like an
@@ -1821,6 +1847,15 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
                 let v = parse_value(base, &s)?;
                 Ok(Expr::Const(cast(v, to, cast_mode)?))
             }
+            // An element of an array column of a system view.
+            Expr::Func {
+                func: Func::ArrayItem,
+                ..
+            } => Ok(Expr::Cast {
+                arg: Box::new(b.expr),
+                to,
+                mode: cast_mode,
+            }),
             _ => Err(SqlError::internal("unknown-typed non-literal")),
         },
         Ty::Known(from) => {
@@ -1901,8 +1936,8 @@ enum Coercion {
 fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
     let mut result: Option<DataType> = None;
     for t in tys {
-        match t {
-            Ty::Unknown => {}
+        match &plain_ty(t) {
+            Ty::Unknown | Ty::Array(_) | Ty::Reg(_) => {}
             Ty::Known(k) => {
                 result = Some(match result {
                     None => *k,
@@ -1931,7 +1966,8 @@ fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
 fn known(t: &Ty) -> Result<DataType> {
     match t {
         Ty::Known(k) => Ok(*k),
-        Ty::Unknown => Ok(DataType::Text),
+        Ty::Unknown | Ty::Array(_) => Ok(DataType::Text),
+        Ty::Reg(_) => Ok(DataType::Int8),
     }
 }
 
@@ -2040,6 +2076,11 @@ pub struct Binder<'a> {
     views: Vec<(u32, Option<Actor>)>,
     /// While the query of a new view is bound: what it names.
     recording: Option<Recording>,
+    /// The catalogs, once a system view or function needed them.
+    objects: Option<Arc<Objects>>,
+    /// Whether the rows of the query being bound are only compared
+    /// (`x IN (SELECT ...)`).
+    comparing: bool,
 }
 
 /// What a view's query names.
@@ -2283,6 +2324,8 @@ impl<'a> Binder<'a> {
             trusted: false,
             views: Vec::new(),
             recording: None,
+            objects: None,
+            comparing: false,
         }
     }
 
@@ -2404,8 +2447,8 @@ impl<'a> Binder<'a> {
     /// locked as SELECT locks it, so a concurrent DROP waits.
     fn bind_describe(&mut self, name: &ast::ObjectName) -> Result<Bound> {
         self.reusable = false;
-        let name = object_name(name)?;
-        let rows = match sysviews::view(&name, self.cat, self.txn, None)? {
+        let name = relation_name(name)?;
+        let rows = match self.system_view(&name)? {
             Some(v) => v
                 .columns
                 .iter()
@@ -2676,11 +2719,10 @@ impl<'a> Binder<'a> {
                     let (plan, columns) = (cte.plan.clone(), cte.columns.clone());
                     return derived(&cte.name.clone(), alias.as_ref(), plan, &columns);
                 }
-                let tname = object_name(name)?;
-                if let Some(v) = sysviews::view(&tname, self.cat, self.txn, self.env)? {
-                    // A snapshot of the system state, taken now.
-                    self.reusable = false;
-                    return view_factor(&tname, alias.as_ref(), v);
+                let tname = relation_name(name)?;
+                if let Some(v) = self.system_view(&tname)? {
+                    let label = tname.rsplit('.').next().unwrap_or(&tname);
+                    return view_factor(label, alias.as_ref(), v);
                 }
                 let kind = self.cat.lookup_relation(self.txn, &tname)?.map(|r| r.kind);
                 if kind == Some(RelKind::View) {
@@ -2730,7 +2772,10 @@ impl<'a> Binder<'a> {
                 table_with_joins,
                 alias: None,
             } => self.bind_joins(table_with_joins),
-            other => Err(SqlError::unsupported(format!("FROM item {other}"))),
+            other => match self.bind_table_function(other)? {
+                Some(f) => Ok(f),
+                None => Err(SqlError::unsupported(format!("FROM item {other}"))),
+            },
         }
     }
 
@@ -3130,7 +3175,10 @@ impl<'a> Binder<'a> {
             }
             rows.push(
                 r.iter()
-                    .map(|e| self.bind_expr(e, &Scope::default(), Clause::Values))
+                    .map(|e| {
+                        let b = self.bind_expr(e, &Scope::default(), Clause::Values)?;
+                        self.as_column(b)
+                    })
                     .collect::<Result<_>>()?,
             );
         }
@@ -3438,7 +3486,16 @@ impl<'a> Binder<'a> {
         self.aggs.clear();
         self.windows = window::Windows::default();
         self.bind_named_windows(&s.named_window, &scope)?;
-        let items = self.expand_items(&s.projection, &scope, Clause::Select, top)?;
+        if selects_no_rows(&s.projection) {
+            plan = Plan::Filter {
+                input: Box::new(plan),
+                pred: Expr::Const(Value::Bool(false)),
+            };
+        }
+        let mut items = self.expand_items(&s.projection, &scope, Clause::Select, top)?;
+        for i in &mut items {
+            i.expr = self.as_column(i.expr.clone())?;
+        }
         if distinct && items.iter().any(|it| it.signal) {
             return Err(SqlError::unsupported(
                 "SELECT DISTINCT with a function that signals sessions",
@@ -4492,13 +4549,18 @@ impl<'a> Binder<'a> {
     }
 
     /// Binds a subquery that must return one column: its plan and type.
+    /// `comparing`: its values are only compared with others.
     fn bind_column_subquery(
         &mut self,
         q: &ast::Query,
         scope: &Scope,
         clause: Clause,
+        comparing: bool,
     ) -> Result<(Plan, DataType, Vec<Expr>)> {
-        let (plan, columns, params) = self.bind_subquery(q, scope, clause)?;
+        let before = std::mem::replace(&mut self.comparing, comparing);
+        let bound = self.bind_subquery(q, scope, clause);
+        self.comparing = before;
+        let (plan, columns, params) = bound?;
         match columns.as_slice() {
             [c] => Ok((plan, c.ty, params)),
             _ => Err(err(
@@ -4523,7 +4585,7 @@ impl<'a> Binder<'a> {
         };
         Ok(match e {
             E::Subquery(q) => {
-                let (plan, ty, params) = self.bind_column_subquery(q, scope, clause)?;
+                let (plan, ty, params) = self.bind_column_subquery(q, scope, clause, false)?;
                 BExpr::known(sub(plan, SubKind::Scalar, params), ty)
             }
             E::Exists { subquery, negated } => {
@@ -4540,7 +4602,7 @@ impl<'a> Binder<'a> {
                 ..
             } => {
                 let x = self.bind_expr(expr, scope, clause)?;
-                let (mut plan, col, params) = self.bind_column_subquery(q, scope, clause)?;
+                let (mut plan, col, params) = self.bind_column_subquery(q, scope, clause, true)?;
                 let ty = comparison_type(common_type(&[&x.ty, &Ty::Known(col)], "IN")?)?;
                 if col != ty {
                     plan = Plan::Project {
@@ -4752,21 +4814,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|i| self.bind_expr(i, scope, clause))
                     .collect::<Result<Vec<_>>>()?;
-                let mut tys = vec![&x.ty];
-                tys.extend(items.iter().map(|i| &i.ty));
-                let ct = common_type(&tys, "IN")?;
-                let ty = comparison_type(ct)?;
-                BExpr::known(
-                    Expr::InList {
-                        arg: Box::new(coerce(x, ty, Coercion::Implicit)?),
-                        list: items
-                            .into_iter()
-                            .map(|i| coerce(i, ty, Coercion::Implicit))
-                            .collect::<Result<_>>()?,
-                        negated: *negated,
-                    },
-                    DataType::Bool,
-                )
+                in_list(x, items, *negated)?
             }
             E::Like {
                 negated,
@@ -4800,9 +4848,27 @@ impl<'a> Binder<'a> {
                 data_type: dt,
                 format: None,
             } => {
-                let to = data_type(dt)?;
                 let b = self.bind_expr(expr, scope, clause)?;
-                BExpr::known(coerce(b, to, Coercion::Explicit)?, to)
+                self.bind_cast(b, dt)?
+            }
+            E::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            } if is_operator(compare_op, "=") => self.bind_any(left, right, scope, clause)?,
+            // Different from all: equal to none.
+            E::AllOp {
+                left,
+                compare_op,
+                right,
+            } if is_operator(compare_op, "<>") => {
+                let any = self.bind_any(left, right, scope, clause)?;
+                BExpr::known(Expr::Not(Box::new(any.expr)), DataType::Bool)
+            }
+            E::Array(a) => self.bind_array(a, scope, clause)?,
+            E::CompoundFieldAccess { root, access_chain } => {
+                self.bind_subscript(root, access_chain, scope, clause)?
             }
             E::Case {
                 operand,
@@ -4817,6 +4883,28 @@ impl<'a> Binder<'a> {
                 clause,
             )?,
             E::Function(f) => self.bind_function(f, scope, clause)?,
+            E::Collate { expr, collation } => {
+                // Every collation there is compares bytes.
+                let last = collation.0.last().and_then(|p| p.as_ident());
+                let name = last.map(|i| i.value.to_ascii_lowercase());
+                if !matches!(
+                    name.as_deref(),
+                    Some("default" | "c" | "posix" | "ucs_basic")
+                ) {
+                    return Err(err(
+                        code::UNDEFINED_OBJECT,
+                        format!("collation \"{collation}\" for encoding \"UTF8\" does not exist"),
+                    ));
+                }
+                let b = self.bind_expr(expr, scope, clause)?;
+                if !matches!(b.ty, Ty::Unknown) && !matches!(b.ty, Ty::Known(t) if is_string(t)) {
+                    return Err(err(
+                        code::DATATYPE_MISMATCH,
+                        format!("collations are not supported by type {}", b.ty.name()),
+                    ));
+                }
+                b
+            }
             E::Substring {
                 expr,
                 substring_from,
@@ -4898,10 +4986,14 @@ impl<'a> Binder<'a> {
                 None => to_bool(c, "CASE/WHEN")?,
             };
             conds.push(c);
-            results.push(self.bind_expr(&w.result, scope, clause)?);
+            let result = self.bind_expr(&w.result, scope, clause)?;
+            results.push(self.as_column(result)?);
         }
         let otherwise = match else_result {
-            Some(e) => Some(self.bind_expr(e, scope, clause)?),
+            Some(e) => {
+                let e = self.bind_expr(e, scope, clause)?;
+                Some(self.as_column(e)?)
+            }
             None => None,
         };
         let mut tys: Vec<&Ty> = results.iter().map(|r| &r.ty).collect();
@@ -4922,7 +5014,12 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_function(&mut self, f: &ast::Function, scope: &Scope, clause: Clause) -> Result<BExpr> {
-        let name = object_name(&f.name)?;
+        let name = function_name(&f.name)?;
+        if let ast::FunctionArguments::Subquery(q) = &f.args
+            && name == "array"
+        {
+            return self.bind_array_subquery(q, scope, clause);
+        }
         if name == "current_date" && matches!(f.args, ast::FunctionArguments::None) {
             let mut now = f.clone();
             now.name = ast::ObjectName::from(vec![ast::Ident::new("current_timestamp")]);
@@ -5155,6 +5252,7 @@ impl<'a> Binder<'a> {
                 let first = match &args[0].ty {
                     Ty::Unknown => true,
                     Ty::Known(t) => matches!(numeric_rank(*t), Some(0..=3)),
+                    _ => false,
                 };
                 let second = matches!(
                     &args[1].ty,
@@ -5228,7 +5326,10 @@ impl<'a> Binder<'a> {
                 if name == "gen_random_uuid" {
                     self.volatile += 1;
                 }
-                builtin(&name, args)?
+                match self.catalog_function(&name, args)? {
+                    Ok(b) => b,
+                    Err(args) => builtin(&name, args)?,
+                }
             }
         })
     }
@@ -5705,7 +5806,9 @@ fn concat(func: Func, args: Vec<BExpr>) -> Result<BExpr> {
                 code::UNDEFINED_FUNCTION,
                 format!("function concat_ws({t}, ...) does not exist"),
             )),
-            Ty::Unknown => coerce(a, DataType::Text, Coercion::Implicit),
+            Ty::Unknown | Ty::Array(_) | Ty::Reg(_) => {
+                coerce(a, DataType::Text, Coercion::Implicit)
+            }
         })
         .collect::<Result<_>>()?;
     Ok(BExpr::known(Expr::Func { func, args }, DataType::Text))
@@ -5715,9 +5818,9 @@ fn concat(func: Func, args: Vec<BExpr>) -> Result<BExpr> {
 fn builtin(name: &str, args: Vec<BExpr>) -> Result<BExpr> {
     let tys: Vec<Option<DataType>> = args
         .iter()
-        .map(|a| match a.ty {
+        .map(|a| match plain_ty(&a.ty) {
             Ty::Known(t) => Some(t),
-            Ty::Unknown => None,
+            _ => None,
         })
         .collect();
     let Some(sig) = super::funcs::resolve(name, &tys) else {
@@ -5768,10 +5871,12 @@ fn column_name(e: &ast::Expr) -> String {
         E::Cast {
             expr, data_type, ..
         } => match column_name(expr).as_str() {
-            "?column?" => match data_type_name(data_type) {
-                Some(n) => n.to_owned(),
-                None => "?column?".to_owned(),
-            },
+            "?column?" => {
+                match data_type_name(data_type).or_else(|| CastTo::column_name(data_type)) {
+                    Some(n) => n.to_owned(),
+                    None => "?column?".to_owned(),
+                }
+            }
             n => n.to_owned(),
         },
         E::TypedString(ts) => data_type_name(&ts.data_type)
@@ -5884,7 +5989,8 @@ fn comparison_type(t: Ty) -> Result<DataType> {
     match t {
         Ty::Known(k) if is_text(k) => Ok(DataType::Text),
         Ty::Known(k) => Ok(plain(k)),
-        Ty::Unknown => Ok(DataType::Text),
+        Ty::Unknown | Ty::Array(_) => Ok(DataType::Text),
+        Ty::Reg(_) => Ok(DataType::Int8),
     }
 }
 
@@ -5935,8 +6041,107 @@ fn date_arithmetic(op: BinOp, l: &BExpr, r: &BExpr) -> Result<Option<BExpr>> {
     )))
 }
 
+/// The operator `OPERATOR(pg_catalog.x)` names.
+fn named_operator(name: &[String]) -> Result<ast::BinaryOperator> {
+    use ast::BinaryOperator as B;
+    let (schema, op) = match name {
+        [op] => (None, op),
+        [schema, op] => (Some(schema), op),
+        _ => (None, &String::new()),
+    };
+    Ok(match op.as_str() {
+        _ if schema.is_some_and(|s| !s.eq_ignore_ascii_case("pg_catalog")) => {
+            return Err(err(
+                code::UNDEFINED_FUNCTION,
+                format!("operator does not exist: {}", name.join(".")),
+            ));
+        }
+        "=" => B::Eq,
+        "<>" => B::NotEq,
+        "<" => B::Lt,
+        "<=" => B::LtEq,
+        ">" => B::Gt,
+        ">=" => B::GtEq,
+        "+" => B::Plus,
+        "-" => B::Minus,
+        "*" => B::Multiply,
+        "/" => B::Divide,
+        "%" => B::Modulo,
+        "||" => B::StringConcat,
+        "~" => B::PGRegexMatch,
+        "~*" => B::PGRegexIMatch,
+        "!~" => B::PGRegexNotMatch,
+        "!~*" => B::PGRegexNotIMatch,
+        _ => {
+            return Err(SqlError::unsupported(format!(
+                "operator {}",
+                name.join(".")
+            )));
+        }
+    })
+}
+
+/// `l ~ r` and its variants.
+fn regex_match(l: BExpr, r: BExpr, negated: bool, case_insensitive: bool) -> Result<BExpr> {
+    let textish = |t: &Ty| matches!(t, Ty::Unknown) || matches!(t, Ty::Known(k) if is_string(*k));
+    if !textish(&l.ty) || !textish(&r.ty) {
+        let op = match (negated, case_insensitive) {
+            (false, false) => "~",
+            (false, true) => "~*",
+            (true, false) => "!~",
+            (true, true) => "!~*",
+        };
+        return Err(err(
+            code::UNDEFINED_FUNCTION,
+            format!(
+                "operator does not exist: {} {op} {}",
+                l.ty.name(),
+                r.ty.name()
+            ),
+        ));
+    }
+    let arg = to_text(l, "regular expression match")?;
+    let pattern = match &r.ty {
+        // The padding of a CHAR value is not part of a pattern.
+        Ty::Known(DataType::Char(_)) => coerce(r, DataType::Text, Coercion::Implicit)?,
+        _ => to_text(r, "regular expression")?,
+    };
+    let compiled = match &pattern {
+        Expr::Const(Value::Text(p)) => Some(Arc::new(Regex::new(p, case_insensitive)?)),
+        _ => None,
+    };
+    Ok(BExpr::known(
+        Expr::Regex {
+            arg: Box::new(arg),
+            pattern: Box::new(pattern),
+            negated,
+            case_insensitive,
+            compiled,
+        },
+        DataType::Bool,
+    ))
+}
+
+/// Whether `op` is the operator written `symbol`, by name or not.
+fn is_operator(op: &ast::BinaryOperator, symbol: &str) -> bool {
+    match op {
+        ast::BinaryOperator::PGCustomBinaryOperator(name) => {
+            named_operator(name).is_ok_and(|op| is_operator(&op, symbol))
+        }
+        op => op.to_string() == symbol,
+    }
+}
+
 fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
     use ast::BinaryOperator as B;
+    match op {
+        B::PGCustomBinaryOperator(name) => return binary(&named_operator(name)?, l, r),
+        B::PGRegexMatch => return regex_match(l, r, false, false),
+        B::PGRegexIMatch => return regex_match(l, r, false, true),
+        B::PGRegexNotMatch => return regex_match(l, r, true, false),
+        B::PGRegexNotIMatch => return regex_match(l, r, true, true),
+        _ => {}
+    }
     let bop = match op {
         B::Plus => BinOp::Add,
         B::Minus => BinOp::Sub,
@@ -5962,6 +6167,18 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
             return Ok(BExpr::known(e, DataType::Bool));
         }
         other => return Err(SqlError::unsupported(format!("operator {other}"))),
+    };
+    if bop == BinOp::Concat && [&l.ty, &r.ty].iter().any(|t| matches!(t, Ty::Array(_))) {
+        return concat_arrays(l, r);
+    }
+    let (l, r) = if bop == BinOp::Concat {
+        (l, r)
+    } else {
+        let plain = |b: BExpr| BExpr {
+            ty: plain_ty(&b.ty),
+            expr: b.expr,
+        };
+        (plain(l), plain(r))
     };
     let no_op = |l: &Ty, r: &Ty| {
         err(
@@ -6028,6 +6245,7 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
                 return Err(no_op(&l.ty, &r.ty));
             }
         }
+        _ => return Err(no_op(&l.ty, &r.ty)),
     };
     let ty = comparison_type(ty)?;
     let valid = if bop.is_comparison() {

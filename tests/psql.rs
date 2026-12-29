@@ -405,3 +405,178 @@ SELECT count(*) FROM acct;
         "{err}"
     );
 }
+
+/// Tables for the describe commands.
+const DESCRIBED: &str = r#"
+CREATE TABLE p (id serial PRIMARY KEY, name varchar(20) NOT NULL, n numeric(8,2) DEFAULT 1, CHECK (n > 0), UNIQUE (name, n));
+CREATE TABLE ch (id bigint GENERATED ALWAYS AS IDENTITY, pid int REFERENCES p (id) ON DELETE CASCADE, "Odd c" char(3));
+CREATE INDEX ch_i ON ch (pid DESC) WHERE pid > 3;
+CREATE VIEW v AS SELECT id, name FROM p;
+CREATE USER bob;
+GRANT SELECT ON p TO bob;
+"#;
+
+/// Commands and what psql prints for them (`-A`). The same as with a
+/// PostgreSQL 18 server, except: a CHECK and a view's query read as they were
+/// typed, there are no TRIGGER and MAINTAIN privileges, and there is one
+/// database, whose schema belongs to the bootstrap user.
+const DESCRIBE: &[(&str, &str)] = &[
+    (
+        r"\dt",
+        r#"List of tables
+Schema|Name|Type|Owner
+public|ch|table|alice
+public|p|table|alice
+(2 rows)"#,
+    ),
+    (
+        r"\d",
+        r#"List of relations
+Schema|Name|Type|Owner
+public|ch|table|alice
+public|ch_id_seq|sequence|alice
+public|p|table|alice
+public|p_id_seq|sequence|alice
+public|v|view|alice
+(5 rows)"#,
+    ),
+    (
+        r"\di",
+        r#"List of indexes
+Schema|Name|Type|Owner|Table
+public|ch_i|index|alice|ch
+public|p_name_n_key|index|alice|p
+public|p_pkey|index|alice|p
+(3 rows)"#,
+    ),
+    (
+        r"\dv v*",
+        r#"List of views
+Schema|Name|Type|Owner
+public|v|view|alice
+(1 row)"#,
+    ),
+    (
+        r"\d p",
+        r#"Table "public.p"
+Column|Type|Collation|Nullable|Default
+id|integer||not null|nextval('p_id_seq'::regclass)
+name|character varying(20)||not null|
+n|numeric(8,2)|||1
+Indexes:
+    "p_pkey" PRIMARY KEY, btree (id)
+    "p_name_n_key" UNIQUE CONSTRAINT, btree (name, n)
+Check constraints:
+    "p_n_check" CHECK (n > 0)
+Referenced by:
+    TABLE "ch" CONSTRAINT "ch_pid_fkey" FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE"#,
+    ),
+    (
+        r"\d ch",
+        r#"Table "public.ch"
+Column|Type|Collation|Nullable|Default
+id|bigint||not null|generated always as identity
+pid|integer|||
+Odd c|character(3)|||
+Indexes:
+    "ch_i" btree (pid DESC) WHERE pid > 3
+Foreign-key constraints:
+    "ch_pid_fkey" FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE"#,
+    ),
+    (
+        r"\d ch_i",
+        r#"Index "public.ch_i"
+Column|Type|Key?|Definition
+pid|integer|yes|pid
+btree, for table "public.ch", predicate (pid > 3)"#,
+    ),
+    (
+        r"\d ch_id_seq",
+        r#"Sequence "public.ch_id_seq"
+Type|Start|Minimum|Maximum|Increment|Cycles?|Cache
+bigint|1|1|9223372036854775807|1|no|1
+Sequence for identity column: public.ch.id"#,
+    ),
+    (
+        r"\d+ v",
+        r#"View "public.v"
+Column|Type|Collation|Nullable|Default|Storage|Description
+id|integer||||plain|
+name|character varying(20)||||extended|
+View definition:
+ SELECT id, name FROM p;"#,
+    ),
+    (
+        r"\du bob",
+        r#"List of roles
+Role name|Attributes
+bob|"#,
+    ),
+    (
+        r"\dp p",
+        r#"Access privileges
+Schema|Name|Type|Access privileges|Column privileges|Policies
+public|p|table|alice=arwdDx/alice
+bob=r/alice||
+(1 row)"#,
+    ),
+    (
+        r"\dn",
+        r#"List of schemas
+Name|Owner
+public|alice
+(1 row)"#,
+    ),
+    (
+        r"\l",
+        r#"List of databases
+Name|Owner|Encoding|Locale Provider|Collate|Ctype|Locale|ICU Rules|Access privileges
+tidemark|alice|UTF8|libc|C|C|||
+(1 row)"#,
+    ),
+];
+
+#[test]
+#[ignore = "needs a psql binary (TIDEMARK_PSQL)"]
+fn psql_describe() {
+    let psql = psql_path();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    initdb(&data);
+    let (server, port) = start_server(&data, &[]);
+    let run = |sql: &str| run_psql(&psql, &port, "alice", "al1ce-secret", "tidemark", sql);
+    let (_, errors) = run(DESCRIBED);
+    let mut wrong = Vec::new();
+    for (command, want) in DESCRIBE {
+        let (lines, e) = run(&format!("\\set QUIET 1\n\\t off\n{command}"));
+        let got = lines.join("\n");
+        if got != *want || !e.is_empty() {
+            wrong.push(format!("{command}\n  got:  {got:?} {e}\n  want: {want:?}"));
+        }
+    }
+    // These have more to them than is worth writing out: no errors.
+    for command in [
+        "\\dt+",
+        "\\di+",
+        "\\dv+",
+        "\\ds+",
+        "\\d+ p",
+        "\\d+ ch",
+        "\\d+ p_pkey",
+        "\\d *",
+        "\\l+",
+        "\\dn+",
+        "\\db+",
+        "\\df",
+        "\\dT",
+        "\\dt sys_*",
+    ] {
+        let (_, e) = run(command);
+        if e.contains("ERROR") {
+            wrong.push(format!("{command}: {e}"));
+        }
+    }
+    stop_server(server);
+    assert!(!errors.contains("ERROR"), "{errors}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

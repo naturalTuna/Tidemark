@@ -9,17 +9,21 @@ pub use error::{Result, SqlError};
 pub mod access;
 pub mod activity;
 pub mod alter;
+pub mod arrays;
 pub mod autovacuum;
 pub mod binder;
 pub mod copy;
 pub mod exec;
 pub mod explain;
 pub mod funcs;
+pub mod infoschema;
 mod keys;
 mod lock_rows;
 pub mod params;
+pub mod pgcatalog;
 pub mod plan;
 pub mod planner;
+pub mod regex;
 pub mod ri;
 pub mod sequence;
 pub mod session;
@@ -33,6 +37,8 @@ pub mod writer;
 mod access_tests;
 #[cfg(test)]
 mod alter_tests;
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod copy_tests;
 #[cfg(test)]

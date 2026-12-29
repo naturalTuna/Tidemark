@@ -6,7 +6,8 @@
 //! tm_columns, tm_indexes, tm_constraints, tm_users, tm_privileges,
 //! tm_sequences. The sys_* tables are
 //! the storage layout; the tm_* views are what users and tools read.
-//! Without a session environment the views are empty.
+//! Without a session environment the views are empty. PostgreSQL's catalogs
+//! are in [`super::pgcatalog`] and [`super::infoschema`].
 
 use std::collections::HashMap;
 
@@ -63,7 +64,8 @@ pub fn view(
     Ok(Some(v))
 }
 
-/// Names of the system views, which no table or index may take.
+/// Names of the system views of this module. No table or index may take the
+/// name of a system view ([`is_view`]).
 pub const VIEW_NAMES: [&str; 15] = [
     "pg_stat_user_tables",
     "pg_stat_activity",
@@ -85,6 +87,8 @@ pub const VIEW_NAMES: [&str; 15] = [
 /// Whether `name` is a system view.
 pub fn is_view(name: &str) -> bool {
     VIEW_NAMES.contains(&name)
+        || super::pgcatalog::NAMES.contains(&name)
+        || super::infoschema::NAMES.contains(&name)
 }
 
 fn text(s: &str) -> Value {
@@ -381,7 +385,7 @@ fn size_bytes(cat: &Catalog, rel: crate::storage::backend::RelFileId) -> Value {
 }
 
 /// Column names of `table` at 1-based positions, joined with ", ".
-fn column_list(table: &RelationInfo, positions: &[u16]) -> String {
+pub(super) fn column_list(table: &RelationInfo, positions: &[u16]) -> String {
     positions
         .iter()
         .map(|&p| {
@@ -613,7 +617,7 @@ pub fn column_rows(t: &RelationInfo) -> Vec<(i32, Vec<Value>)> {
 }
 
 /// The columns of index `i` of table `t` as CREATE INDEX takes them.
-fn index_columns(t: &RelationInfo, i: &IndexInfo) -> String {
+pub(super) fn index_columns(t: &RelationInfo, i: &IndexInfo) -> String {
     let columns: Vec<String> = i
         .columns
         .iter()
@@ -666,7 +670,7 @@ fn tm_indexes(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
     Ok(ViewRows { columns, rows })
 }
 
-fn action_sql(a: FkAction) -> &'static str {
+pub(super) fn action_sql(a: FkAction) -> &'static str {
     match a {
         FkAction::NoAction => "NO ACTION",
         FkAction::Restrict => "RESTRICT",
@@ -712,7 +716,7 @@ fn tm_constraints(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
     Ok(ViewRows { columns, rows })
 }
 
-fn constraint_def(
+pub(super) fn constraint_def(
     cat: &Catalog,
     txn: &mut Transaction,
     t: &RelationInfo,

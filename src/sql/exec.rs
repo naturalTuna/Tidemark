@@ -12,14 +12,17 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::datum::format_value;
 use super::error::{Result, SqlError};
 use super::expr::{
-    BinOp, Expr, SubKind, SubPlan, SubResult, arith, compare, compare_nulls_last, in_set,
+    BinOp, CastMode, Expr, SubKind, SubPlan, SubResult, arith, cast, compare, compare_nulls_last,
+    in_set,
 };
 use super::keys::KeySet;
 use super::lock_rows::LockRows;
 use super::plan::{
-    AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey, WindowCall, tid_value,
+    AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey, TableFunc, WindowCall,
+    tid_value,
 };
 use super::window::Window;
 use crate::access::btree::{BTree, ScanCursor};
@@ -706,6 +709,84 @@ impl Operator for Values {
             Some(exprs) => Ok(Some(eval_all(&exprs, &[])?)),
             None => Ok(None),
         }
+    }
+}
+
+/// The rows of generate_series().
+struct Series {
+    next: Option<i64>,
+    stop: i64,
+    step: i64,
+    /// Whether the values are int4.
+    int4: bool,
+}
+
+impl Operator for Series {
+    fn next(&mut self) -> Result<Option<Row>> {
+        let Some(n) = self.next.filter(|&n| {
+            if self.step > 0 {
+                n <= self.stop
+            } else {
+                n >= self.stop
+            }
+        }) else {
+            return Ok(None);
+        };
+        // The series ends where the type does.
+        self.next = n.checked_add(self.step);
+        Ok(Some(vec![match i32::try_from(n) {
+            Ok(n) if self.int4 => Value::Int4(n),
+            _ => Value::Int8(n),
+        }]))
+    }
+}
+
+/// The rows of a function in FROM.
+fn function_rows(func: TableFunc, args: &[Expr]) -> Result<Box<dyn Operator>> {
+    let none = || {
+        Box::new(Values {
+            rows: Vec::new().into_iter(),
+        })
+    };
+    let args = eval_all(args, &[])?;
+    if args.iter().any(Value::is_null) {
+        return Ok(none());
+    }
+    let int = |v: &Value| match v {
+        Value::Int4(n) => Ok(i64::from(*n)),
+        Value::Int8(n) => Ok(*n),
+        _ => Err(SqlError::internal("generate_series argument")),
+    };
+    match (func, args.as_slice()) {
+        (TableFunc::Series, [start, stop, rest @ ..]) => {
+            let step = rest.first().map_or(Ok(1), int)?;
+            if step == 0 {
+                return Err(SqlError::new(
+                    super::error::code::INVALID_PARAMETER_VALUE,
+                    "step size cannot equal zero",
+                ));
+            }
+            Ok(Box::new(Series {
+                next: Some(int(start)?),
+                stop: int(stop)?,
+                step,
+                int4: matches!(start, Value::Int4(_)),
+            }))
+        }
+        (TableFunc::Unnest(ty), [Value::Text(s)]) => {
+            let rows = super::arrays::elements(s)?
+                .0
+                .into_iter()
+                .map(|v| {
+                    let v = v.map_or(Value::Null, Value::Text);
+                    Ok(vec![Expr::Const(cast(v, ty, CastMode::Explicit)?)])
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Box::new(Values {
+                rows: rows.into_iter(),
+            }))
+        }
+        _ => Err(SqlError::internal("function arguments")),
     }
 }
 
@@ -1947,6 +2028,7 @@ fn build_checked(
         Plan::Values { rows, .. } => Box::new(Values {
             rows: rows.clone().into_iter(),
         }),
+        Plan::Function { func, args } => function_rows(*func, args)?,
         Plan::Filter { input, pred } => Box::new(Filter {
             input: build_for(input, env, ins.as_deref_mut(), need.and([pred]))?,
             pred: pred.clone(),
@@ -2275,6 +2357,13 @@ fn sub_result(kind: &SubKind, op: &mut dyn Operator) -> Result<SubResult> {
             }
         },
         SubKind::Exists => SubResult::Value(Value::Bool(op.next()?.is_some())),
+        SubKind::Array => {
+            let mut items = Vec::new();
+            while let Some(row) = op.next()? {
+                items.push(row.first().and_then(format_value));
+            }
+            SubResult::Value(Value::Text(super::arrays::format(items)))
+        }
         SubKind::In(_) => {
             let mut keys = HashSet::new();
             let mut has_null = false;

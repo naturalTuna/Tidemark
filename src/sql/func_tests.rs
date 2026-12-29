@@ -807,3 +807,72 @@ create table e (id int);",
         assert_eq!(answer(&mut s, sql), *expected, "{sql}");
     }
 }
+
+#[test]
+fn regular_expressions() {
+    check(
+        "CREATE TABLE r (t text, p text, c char(3)); INSERT INTO r VALUES ('plain', 'l.i', 'x'), ('path', '^x', 'y'), ('query', 'Y$', 'z'), ('other', 'the', NULL), (NULL, 'a', 'b');",
+        &[
+            (
+                "SELECT 'abc' ~ 'b', 'abc' !~ 'b', 'ABC' ~ 'b', 'ABC' ~* 'b', 'ABC' !~* 'b'",
+                "t|f|f|t|f",
+            ),
+            ("SELECT NULL ~ 'b', 'abc' ~ NULL", "NULL|NULL"),
+            ("SELECT t FROM r WHERE t ~ '^p' ORDER BY t", "path\nplain"),
+            ("SELECT t FROM r WHERE t !~ '^(p|q)' ORDER BY t", "other"),
+            (
+                "SELECT t FROM r WHERE t OPERATOR(pg_catalog.~) '^(plain)$' COLLATE pg_catalog.default",
+                "plain",
+            ),
+            ("SELECT t FROM r WHERE t ~ p ORDER BY t", "other\nplain"),
+            (
+                "SELECT c ~ 'x $', c ~ 'x  $', c ~ '^x' FROM r WHERE t = 'plain'",
+                "f|t|t",
+            ),
+            (
+                "SELECT 1 OPERATOR(pg_catalog.+) 2, 'a' OPERATOR(pg_catalog.||) 'b'",
+                "3|ab",
+            ),
+            (
+                "SELECT 'a' ~ '('",
+                "!2201B: invalid regular expression: parentheses () not balanced",
+            ),
+            (
+                "SELECT 'a' ~ 'a{3,2}'",
+                "!2201B: invalid regular expression: invalid repetition count(s)",
+            ),
+            (
+                "SELECT 'a' ~ '[b-a]'",
+                "!2201B: invalid regular expression: invalid character range",
+            ),
+            (
+                "SELECT 'a' ~ '*'",
+                "!2201B: invalid regular expression: quantifier operand invalid",
+            ),
+            (
+                "SELECT 'b' COLLATE \"C\" < 'a', 'b' COLLATE \"POSIX\" > 'a'",
+                "f|t",
+            ),
+            (
+                "SELECT 'b' COLLATE nothing",
+                "!42704: collation \"nothing\" for encoding \"UTF8\" does not exist",
+            ),
+            (
+                "SELECT 1 COLLATE \"C\"",
+                "!42804: collations are not supported by type integer",
+            ),
+            (
+                "SELECT 'foo.bar' ~ 'foo\\.bar', E'a\\nb' ~ 'a.b', E'a\\nb' ~ '^b', '한글' ~ '^..$', 'a1' ~ '^[[:alpha:]]\\d$'",
+                "t|t|f|t|t",
+            ),
+            (
+                "SELECT 'x_y' ~ '\\mx', 'x y' ~ 'x\\M', 'aa' ~ '^a{2}$', 'aab' ~ '^(a|b){3}$', 'a{x' ~ 'a{x'",
+                "t|t|t|t|t",
+            ),
+            (
+                "SELECT 1 ~ 'a'",
+                "!42883: operator does not exist: integer ~ unknown",
+            ),
+        ],
+    );
+}

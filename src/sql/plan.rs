@@ -240,6 +240,24 @@ pub enum RowWait {
     Skip,
 }
 
+/// A function in FROM. Its rows have one column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableFunc {
+    /// generate_series(start, stop [, step]) of int4 or of int8
+    Series,
+    /// unnest(array): the elements of an array in text form, as this type.
+    Unnest(DataType),
+}
+
+impl TableFunc {
+    pub fn name(self) -> &'static str {
+        match self {
+            TableFunc::Series => "generate_series",
+            TableFunc::Unnest(_) => "unnest",
+        }
+    }
+}
+
 /// A TID as a column value.
 pub fn tid_value(tid: Tid) -> Value {
     Value::Int8((i64::from(tid.blk.0) << 16) | i64::from(tid.slot.0))
@@ -277,6 +295,11 @@ pub enum Plan {
     Values {
         rows: Vec<Vec<Expr>>,
         width: usize,
+    },
+    /// The rows of a function, whose arguments read no columns.
+    Function {
+        func: TableFunc,
+        args: Vec<Expr>,
     },
     Filter {
         input: Box<Plan>,
@@ -388,6 +411,7 @@ impl Plan {
         match self {
             Plan::Scan { table, .. } | Plan::IndexScan { table, .. } => table.columns.len(),
             Plan::Values { width, .. } => *width,
+            Plan::Function { .. } => 1,
             Plan::Filter { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
@@ -412,6 +436,7 @@ impl Plan {
             Plan::Scan { .. }
             | Plan::IndexScan { .. }
             | Plan::Values { .. }
+            | Plan::Function { .. }
             | Plan::WorkTable { .. } => Vec::new(),
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
@@ -438,6 +463,7 @@ impl Plan {
             Plan::Scan { .. }
             | Plan::IndexScan { .. }
             | Plan::Values { .. }
+            | Plan::Function { .. }
             | Plan::WorkTable { .. } => Vec::new(),
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
@@ -485,6 +511,7 @@ impl Plan {
         match self {
             Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => opt(filter, f),
             Plan::Values { rows, .. } => rows.iter_mut().flatten().try_for_each(f),
+            Plan::Function { args, .. } => args.iter_mut().try_for_each(f),
             Plan::Filter { input, pred } => {
                 f(pred)?;
                 input.for_each_expr(f)

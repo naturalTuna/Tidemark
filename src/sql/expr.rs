@@ -6,12 +6,13 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::datum::{DATE_RANGE, TIMESTAMP_END, USECS_PER_DAY, format_value, parse_value};
 use super::error::{Result, SqlError, code};
 use super::plan::Plan;
+use super::regex::Regex;
 use super::sequence::SeqCall;
 use crate::types::numeric::ToIntError;
 use crate::types::{DataType, Numeric, Value, unpadded};
@@ -142,6 +143,63 @@ pub enum Func {
     Decode,
     /// Volatile.
     GenRandomUuid,
+    /// `x = ANY (array)` of the text forms of `x` and an array (see
+    /// [`super::arrays`], as the next ones).
+    InArray,
+    /// `array[i]`
+    ArrayItem,
+    /// `array || array`
+    ArrayCat,
+    /// `ARRAY[...]`
+    ArrayOf,
+    /// array_to_string(array, separator [, for NULL])
+    ArrayToString,
+    /// array_length(array, 1) and array_upper(array, 1)
+    ArrayLength,
+    QuoteIdent,
+    /// pg_size_pretty()
+    SizePretty,
+    /// format_type(oid, typmod)
+    FormatType,
+}
+
+/// What a function gives for each oid, read from the catalogs when the
+/// query was bound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lookup {
+    /// The function's name.
+    pub name: &'static str,
+    pub values: HashMap<i64, Value>,
+    pub missing: Missing,
+}
+
+/// What a [`Lookup`] gives for an oid it does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    Null,
+    /// The oid itself, as text.
+    Number,
+    /// `unknown (OID=n)`
+    Unknown,
+}
+
+impl Lookup {
+    /// The expression that looks `arg` up.
+    pub fn of(self, arg: Expr) -> Expr {
+        Expr::Lookup {
+            arg: Box::new(arg),
+            from: Arc::new(self),
+        }
+    }
+
+    fn get(&self, oid: i64) -> Value {
+        match (self.values.get(&oid), self.missing) {
+            (Some(v), _) => v.clone(),
+            (None, Missing::Null) => Value::Null,
+            (None, Missing::Number) => Value::Text(oid.to_string()),
+            (None, Missing::Unknown) => Value::Text(format!("unknown (OID={oid})")),
+        }
+    }
 }
 
 /// A bound expression evaluated against one input row.
@@ -188,6 +246,15 @@ pub enum Expr {
         negated: bool,
         case_insensitive: bool,
     },
+    /// `arg ~ pattern` (`~*`, `!~`, `!~*`).
+    Regex {
+        arg: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+        case_insensitive: bool,
+        /// The pattern, if it is a constant.
+        compiled: Option<Arc<Regex>>,
+    },
     InList {
         arg: Box<Expr>,
         list: Vec<Expr>,
@@ -198,6 +265,11 @@ pub enum Expr {
     Func {
         func: Func,
         args: Vec<Expr>,
+    },
+    /// The value `from` has for an oid.
+    Lookup {
+        arg: Box<Expr>,
+        from: Arc<Lookup>,
     },
     /// A subquery: uncorrelated ones run once per execution before the
     /// plan (`exec::run_subplans`), correlated ones once per row.
@@ -241,6 +313,8 @@ pub enum SubKind {
     Exists,
     /// `arg IN (SELECT x ...)`, `arg` and `x` of the same type.
     In(Box<Expr>),
+    /// `ARRAY(SELECT x ...)`: the values as an array in text form.
+    Array,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -779,6 +853,25 @@ impl Expr {
                     _ => None,
                 }
             }
+            Expr::Regex {
+                arg,
+                pattern,
+                negated,
+                case_insensitive,
+                compiled,
+            } => {
+                let (s, p) = (arg.eval_ref(row)?, pattern.eval_ref(row)?);
+                match (&*s, &*p) {
+                    (Value::Text(s) | Value::Bpchar(s), Value::Text(p)) => {
+                        let found = match compiled {
+                            Some(r) => r.is_match(s),
+                            None => Regex::new(p, *case_insensitive)?.is_match(s),
+                        };
+                        Some(found != *negated)
+                    }
+                    _ => None,
+                }
+            }
             Expr::InList { arg, list, negated } => {
                 let a = arg.eval_ref(row)?;
                 if a.is_null() {
@@ -811,7 +904,9 @@ impl Expr {
             Expr::Sequence(c) => c.eval(row)?,
             Expr::SubPlan(sp) => match (&sp.kind, &sp.result) {
                 (_, Some(SubResult::PerRow(c))) => return super::exec::eval_correlated(sp, c, row),
-                (SubKind::Scalar | SubKind::Exists, Some(SubResult::Value(v))) => v.clone(),
+                (SubKind::Scalar | SubKind::Exists | SubKind::Array, Some(SubResult::Value(v))) => {
+                    v.clone()
+                }
                 (SubKind::In(arg), Some(SubResult::Set { keys, has_null })) => {
                     if keys.is_empty() && !has_null {
                         // Without evaluating the operand, as before.
@@ -864,8 +959,14 @@ impl Expr {
             | Expr::Not(_)
             | Expr::IsNull { .. }
             | Expr::Like { .. }
+            | Expr::Regex { .. }
             | Expr::InList { .. } => bool_value(self.truth(row)?),
             Expr::Cast { arg, to, mode } => cast(arg.eval(row)?, *to, *mode)?,
+            Expr::Lookup { arg, from } => match *arg.eval_ref(row)? {
+                Value::Null => Value::Null,
+                Value::Int8(oid) => from.get(oid),
+                _ => return Err(SqlError::internal("lookup of a value that is not an oid")),
+            },
             Expr::Case { whens, otherwise } => {
                 for (cond, val) in whens {
                     if cond.holds(row)? {
@@ -959,7 +1060,9 @@ impl Expr {
             | Expr::TxnStart
             | Expr::OuterParam(_) => {}
             Expr::Neg(a) | Expr::Not(a) => a.walk(f),
-            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => arg.walk(f),
+            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } | Expr::Lookup { arg, .. } => {
+                arg.walk(f)
+            }
             Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
                 l.walk(f);
                 r.walk(f);
@@ -973,7 +1076,7 @@ impl Expr {
                     o.walk(f);
                 }
             }
-            Expr::Like { arg, pattern, .. } => {
+            Expr::Like { arg, pattern, .. } | Expr::Regex { arg, pattern, .. } => {
                 arg.walk(f);
                 pattern.walk(f);
             }
@@ -1016,7 +1119,7 @@ impl Expr {
             | Expr::TxnStart
             | Expr::OuterParam(_) => Ok(()),
             Expr::Neg(a) | Expr::Not(a) => f(a),
-            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => f(arg),
+            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } | Expr::Lookup { arg, .. } => f(arg),
             Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
                 f(l)?;
                 f(r)
@@ -1031,7 +1134,7 @@ impl Expr {
                     None => Ok(()),
                 }
             }
-            Expr::Like { arg, pattern, .. } => {
+            Expr::Like { arg, pattern, .. } | Expr::Regex { arg, pattern, .. } => {
                 f(arg)?;
                 f(pattern)
             }
@@ -1118,6 +1221,10 @@ impl Expr {
                 to: *to,
                 mode: *mode,
             },
+            Expr::Lookup { arg, from } => Expr::Lookup {
+                arg: b(arg)?,
+                from: from.clone(),
+            },
             Expr::Binary { op, l, r } => Expr::Binary {
                 op: *op,
                 l: b(l)?,
@@ -1145,6 +1252,20 @@ impl Expr {
                 pattern: b(pattern)?,
                 negated: *negated,
                 case_insensitive: *case_insensitive,
+            },
+            Expr::Regex {
+                arg,
+                pattern,
+                negated,
+                case_insensitive,
+                compiled,
+            } => Expr::Regex {
+                arg: b(arg)?,
+                pattern: b(pattern)?,
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+                // Rewriting changes no constant.
+                compiled: compiled.clone(),
             },
             Expr::InList { arg, list, negated } => Expr::InList {
                 arg: b(arg)?,

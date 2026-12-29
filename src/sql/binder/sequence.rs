@@ -24,8 +24,8 @@ fn literal_name(e: &ast::Expr) -> Option<&str> {
     }
 }
 
-/// The relation the text names, folded like an identifier.
-fn relation_name(text: &str) -> Result<String> {
+/// The (qualified) name in a text.
+pub(super) fn parsed_name(text: &str) -> Result<ast::ObjectName> {
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
     let invalid = || err(code::INVALID_NAME, "invalid name syntax");
     let mut p = sqlparser::parser::Parser::new(&dialect)
@@ -35,7 +35,12 @@ fn relation_name(text: &str) -> Result<String> {
     if p.peek_token_ref().token != sqlparser::tokenizer::Token::EOF {
         return Err(invalid());
     }
-    object_name(&name)
+    Ok(name)
+}
+
+/// The relation the text names, folded like an identifier.
+fn relation_name(text: &str) -> Result<String> {
+    object_name(&parsed_name(text)?)
 }
 
 /// The sequences named in calls anywhere in `e` (a stored DEFAULT).

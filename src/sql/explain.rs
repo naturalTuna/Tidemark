@@ -141,7 +141,7 @@ fn qualify(plan: &Plan) -> bool {
     fn scans(p: &Plan) -> usize {
         match p {
             Plan::Scan { .. } | Plan::IndexScan { .. } => 1,
-            Plan::Values { .. } => 0,
+            Plan::Values { .. } | Plan::Function { .. } => 0,
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
@@ -201,7 +201,9 @@ fn subplans(e: &Expr) -> Vec<&SubPlan> {
             | Expr::OuterParam(_) => {}
             Expr::Sequence(c) => c.args.iter().for_each(|a| go(a, out)),
             Expr::Neg(a) | Expr::Not(a) => go(a, out),
-            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } => go(arg, out),
+            Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } | Expr::Lookup { arg, .. } => {
+                go(arg, out)
+            }
             Expr::Binary { l, r, .. } | Expr::And(l, r) | Expr::Or(l, r) => {
                 go(l, out);
                 go(r, out);
@@ -215,7 +217,7 @@ fn subplans(e: &Expr) -> Vec<&SubPlan> {
                     go(o, out);
                 }
             }
-            Expr::Like { arg, pattern, .. } => {
+            Expr::Like { arg, pattern, .. } | Expr::Regex { arg, pattern, .. } => {
                 go(arg, out);
                 go(pattern, out);
             }
@@ -236,6 +238,7 @@ fn own_exprs(plan: &Plan) -> Vec<&Expr> {
     match plan {
         Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => filter.iter().collect(),
         Plan::Values { rows, .. } => rows.iter().flatten().collect(),
+        Plan::Function { args, .. } => args.iter().collect(),
         Plan::Filter { pred, .. } => vec![pred],
         Plan::Project { exprs, .. } => exprs.iter().collect(),
         Plan::NestedLoop { on, .. } => on.iter().collect(),
@@ -375,6 +378,7 @@ fn node_with<'p>(
                 "Values Scan".to_owned()
             }
         }
+        Plan::Function { func, .. } => format!("Function Scan on {}", func.name()),
         Plan::Filter { input, pred } => {
             details.push(format!("Filter: {}", expr(pred, &labels(input, q))));
             inputs.push(input);
@@ -541,6 +545,7 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
             })
             .collect(),
         Plan::Values { width, .. } => (1..=*width).map(|i| format!("column{i}")).collect(),
+        Plan::Function { func, .. } => vec![func.name().to_owned()],
         Plan::Filter { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Distinct { input }
@@ -752,6 +757,7 @@ fn expr(e: &Expr, l: &[String]) -> String {
             let not = if *negated { " NOT" } else { "" };
             format!("({} IS{not} NULL)", x(arg))
         }
+        Expr::Lookup { arg, from } => format!("{}({})", from.name, x(arg)),
         Expr::Cast { arg, to, .. } => format!("({})::{to}", x(arg)),
         Expr::Case { whens, otherwise } => {
             let mut s = "CASE".to_owned();
@@ -774,6 +780,21 @@ fn expr(e: &Expr, l: &[String]) -> String {
             let op = if *case_insensitive { "ILIKE" } else { "LIKE" };
             format!("({} {not}{op} {})", x(arg), x(pattern))
         }
+        Expr::Regex {
+            arg,
+            pattern,
+            negated,
+            case_insensitive,
+            ..
+        } => {
+            let op = match (negated, case_insensitive) {
+                (false, false) => "~",
+                (false, true) => "~*",
+                (true, false) => "!~",
+                (true, true) => "!~*",
+            };
+            format!("({} {op} {})", x(arg), x(pattern))
+        }
         Expr::InList { arg, list, negated } => {
             let not = if *negated { "NOT " } else { "" };
             let items: Vec<String> = list.iter().map(x).collect();
@@ -792,6 +813,7 @@ fn expr(e: &Expr, l: &[String]) -> String {
             match &sp.kind {
                 SubKind::Scalar => format!("({n})"),
                 SubKind::Exists => format!("EXISTS({n})"),
+                SubKind::Array => format!("ARRAY({n})"),
                 SubKind::In(arg) => format!("({} IN ({n}))", x(arg)),
             }
         }

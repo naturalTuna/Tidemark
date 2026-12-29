@@ -409,6 +409,7 @@ fn push(plan: Plan, preds: Vec<Expr>) -> Plan {
             preds,
         ),
         leaf @ (Plan::Values { .. }
+        | Plan::Function { .. }
         | Plan::IndexScan { .. }
         | Plan::HashJoin { .. }
         | Plan::WorkTable { .. }) => filtered(leaf, preds),
@@ -595,7 +596,10 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             id,
             distinct,
         },
-        leaf @ (Plan::IndexScan { .. } | Plan::Values { .. } | Plan::WorkTable { .. }) => leaf,
+        leaf @ (Plan::IndexScan { .. }
+        | Plan::Values { .. }
+        | Plan::Function { .. }
+        | Plan::WorkTable { .. }) => leaf,
     })
 }
 

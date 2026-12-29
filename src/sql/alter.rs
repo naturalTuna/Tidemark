@@ -7,7 +7,7 @@ use sqlparser::ast;
 
 use super::access;
 use super::binder::{
-    Binder, ConstraintDef, column_def, ident, object_name, parse_expr, sequence_type,
+    Binder, ConstraintDef, column_def, data_type, ident, object_name, parse_expr, sequence_type,
     table_constraint,
 };
 use super::error::{Result, SqlError, code};
@@ -16,12 +16,12 @@ use super::session::{QueryResult, Session, check_not_view};
 use super::{ri, sequence};
 use crate::catalog::{
     Catalog, CatalogError, Column, ConstraintInfo, ConstraintKind, Identity, RelationInfo,
-    SequenceDef,
+    SequenceDef, compatible_key_types,
 };
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
 use crate::txn::Transaction;
-use crate::types::Value;
+use crate::types::{DataType, Value};
 
 /// One action of ALTER TABLE.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +38,11 @@ pub enum AlterOp {
     DropDefault(String),
     SetNotNull(String),
     DropNotNull(String),
+    SetType {
+        column: String,
+        ty: DataType,
+        using: Option<Box<ast::Expr>>,
+    },
     AddColumn {
         column: Column,
         /// Of a SERIAL or IDENTITY column.
@@ -119,6 +124,15 @@ fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
                 C::DropDefault => AlterOp::DropDefault(column),
                 C::SetNotNull => AlterOp::SetNotNull(column),
                 C::DropNotNull => AlterOp::DropNotNull(column),
+                C::SetDataType {
+                    data_type: ty,
+                    using,
+                    ..
+                } => AlterOp::SetType {
+                    column,
+                    ty: data_type(ty)?,
+                    using: using.clone().map(Box::new),
+                },
                 C::AddGenerated {
                     generated_as: Some(g),
                     sequence_options,
@@ -394,6 +408,11 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
             c.default = None;
             cat.change_column(txn, t, i, &c)?;
         }
+        AlterOp::SetType {
+            column: name,
+            ty,
+            using,
+        } => set_type(cat, txn, t, column(t, name)?, *ty, using.as_deref())?,
         AlterOp::SetNotNull(name) => set_not_null(cat, txn, t, column(t, name)?)?,
         AlterOp::DropNotNull(name) => {
             let i = column(t, name)?;
@@ -576,15 +595,8 @@ fn add_constraints(
             ConstraintKind::Check(text) => {
                 let e =
                     Binder::new(cat, txn).bind_check(&t.name, &t.columns, &parse_expr(text)?)?;
-                cat.for_each_live(txn, &t, &mut |_, row| match e.eval(&row)? {
-                    Value::Bool(false) => Err(SqlError::new(
-                        code::CHECK_VIOLATION,
-                        format!(
-                            "check constraint \"{}\" of relation \"{}\" is violated by some row",
-                            c.name, t.name
-                        ),
-                    )),
-                    _ => Ok(()),
+                cat.for_each_live(txn, &t, &mut |_, row| {
+                    require_check(&t.name, &c.name, &e, &row)
                 })?;
                 cat.add_constraint(txn, &t, &c)?;
             }
@@ -664,6 +676,157 @@ fn drop_column(
         Ok::<_, SqlError>(row)
     })?;
     Ok(notices)
+}
+
+/// Whether every value of type `from` is stored, and ordered in an index,
+/// as the same value of type `to`.
+fn stored_alike(from: DataType, to: DataType) -> bool {
+    use DataType as T;
+    match (from, to) {
+        (T::Text | T::Varchar(_), T::Text | T::Varchar(None)) => true,
+        (T::Varchar(Some(a)), T::Varchar(Some(b))) => a <= b,
+        (T::Char(_), T::Char(None)) => true,
+        (T::Numeric(_), T::Numeric(None)) => true,
+        (T::Numeric(Some((p, s))), T::Numeric(Some((q, r)))) => s == r && p <= q,
+        // TimeZone is always UTC.
+        (T::Timestamp | T::TimestampTz, T::Timestamp | T::TimestampTz) => true,
+        (a, b) => a == b,
+    }
+}
+
+/// Gives column `i` the type `ty`, its values converted by `using` or the
+/// assignment cast. The rows and indexes are written anew unless the values
+/// are stored alike; the constraints are checked again.
+fn set_type(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+    i: usize,
+    ty: DataType,
+    using: Option<&ast::Expr>,
+) -> Result<()> {
+    let old = &t.columns[i];
+    let value = Binder::new(cat, txn).bind_transform(t, i, ty, using)?;
+    let mut c = old.clone();
+    c.default = Binder::new(cat, txn).convert_default(old, ty)?;
+    c.ty = ty;
+    if old.identity.is_some() {
+        let ty = sequence_type(ty)?;
+        for s in cat.owned_sequences(txn, t.oid)? {
+            if s.def.owned_by == Some((t.oid, i as u16 + 1)) {
+                sequence::change_type(cat, txn, &s, ty)?;
+            }
+        }
+    }
+    let new = {
+        let mut new = t.clone();
+        new.columns[i] = c.clone();
+        new
+    };
+    let mut checks = Vec::new();
+    for k in cat.constraints_of(txn, t.oid)? {
+        if let Some(text) = &k.check {
+            let e = Binder::new(cat, txn).bind_check(&t.name, &new.columns, &parse_expr(text)?)?;
+            checks.push((k.name, e));
+        }
+    }
+    let alike = using.is_none() && stored_alike(old.ty, ty);
+    // The foreign keys the column is part of, by the table they are on.
+    let mut keys = Vec::new();
+    if !alike {
+        let n = i as u16 + 1;
+        let mut all = cat.constraints_of(txn, t.oid)?;
+        all.extend(
+            lock_referencing(cat, txn, t)?
+                .into_iter()
+                .filter(|k| k.table != t.oid),
+        );
+        for k in all {
+            let Some(f) = &k.foreign else { continue };
+            let child = (k.table == t.oid && k.columns.contains(&n))
+                || (f.parent == t.oid && f.parent_columns.contains(&n));
+            if child {
+                keys.push(k);
+            }
+        }
+        for k in &keys {
+            require_comparable(cat, txn, &new, k)?;
+        }
+    }
+    cat.change_column(txn, t, i, &c)?;
+    if alike {
+        return Ok(());
+    }
+    cat.rewrite(txn, t, &mut |mut row| {
+        let v = value.eval(&row)?;
+        if c.not_null && v.is_null() {
+            return Err(contains_nulls(t, &c.name));
+        }
+        // Rows from before ADD COLUMN may be shorter.
+        row.resize(t.columns.len(), Value::Null);
+        row[i] = v;
+        for (name, e) in &checks {
+            require_check(&t.name, name, e, &row)?;
+        }
+        Ok(row)
+    })?;
+    for k in &keys {
+        let child = cat
+            .lookup_oid(txn, k.table)?
+            .ok_or_else(|| SqlError::internal("foreign key of a missing table"))?;
+        let (out, _) = ri::foreign_keys(cat, txn, &child)?;
+        if let Some(fk) = out.iter().find(|f| f.name == k.name) {
+            ri::check_existing(cat, txn, &child, fk)?;
+        }
+    }
+    Ok(())
+}
+
+/// An error unless the key columns of the foreign key `k` can be compared
+/// once `new` is the definition of one of its tables.
+fn require_comparable(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    new: &RelationInfo,
+    k: &ConstraintInfo,
+) -> Result<()> {
+    let Some(f) = &k.foreign else {
+        return Ok(());
+    };
+    let mut table = |oid: u32| -> Result<RelationInfo> {
+        if oid == new.oid {
+            return Ok(new.clone());
+        }
+        cat.lookup_oid(txn, oid)?
+            .ok_or_else(|| SqlError::internal("foreign key of a missing table"))
+    };
+    let (child, parent) = (table(k.table)?, table(f.parent)?);
+    for (&a, &b) in k.columns.iter().zip(&f.parent_columns) {
+        let a = &child.columns[usize::from(a) - 1];
+        let b = &parent.columns[usize::from(b) - 1];
+        if !compatible_key_types(a.ty, b.ty) {
+            return Err(CatalogError::ForeignKeyTypes {
+                name: k.name.clone(),
+                child: a.name.clone(),
+                parent: b.name.clone(),
+                child_ty: a.ty,
+                parent_ty: b.ty,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// An error if a row already in `table` violates the CHECK `name`.
+fn require_check(table: &str, name: &str, e: &Expr, row: &[Value]) -> Result<()> {
+    match e.eval(row)? {
+        Value::Bool(false) => Err(SqlError::new(
+            code::CHECK_VIOLATION,
+            format!("check constraint \"{name}\" of relation \"{table}\" is violated by some row"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Makes column `i` NOT NULL after checking the rows.

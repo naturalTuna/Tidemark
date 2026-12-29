@@ -555,7 +555,7 @@ fn index_row(
 }
 
 /// Key column types a foreign key can compare (after implicit casts).
-fn compatible_key_types(a: DataType, b: DataType) -> bool {
+pub fn compatible_key_types(a: DataType, b: DataType) -> bool {
     let text = |t| matches!(t, DataType::Text | DataType::Varchar(_) | DataType::Char(_));
     let num = |t| {
         matches!(

@@ -1840,6 +1840,8 @@ enum Clause {
     Frame,
     Check,
     Default,
+    /// USING of ALTER COLUMN ... TYPE.
+    Transform,
     /// FILTER of an aggregate.
     Filter,
     Returning,
@@ -1861,6 +1863,7 @@ impl Clause {
             Clause::Frame => "window ROWS",
             Clause::Check => "check constraints",
             Clause::Default => "DEFAULT expressions",
+            Clause::Transform => "transform expressions",
             Clause::Filter => "FILTER",
             Clause::Returning => "RETURNING",
             Clause::Having => "HAVING",
@@ -3740,6 +3743,62 @@ impl<'a> Binder<'a> {
         })
     }
 
+    /// Binds the value `ty` takes from the rows of `table` when it becomes
+    /// the type of column `i`: that of `using`, else of the column.
+    pub fn bind_transform(
+        &mut self,
+        table: &RelationInfo,
+        i: usize,
+        ty: DataType,
+        using: Option<&ast::Expr>,
+    ) -> Result<Expr> {
+        let c = &table.columns[i];
+        let b = match using {
+            Some(e) => {
+                self.bind_expr(e, &Self::table_scope(table, &table.name), Clause::Transform)?
+            }
+            None => BExpr::known(Expr::Column(i), c.ty),
+        };
+        coerce(b, ty, Coercion::Assignment).map_err(|e| {
+            cannot_convert(
+                e,
+                ty,
+                &match using {
+                    Some(_) => format!("result of USING clause for column \"{}\"", c.name),
+                    None => format!("column \"{}\"", c.name),
+                },
+            )
+        })
+    }
+
+    /// The text of `c`'s DEFAULT once its type is `ty`.
+    pub fn convert_default(&mut self, c: &Column, ty: DataType) -> Result<Option<String>> {
+        let Some(text) = &c.default else {
+            return Ok(None);
+        };
+        self.trusted = c.identity.is_some();
+        let b = self.bind_expr(&parse_expr(text)?, &Scope::default(), Clause::Default);
+        self.trusted = false;
+        let b = b?;
+        // An untyped literal is a value of the old type.
+        let untyped = matches!(b.ty, Ty::Unknown);
+        let b = match untyped {
+            true => BExpr::known(coerce(b, c.ty, Coercion::Assignment)?, c.ty),
+            false => b,
+        };
+        let new = coerce(b, ty, Coercion::Assignment)
+            .map_err(|e| cannot_convert(e, ty, &format!("default for column \"{}\"", c.name)))?;
+        let column = Column { ty, ..c.clone() };
+        let same = !untyped
+            || self
+                .bind_default(&column, &parse_expr(text)?)
+                .is_ok_and(|e| e == new);
+        Ok(Some(match same {
+            true => text.clone(),
+            false => format!("CAST({text} AS {})", c.ty),
+        }))
+    }
+
     fn table_scope(table: &RelationInfo, label: &str) -> Scope {
         scope_of(label, table.columns.iter().map(|c| (c.name.clone(), c.ty)))
     }
@@ -4090,6 +4149,12 @@ impl<'a> Binder<'a> {
         scope: &Scope,
         clause: Clause,
     ) -> Result<(Plan, Vec<OutCol>, Vec<Expr>)> {
+        if clause == Clause::Transform {
+            return Err(err(
+                code::FEATURE_NOT_SUPPORTED,
+                "cannot use subquery in transform expression",
+            ));
+        }
         if matches!(clause, Clause::Check | Clause::Default | Clause::Limit) {
             return Err(SqlError::unsupported(format!(
                 "a subquery in {}",
@@ -5479,6 +5544,17 @@ fn to_text(b: BExpr, what: &str) -> Result<Expr> {
             format!("operator does not exist: {} ~~ text ({what})", t.name()),
         )),
     }
+}
+
+/// The error of ALTER COLUMN ... TYPE for a value without an assignment cast.
+fn cannot_convert(e: SqlError, ty: DataType, what: &str) -> SqlError {
+    if e.code != code::DATATYPE_MISMATCH {
+        return e;
+    }
+    err(
+        code::DATATYPE_MISMATCH,
+        format!("{what} cannot be cast automatically to type {ty}"),
+    )
 }
 
 /// The type both sides of a comparison are converted to.

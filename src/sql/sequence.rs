@@ -26,6 +26,7 @@ use crate::catalog::{
     Catalog, CatalogError, Column, RelKind, RelationInfo, SequenceDef, SequenceInfo, SequenceType,
 };
 use crate::lock::LockMode;
+use crate::storage::backend::RelFileId;
 use crate::txn::Transaction;
 use crate::types::{DataType, Value};
 use crate::wal::recovery::FIRST_OID;
@@ -606,6 +607,34 @@ pub fn alter(s: &Session, txn: &mut Transaction, a: &Alter) -> Result<QueryResul
         cat.rewrite_sequence(txn, &info, state)?;
     }
     Ok(done)
+}
+
+/// Makes `ty` the type of the sequence `s`, as ALTER SEQUENCE ... AS does.
+pub fn change_type(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    s: &SequenceInfo,
+    ty: SequenceType,
+) -> Result<()> {
+    if s.def.ty == ty {
+        return Ok(());
+    }
+    txn.lock_relation(RelFileId(s.oid), LockMode::AccessExclusive)?;
+    let def = define(
+        &[ast::SequenceOptions::DataType(match ty {
+            SequenceType::SmallInt => ast::DataType::SmallInt(None),
+            SequenceType::Integer => ast::DataType::Integer(None),
+            SequenceType::BigInt => ast::DataType::BigInt(None),
+        })],
+        s.def.ty,
+        Some(&s.def),
+    )?;
+    let state =
+        sequence::read(cat.pool(), s.rel).map_err(|e| failed(e, SeqFunc::Nextval, &s.name))?;
+    within("RESTART", state.last_value, def.steps.min, def.steps.max)?;
+    cat.redefine_sequence(txn, s, &def)?;
+    let state = State::at(state.last_value, state.is_called);
+    Ok(cat.rewrite_sequence(txn, s, state)?)
 }
 
 /// The column OWNED BY names for the sequence `s` (PostgreSQL's

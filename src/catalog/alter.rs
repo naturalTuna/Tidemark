@@ -117,8 +117,9 @@ impl Catalog {
         Ok(())
     }
 
-    /// Makes `column` the definition of `table`'s column `i` (0-based). Its
-    /// type may not change: the rows are left alone.
+    /// Makes `column` the definition of `table`'s column `i` (0-based). The
+    /// rows are left alone: a type that is stored in another way is to be
+    /// followed by [`Catalog::rewrite`].
     pub fn change_column(
         &self,
         txn: &mut Transaction,
@@ -161,7 +162,8 @@ impl Catalog {
     /// Writes the rows of a table to a new file, changed by `f`, and builds
     /// its indexes anew. `old` is the table as its rows are now; the
     /// catalogs have its new definition already. As after PostgreSQL's
-    /// rewrites, a snapshot older than this transaction sees no rows.
+    /// rewrites, a snapshot older than this transaction sees no rows. Rows
+    /// that have become duplicates are [`CatalogError::DuplicateRows`].
     pub fn rewrite<E: From<CatalogError>>(
         &self,
         txn: &mut Transaction,
@@ -187,7 +189,11 @@ impl Catalog {
                 }
                 Ok(())
             };
-            Ok(write()?)
+            write().map_err(|e| match e {
+                CatalogError::UniqueViolation(n) => CatalogError::DuplicateRows(n),
+                e => e,
+            })?;
+            Ok(())
         })?;
         txn.next_command();
         Ok(())

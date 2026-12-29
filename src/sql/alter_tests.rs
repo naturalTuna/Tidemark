@@ -570,3 +570,147 @@ fn altering_from_an_older_snapshot_fails() {
         "1|2|3"
     );
 }
+#[test]
+fn alter_type_answers_as_postgres() {
+    check(
+        "create table t (id int primary key, a int, b varchar(5), c text default '5', d numeric(6,2), e timestamp, f serial, g int check (g > 0), h int not null default 7); create table p (k int primary key, u int unique); create table f (id int, k int references p, u bigint references p (u)); insert into t (id, a, b, c, d, e, g) values (1, 10, 'x', '1', 1.25, '2024-01-02 03:04:05', 1), (2, null, 'yy', '2', 2.5, null, 2), (3, 30, null, '3', null, null, null); insert into p values (1, 10), (2, 20); insert into f values (1, 1, 10), (2, null, 20); create index t_a on t (a); create index t_b on t (b); create table i (id int generated always as identity, v text); insert into i (v) values ('a'), ('b');",
+        &[
+            ("alter table t alter column a type bigint", ""),
+            ("select a from t where a = 30", "30"),
+            ("select a + 3000000000 from t where id = 1", "3000000010"),
+            ("alter table t alter a type smallint", ""),
+            ("alter table t alter a set data type text", ""),
+            ("select id from t where a = '10'", "1"),
+            (
+                "alter table t alter a type int",
+                "!42804: column \"a\" cannot be cast automatically to type integer",
+            ),
+            ("alter table t alter a type int using a::int + 1", ""),
+            ("select id, a from t order by id", "1|11\n2|NULL\n3|31"),
+            ("select id from t where a = 31", "3"),
+            (
+                "alter table t alter a type date",
+                "!42804: column \"a\" cannot be cast automatically to type date",
+            ),
+            (
+                "alter table t alter a type date using a",
+                "!42804: result of USING clause for column \"a\" cannot be cast automatically to type date",
+            ),
+            (
+                "alter table t alter b type varchar(1)",
+                "!22001: value too long for type character varying(1)",
+            ),
+            (
+                "alter table t alter b type varchar(1) using substr(b, 1, 1)",
+                "",
+            ),
+            ("select id, b from t order by id", "1|x\n2|y\n3|NULL"),
+            (
+                "insert into t (id, b) values (9, 'xx')",
+                "!22001: value too long for type character varying(1)",
+            ),
+            ("alter table t alter b type text", ""),
+            ("select id from t where b = 'y'", "2"),
+            (
+                "alter table t alter c type int",
+                "!42804: column \"c\" cannot be cast automatically to type integer",
+            ),
+            (
+                "alter table t alter c drop default, alter c type int using c::int",
+                "",
+            ),
+            ("select sum(c) from t", "6"),
+            (
+                "alter table t alter d type numeric(8,4), alter e type date",
+                "",
+            ),
+            (
+                "select d, e from t order by id",
+                "1.2500|2024-01-02\n2.5000|NULL\nNULL|NULL",
+            ),
+            ("alter table t alter d type int", ""),
+            ("select d from t order by id", "1\n3\nNULL"),
+            ("alter table t alter f type bigint", ""),
+            ("insert into t (id) values (4) returning f, h", "4|7"),
+            (
+                "alter table t alter g type text",
+                "!42883: operator does not exist: text > integer",
+            ),
+            ("select g from t order by id", "1\n2\nNULL\nNULL"),
+            ("alter table t alter g type bigint", ""),
+            (
+                "insert into t (id, g) values (5, -1)",
+                "!23514: new row for relation \"t\" violates check constraint \"t_g_check\"",
+            ),
+            (
+                "alter table t alter h type bigint using null",
+                "!23502: column \"h\" of relation \"t\" contains null values",
+            ),
+            ("alter table t alter h type numeric(5,1)", ""),
+            ("insert into t (id) values (6) returning h", "7.0"),
+            (
+                "alter table t alter id type bigint using 1",
+                "!23505: could not create unique index \"t_pkey\"",
+            ),
+            ("alter table t alter id type text", ""),
+            ("select id from t where id = '2'", "2"),
+            (
+                "alter table t alter nosuch type int",
+                "!42703: column \"nosuch\" of relation \"t\" does not exist",
+            ),
+            (
+                "alter table t alter a type int using nosuch",
+                "!42703: column \"nosuch\" does not exist",
+            ),
+            (
+                "alter table t alter a type int using count(a)",
+                "!42803: aggregate functions are not allowed in transform expressions",
+            ),
+            (
+                "alter table t alter a type int using (select 1)",
+                "!0A000: cannot use subquery in transform expression",
+            ),
+            ("alter table p alter k type bigint", ""),
+            (
+                "insert into f values (3, 3, null)",
+                "!23503: insert or update on table \"f\" violates foreign key constraint \"f_k_fkey\"",
+            ),
+            (
+                "alter table p alter k type text",
+                "!42804: foreign key constraint \"f_k_fkey\" cannot be implemented: key columns \"k\" and \"k\" are of incompatible types: integer and text",
+            ),
+            (
+                "alter table f alter k type text",
+                "!42804: foreign key constraint \"f_k_fkey\" cannot be implemented: key columns \"k\" and \"k\" are of incompatible types: text and bigint",
+            ),
+            ("alter table f alter u type int", ""),
+            (
+                "alter table p alter u type int using u + 1",
+                "!23503: insert or update on table \"f\" violates foreign key constraint \"f_u_fkey\"",
+            ),
+            (
+                "alter table f alter k type bigint using k + 5",
+                "!23503: insert or update on table \"f\" violates foreign key constraint \"f_k_fkey\"",
+            ),
+            ("select * from f order by id", "1|1|10\n2|NULL|20"),
+            ("alter table i alter id type smallint", ""),
+            ("insert into i (v) values ('c') returning id", "3"),
+            (
+                "alter table i alter id type text",
+                "!22023: identity column type must be smallint, integer, or bigint",
+            ),
+            ("alter table i alter id type bigint", ""),
+            ("insert into i (v) values ('d') returning id", "4"),
+            ("alter table t alter c type varchar(3) using c || 'z'", ""),
+            (
+                "select c from t where c is not null order by id",
+                "1z\n2z\n3z",
+            ),
+            ("alter table t alter c type char(6)", ""),
+            (
+                "select c, octet_length(c) from t where c is not null order by id",
+                "1z    |6\n2z    |6\n3z    |6",
+            ),
+        ],
+    );
+}

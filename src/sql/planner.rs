@@ -5,7 +5,7 @@
 //!    only from WHERE, into the nullable side only from ON; neither side of
 //!    a full join).
 //! 2. Scans whose filter has an equality or range condition on the leading
-//!    column(s) of an index become index scans (the whole filter is still
+//!    column(s) of an index, or an IN list on one, become index scans (the whole filter is still
 //!    rechecked on each row).
 //! 3. Joins with an equality between the two sides become hash joins.
 
@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{BinOp, Expr, SubPlan};
-use super::plan::{JoinKind, Plan};
+use super::plan::{JoinKind, KeyRange, Plan};
 use crate::access::btree::key::encode_key;
 use crate::catalog::{IndexInfo, RelationInfo};
 use crate::types::{DataType, Value};
@@ -377,11 +377,10 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
                 .as_ref()
                 .and_then(|f| choose_index(&table, &candidates, f))
             {
-                Some((pos, lower, upper)) => Plan::IndexScan {
+                Some((pos, ranges)) => Plan::IndexScan {
                     table,
                     index: Arc::new(candidates.swap_remove(pos)),
-                    lower,
-                    upper,
+                    ranges,
                     filter,
                 },
                 None => Plan::Scan { table, filter },
@@ -556,15 +555,37 @@ fn equi_key(p: &Expr, lw: usize) -> Option<(Expr, Expr)> {
     }
 }
 
-/// A condition `column op constant` usable as an index bound. The other
-/// side may be a value known only when the plan runs (`value` is `None`):
-/// an outer parameter of a correlated subquery, or a parameter of a
-/// prepared statement. The index is chosen with it, and the bounds are set
-/// for each run ([`bind_index_bounds`]).
+/// A condition `column op constant` or `column IN (constants)` usable as an
+/// index bound. The index is chosen with it, and the bounds are set for each
+/// run ([`bind_index_bounds`]) if a value is known only then.
 struct Cond<'a> {
     col: usize,
+    /// `Eq` for IN.
     op: BinOp,
-    value: Option<&'a Value>,
+    list: bool,
+    values: CondValues<'a>,
+}
+
+enum CondValues<'a> {
+    One(&'a Value),
+    /// The values of an IN list that are not NULL (which match nothing).
+    Many(Vec<&'a Value>),
+    /// Known only when the plan runs: an outer parameter of a correlated
+    /// subquery, or a parameter of a prepared statement.
+    RunTime,
+}
+
+impl Cond<'_> {
+    fn known(&self) -> bool {
+        !matches!(self.values, CondValues::RunTime)
+    }
+
+    fn single(&self) -> Option<&Value> {
+        match self.values {
+            CondValues::One(v) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `e` is a value known only when the plan runs: an outer
@@ -579,6 +600,36 @@ fn run_time_value(e: &Expr) -> bool {
 }
 
 fn index_cond(p: &Expr) -> Option<Cond<'_>> {
+    if let Expr::InList {
+        arg,
+        list,
+        negated: false,
+    } = p
+    {
+        let Expr::Column(col) = **arg else {
+            return None;
+        };
+        let mut known = Vec::with_capacity(list.len());
+        let mut run_time = false;
+        for e in list {
+            match e {
+                Expr::Const(v) if v.is_null() => {}
+                Expr::Const(v) => known.push(v),
+                e if run_time_value(e) => run_time = true,
+                _ => return None,
+            }
+        }
+        return Some(Cond {
+            col,
+            op: BinOp::Eq,
+            list: true,
+            values: if run_time {
+                CondValues::RunTime
+            } else {
+                CondValues::Many(known)
+            },
+        });
+    }
     let Expr::Binary { op, l, r } = p else {
         return None;
     };
@@ -588,29 +639,22 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
     ) {
         return None;
     }
-    match (l.as_ref(), r.as_ref()) {
-        (Expr::Column(c), Expr::Const(v)) if !v.is_null() => Some(Cond {
-            col: *c,
-            op: *op,
-            value: Some(v),
-        }),
-        (Expr::Const(v), Expr::Column(c)) if !v.is_null() => Some(Cond {
-            col: *c,
-            op: op.commute(),
-            value: Some(v),
-        }),
-        (Expr::Column(c), p) if run_time_value(p) => Some(Cond {
-            col: *c,
-            op: *op,
-            value: None,
-        }),
-        (p, Expr::Column(c)) if run_time_value(p) => Some(Cond {
-            col: *c,
-            op: op.commute(),
-            value: None,
-        }),
-        _ => None,
-    }
+    let (col, op, value) = match (l.as_ref(), r.as_ref()) {
+        (Expr::Column(c), v) => (*c, *op, v),
+        (v, Expr::Column(c)) => (*c, op.commute(), v),
+        _ => return None,
+    };
+    let values = match value {
+        Expr::Const(v) if !v.is_null() => CondValues::One(v),
+        e if run_time_value(e) => CondValues::RunTime,
+        _ => return None,
+    };
+    Some(Cond {
+        col,
+        op,
+        list: false,
+        values,
+    })
 }
 
 /// Splits an index scan's `filter` into the conjuncts that bound the index
@@ -620,27 +664,30 @@ pub fn index_quals(index: &IndexInfo, filter: &Expr) -> (Vec<Expr>, Vec<Expr>) {
     let mut rest = Vec::new();
     conjuncts(filter.clone(), &mut rest);
     let mut used = Vec::new();
-    let take = |rest: &mut Vec<Expr>, used: &mut Vec<Expr>, col: usize, eq: bool| {
-        let mut taken = false;
-        let mut i = 0;
-        while i < rest.len() {
-            let hit =
-                index_cond(&rest[i]).is_some_and(|c| c.col == col && (c.op == BinOp::Eq) == eq);
-            if hit && !(eq && taken) {
-                used.push(rest.remove(i));
-                taken = true;
-            } else {
-                i += 1;
-            }
-        }
-        taken
-    };
+    let mut listed = false;
     for &c in &index.columns {
         let col = usize::from(c) - 1;
-        if !take(&mut rest, &mut used, col, true) {
-            take(&mut rest, &mut used, col, false);
-            break;
+        let conds: Vec<Option<Cond>> = rest.iter().map(index_cond).collect();
+        let here = |i: &usize| conds[*i].as_ref().is_some_and(|c| c.col == col);
+        let list = |i: &usize| conds[*i].as_ref().is_some_and(|c| c.list);
+        let (eqs, ranges): (Vec<usize>, Vec<usize>) = (0..rest.len())
+            .filter(here)
+            .partition(|&i| conds[i].as_ref().is_some_and(|c| c.op == BinOp::Eq));
+        let eq = eqs
+            .iter()
+            .find(|i| !list(i))
+            .or_else(|| eqs.first().filter(|_| !listed))
+            .copied();
+        if let Some(i) = eq {
+            listed |= list(&i);
+            used.push(rest.remove(i));
+            continue;
         }
+        let at = used.len();
+        for i in ranges.into_iter().rev() {
+            used.insert(at, rest.remove(i));
+        }
+        break;
     }
     (used, rest)
 }
@@ -672,81 +719,115 @@ fn encode(types: &[DataType], values: &[Value]) -> Option<Vec<u8>> {
     Some(k)
 }
 
-/// The position of the chosen index in the candidates, and its key bounds.
-type IndexChoice = (usize, Bound<Vec<u8>>, Bound<Vec<u8>>);
+/// The position of the chosen index in the candidates, and its key ranges.
+type IndexChoice = (usize, Vec<KeyRange>);
 
 /// Picks the index with the most leading columns fixed by equalities
-/// (then one with a range on the next column) and builds its key bounds.
+/// (rather one without an IN among them, then one with a range on the next
+/// column) and builds its key ranges. An IN gives a range for each of its
+/// values; only one is used, so that they do not multiply.
 fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> Option<IndexChoice> {
     let mut preds = Vec::new();
     conjunct_refs(filter, &mut preds);
     let conds: Vec<Cond> = preds.iter().filter_map(|p| index_cond(p)).collect();
-    let mut best: Option<((usize, bool), IndexChoice)> = None;
+    let mut best: Option<((usize, bool, bool), IndexChoice)> = None;
     for (pos, idx) in indexes.iter().enumerate() {
         let cols: Vec<usize> = idx.columns.iter().map(|&c| usize::from(c) - 1).collect();
         let mut types = Vec::new();
-        let mut values = Vec::new();
+        // The values of the leading columns, one set per range.
+        let mut fixed: Vec<Vec<Value>> = vec![Vec::new()];
+        let mut listed = false;
         // Whether every bound value is known now.
         let mut known = true;
         for &c in &cols {
             // A known value first: it can bound the scan.
             let Some(eq) = conds
                 .iter()
-                .filter(|k| k.col == c && k.op == BinOp::Eq)
-                .max_by_key(|k| k.value.is_some())
+                .filter(|k| k.col == c && k.op == BinOp::Eq && !(k.list && listed))
+                .max_by_key(|k| (!k.list, k.known()))
             else {
                 break;
             };
+            listed |= eq.list;
             types.push(key_type(table.columns[c].ty));
-            match &eq.value {
-                Some(v) => values.push((*v).clone()),
-                None => known = false,
+            match &eq.values {
+                CondValues::One(v) => fixed.iter_mut().for_each(|f| f.push((*v).clone())),
+                CondValues::Many(vs) => {
+                    fixed = vs
+                        .iter()
+                        .flat_map(|v| {
+                            fixed.iter().map(|f| {
+                                let mut f = f.clone();
+                                f.push((*v).clone());
+                                f
+                            })
+                        })
+                        .collect();
+                }
+                CondValues::RunTime => known = false,
             }
         }
         let eqs = types.len();
-        let prefix = if known {
-            let Some(prefix) = encode(&types, &values) else {
-                continue;
-            };
-            Some(prefix)
-        } else {
-            None
+        let next: Vec<&Cond> = match cols.get(eqs) {
+            Some(&next) => {
+                types.push(key_type(table.columns[next].ty));
+                conds
+                    .iter()
+                    .filter(|k| k.col == next && k.op != BinOp::Eq)
+                    .collect()
+            }
+            None => Vec::new(),
         };
+        let mut ranged = !next.is_empty();
         // Bounds to set when the subquery runs: a full scan of the index
         // until then (the filter rechecks every row).
-        let (mut lower, mut upper) = match &prefix {
-            Some(p) if eqs > 0 => (Bound::Included(p.clone()), successor(p)),
-            _ => (Bound::Unbounded, Bound::Unbounded),
-        };
-        let mut ranged = false;
-        if let Some(&next) = cols.get(eqs) {
-            let mut t = types.clone();
-            t.push(key_type(table.columns[next].ty));
-            for k in conds.iter().filter(|k| k.col == next && k.op != BinOp::Eq) {
-                let (Some(value), true) = (k.value, known) else {
-                    ranged = true;
-                    continue;
+        let mut ranges = vec![(Bound::Unbounded, Bound::Unbounded)];
+        if known {
+            let Some(mut keyed) = fixed
+                .into_iter()
+                .map(|f| Some((encode(&types[..eqs], &f)?, f)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            keyed.dedup_by(|a, b| a.0 == b.0);
+            ranges.clear();
+            for (prefix, values) in keyed {
+                let (mut lower, mut upper) = if eqs > 0 {
+                    (Bound::Included(prefix.clone()), successor(&prefix))
+                } else {
+                    (Bound::Unbounded, Bound::Unbounded)
                 };
-                let mut v = values.clone();
-                v.push(value.clone());
-                let Some(key) = encode(&t, &v) else {
-                    continue;
-                };
-                ranged = true;
-                match k.op {
-                    BinOp::Gt => lower = tighter_lower(lower, Bound::Included(after(&key))),
-                    BinOp::GtEq => lower = tighter_lower(lower, Bound::Included(key)),
-                    BinOp::Lt => upper = tighter_upper(upper, Bound::Excluded(key)),
-                    _ => upper = tighter_upper(upper, successor(&key)),
+                let mut bounded = false;
+                for k in &next {
+                    let Some(value) = k.single() else {
+                        bounded = true;
+                        continue;
+                    };
+                    let mut v = values.clone();
+                    v.push(value.clone());
+                    let Some(key) = encode(&types, &v) else {
+                        continue;
+                    };
+                    bounded = true;
+                    match k.op {
+                        BinOp::Gt => lower = tighter_lower(lower, Bound::Included(after(&key))),
+                        BinOp::GtEq => lower = tighter_lower(lower, Bound::Included(key)),
+                        BinOp::Lt => upper = tighter_upper(upper, Bound::Excluded(key)),
+                        _ => upper = tighter_upper(upper, successor(&key)),
+                    }
                 }
+                ranged &= bounded;
+                ranges.push((lower, upper));
             }
         }
         if eqs == 0 && !ranged {
             continue;
         }
-        let score = (eqs, ranged);
+        let score = (eqs, !listed, ranged);
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, (pos, lower, upper)));
+            best = Some((score, (pos, ranges)));
         }
     }
     best.map(|(_, c)| c)
@@ -760,14 +841,12 @@ pub fn bind_index_bounds(plan: &mut Plan) {
     if let Plan::IndexScan {
         table,
         index,
-        lower,
-        upper,
+        ranges,
         filter: Some(f),
     } = plan
-        && let Some((_, l, u)) = choose_index(table, std::slice::from_ref(index), f)
+        && let Some((_, r)) = choose_index(table, std::slice::from_ref(index), f)
     {
-        *lower = l;
-        *upper = u;
+        *ranges = r;
     }
     for i in plan.inputs_mut() {
         bind_index_bounds(i);

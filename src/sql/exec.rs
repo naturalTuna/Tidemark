@@ -15,7 +15,7 @@ use super::expr::{
     BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, in_set, is_true,
 };
 use super::lock_rows::LockRows;
-use super::plan::{AggCall, AggFunc, JoinKind, Plan, SortKey, tid_value};
+use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, SortKey, tid_value};
 use super::window::Window;
 use crate::access::btree::BTree;
 use crate::access::heap::HeapFile;
@@ -179,8 +179,8 @@ impl Operator for SeqScan {
     }
 }
 
-/// Index scan: TIDs in key order from the index range, each fetched from
-/// the heap if visible. The TIDs of the range are collected when the scan
+/// Index scan: TIDs in key order from the index ranges, each fetched from
+/// the heap if visible. The TIDs of the ranges are collected when the scan
 /// opens (no long-lived index position).
 pub struct IndexScan {
     heap: HeapFile,
@@ -219,17 +219,19 @@ impl IndexScan {
         heap: HeapFile,
         desc: TupleDesc,
         tree: &BTree,
-        lower: std::ops::Bound<Vec<u8>>,
-        upper: std::ops::Bound<Vec<u8>>,
+        ranges: &[KeyRange],
         filter: Option<Expr>,
         env: Arc<ExecEnv>,
     ) -> Result<Self> {
         let mut tids = Vec::new();
-        for e in tree.scan_tids(lower, upper)? {
-            if tids.len().is_multiple_of(CHECK_EVERY) {
-                env.check()?;
+        for (lower, upper) in ranges {
+            env.check()?;
+            for e in tree.scan_tids(lower.clone(), upper.clone())? {
+                if tids.len().is_multiple_of(CHECK_EVERY) {
+                    env.check()?;
+                }
+                tids.push(e?.1);
             }
-            tids.push(e?.1);
         }
         Ok(Self {
             heap,
@@ -301,8 +303,7 @@ pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
         Plan::IndexScan {
             table,
             index,
-            lower,
-            upper,
+            ranges,
             filter,
         } => {
             let heap = HeapFile::open(table.rel, env.pool.clone())?;
@@ -311,8 +312,7 @@ pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
                 heap,
                 table.desc(),
                 &tree,
-                lower.clone(),
-                upper.clone(),
+                ranges,
                 filter.clone(),
                 env.clone(),
             )?))

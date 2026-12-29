@@ -841,6 +841,13 @@ fn index_scans_are_chosen_and_agree_with_seq_scans() {
         ("b = 'toolong'", "t_ba"),
         ("c = 3", "t_c"),
         ("c > 5.5", "t_c"),
+        ("a IN (5, 3, 5, NULL, 1000)", "t_a"),
+        ("b IN ('y', 'zz') AND a = 4", "t_ba"),
+        ("b = 'y' AND a IN (4, 7, 10)", "t_ba"),
+        ("b IN ('x', 'zz') AND a > 95", "t_ba"),
+        ("b IN ('x', 'zz') AND a IN (4, 7, 10)", "t_a"),
+        ("a IN (1, 2, 3) AND a = 2", "t_a"),
+        ("a IN (1, 2, 3) AND b = 'toolong'", "t_ba"),
     ];
     for (cond, index) in cases {
         let sql = format!("SELECT a, b, c FROM t WHERE {cond} ORDER BY a, b, c");
@@ -861,7 +868,15 @@ fn index_scans_are_chosen_and_agree_with_seq_scans() {
         assert!(!got.is_empty() || cond.contains("toolong"), "{cond}");
         assert_eq!(got, q(&mut s, &seq_sql), "{cond}");
     }
-    for cond in ["a + 1 = 5", "a IS NULL", "a <> 5", "c = a"] {
+    assert!(q(&mut s, "SELECT a FROM t WHERE a IN (NULL, NULL)").is_empty());
+    for cond in [
+        "a + 1 = 5",
+        "a IS NULL",
+        "a <> 5",
+        "c = a",
+        "a NOT IN (1, 2)",
+        "a IN (1, c)",
+    ] {
         let n = plan_nodes(&mut s, &format!("SELECT * FROM t WHERE {cond}"));
         assert!(n.contains(&"Scan t".to_owned()), "{cond}: {n:?}");
     }

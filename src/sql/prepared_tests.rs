@@ -261,14 +261,10 @@ fn index_scans(b: &super::binder::Bound) -> Vec<(String, bool)> {
     };
     let mut out = Vec::new();
     plan.walk(&mut |p| {
-        if let Plan::IndexScan {
-            index,
-            lower,
-            upper,
-            ..
-        } = p
-        {
-            let set = !matches!(lower, B::Unbounded) && !matches!(upper, B::Unbounded);
+        if let Plan::IndexScan { index, ranges, .. } = p {
+            let set = ranges
+                .iter()
+                .all(|(l, u)| !matches!(l, B::Unbounded) && !matches!(u, B::Unbounded));
             out.push((index.name.clone(), set));
         }
     });
@@ -323,6 +319,22 @@ fn the_generic_plan_keeps_the_index_and_bounds_it_per_execution() {
     // with a custom plan.
     let e = exec(&mut s, &mut sel, &[Some("x"), Some("0")]).unwrap_err();
     assert_eq!(e.code, code::INVALID_TEXT_REPRESENTATION);
+
+    // An IN list: one range of keys for each value that is not NULL.
+    let mut list = prepare(
+        "SELECT a, b FROM t WHERE a IN ($1, $2, 3) ORDER BY a, b",
+        &[0, 23],
+    );
+    assert_eq!(
+        run(&mut s, &mut list, &[Some("2"), Some("2")]),
+        rows(&[&["2", "3"], &["3", "9"]])
+    );
+    let generic = &list.cache.entry.as_ref().unwrap().bound;
+    assert_eq!(index_scans(generic), vec![("t_a_b".to_owned(), false)]);
+    assert_eq!(
+        run(&mut s, &mut list, &[None, Some("1")]),
+        rows(&[&["1", "1"], &["1", "5"], &["3", "9"]])
+    );
 
     // Text equality, in a subquery and in DML.
     let mut sub = prepare(

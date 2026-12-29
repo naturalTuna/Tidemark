@@ -1,4 +1,5 @@
 use super::error::code;
+use super::func_tests::answer;
 use super::tests::{db, fails, ok, q};
 
 fn plan(s: &mut super::Session, sql: &str) -> Vec<String> {
@@ -240,5 +241,33 @@ fn explain_analyze_runs_changes() {
     assert_eq!(
         q(&mut s, "SELECT id, x FROM a ORDER BY id"),
         [["1", "10"], ["2", "20"]]
+    );
+}
+
+#[test]
+fn explain_shows_an_in_list_as_an_index_condition() {
+    let db = db();
+    let mut s = db.session();
+    s.execute("CREATE TABLE t (a INT, b INT); CREATE INDEX t_a_b ON t (a, b)")
+        .unwrap();
+    let mut plan = |cond: &str| {
+        answer(&mut s, &format!("EXPLAIN SELECT 1 FROM t WHERE {cond}"))
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    assert_eq!(
+        plan("a IN (1, 2) AND b > 3"),
+        "Index Scan using t_a_b on t; Index Cond: ((a IN (1, 2)) AND (b > 3))"
+    );
+    assert_eq!(
+        plan("a IN (1, 2) AND b IN (3, 4)"),
+        "Index Scan using t_a_b on t; Index Cond: (a IN (1, 2)); Filter: (b IN (3, 4))"
+    );
+    assert_eq!(
+        plan("a IN (1, 2) AND a = 2 AND b < 9 AND b > 3"),
+        "Index Scan using t_a_b on t; \
+         Index Cond: ((a = 2) AND (b < 9) AND (b > 3)); Filter: (a IN (1, 2))"
     );
 }

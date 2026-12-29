@@ -22,6 +22,9 @@ pub struct OutCol {
     pub ty: DataType,
 }
 
+/// The lower and upper bound (encoded key prefixes) of a range of an index.
+pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
@@ -249,13 +252,13 @@ pub enum Plan {
         table: Arc<RelationInfo>,
         filter: Option<Expr>,
     },
-    /// Rows found through `index` between the key bounds (encoded key
-    /// prefixes); `filter` rechecks the whole predicate.
+    /// Rows found through `index` in `ranges` of keys (disjoint and in key
+    /// order; several for `column IN (...)`); `filter` rechecks the whole
+    /// predicate.
     IndexScan {
         table: Arc<RelationInfo>,
         index: Arc<IndexInfo>,
-        lower: Bound<Vec<u8>>,
-        upper: Bound<Vec<u8>>,
+        ranges: Vec<KeyRange>,
         filter: Option<Expr>,
     },
     /// Constant rows (VALUES, or one empty row for SELECT without FROM).

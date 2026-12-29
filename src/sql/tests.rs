@@ -13,7 +13,7 @@ use crate::wal::{Engine, WalConfig};
 
 const FENCE: FenceToken = FenceToken::new(1);
 
-fn cfg() -> WalConfig {
+pub(super) fn cfg() -> WalConfig {
     WalConfig {
         timeline: 1,
         segment_size: 256 * 1024,

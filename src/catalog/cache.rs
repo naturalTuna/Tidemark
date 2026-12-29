@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use super::{ConstraintInfo, Grant, IndexInfo, RelationInfo, UserInfo};
+use super::{ConstraintInfo, Grant, IndexInfo, RelationInfo, SequenceDef, UserInfo};
 
 /// Entries above this count empty the cache (bounds memory, including
 /// negative entries for names that do not exist).
@@ -39,6 +39,7 @@ pub(super) enum Key {
     Referencing(u32),
     User(String),
     Grants(u32),
+    Sequence(u32),
 }
 
 /// A cached lookup result (`None`: no such object).
@@ -49,6 +50,7 @@ pub(super) enum Entry {
     Constraints(Vec<ConstraintInfo>),
     User(Option<UserInfo>),
     Grants(Vec<Grant>),
+    Sequence(SequenceDef),
 }
 
 #[derive(Debug, Default)]

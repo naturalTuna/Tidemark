@@ -2,6 +2,7 @@
 
 pub mod btree;
 pub mod heap;
+pub mod sequence;
 pub mod tuple;
 pub mod undo;
 pub mod visibility;
@@ -21,6 +22,9 @@ pub enum RedoError {
     #[error(transparent)]
     Clog(#[from] crate::txn::clog::ClogError),
 
+    #[error(transparent)]
+    Sequence(#[from] sequence::SequenceError),
+
     #[error("record of rmgr {0:?} has no page redo")]
     NoPageRedo(RmgrId),
 }
@@ -33,6 +37,7 @@ pub fn redo_block(rec: &Record, idx: usize, page: &mut [u8]) -> Result<(), RedoE
         RmgrId::Heap => Ok(heap::redo(rec.info, idx, block, page)?),
         RmgrId::Btree => Ok(btree::redo(rec, idx, page)?),
         RmgrId::Xact => Ok(crate::txn::clog::redo(rec, page)?),
+        RmgrId::Sequence => Ok(sequence::redo(rec.info, block, page)?),
         RmgrId::Xlog | RmgrId::Smgr => Err(RedoError::NoPageRedo(rec.rmgr)),
     }
 }

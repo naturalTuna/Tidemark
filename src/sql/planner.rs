@@ -112,7 +112,7 @@ fn shift_left(e: &Expr, by: usize) -> Expr {
 }
 
 /// `e` over a projection's output rewritten over its input.
-fn inline(e: &Expr, exprs: &[Expr]) -> Expr {
+pub(super) fn inline(e: &Expr, exprs: &[Expr]) -> Expr {
     match e {
         Expr::Column(i) => exprs[*i].clone(),
         e => e
@@ -132,8 +132,21 @@ fn filtered(plan: Plan, preds: Vec<Expr>) -> Plan {
 }
 
 /// Pushes the conjuncts `preds` (over `plan`'s output) into `plan`.
-fn push(plan: Plan, mut preds: Vec<Expr>) -> Plan {
+fn push(plan: Plan, preds: Vec<Expr>) -> Plan {
+    // How often a volatile condition is evaluated must not change.
+    let (above, mut preds): (Vec<_>, Vec<_>) = preds.into_iter().partition(Expr::is_volatile);
+    if !above.is_empty() {
+        return filtered(push(plan, preds), above);
+    }
     match plan {
+        // The conditions stay above expressions they would evaluate again.
+        Plan::Project { input, exprs } if exprs.iter().any(Expr::is_volatile) => filtered(
+            Plan::Project {
+                input: Box::new(push(*input, Vec::new())),
+                exprs,
+            },
+            preds,
+        ),
         Plan::Filter { input, pred } => {
             conjuncts(pred, &mut preds);
             push(*input, preds)

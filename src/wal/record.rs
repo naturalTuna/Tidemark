@@ -69,6 +69,8 @@ pub enum RmgrId {
     Btree = 3,
     /// Transaction commit/abort and commit log pages.
     Xact = 4,
+    /// Sequence pages.
+    Sequence = 5,
 }
 
 impl RmgrId {
@@ -79,6 +81,7 @@ impl RmgrId {
             2 => Some(Self::Heap),
             3 => Some(Self::Btree),
             4 => Some(Self::Xact),
+            5 => Some(Self::Sequence),
             _ => None,
         }
     }

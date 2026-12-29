@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::datum::{format_value, parse_value};
 use super::error::{Result, SqlError, code};
 use super::plan::Plan;
+use super::sequence::SeqCall;
 use crate::types::numeric::ToIntError;
 use crate::types::{DataType, Numeric, Value};
 
@@ -199,6 +200,8 @@ pub enum Expr {
     /// column of the enclosing query's row. Replaced by a constant before
     /// each run of the subquery (`exec::eval_correlated`).
     OuterParam(usize),
+    /// nextval() and the like. Volatile: each evaluation counts.
+    Sequence(Box<SeqCall>),
 }
 
 /// A subquery in an expression. One that reads nothing of the enclosing
@@ -527,6 +530,7 @@ impl Expr {
             Expr::Param(_) | Expr::TxnStart | Expr::OuterParam(_) => {
                 return Err(SqlError::internal("unbound parameter"));
             }
+            Expr::Sequence(c) => c.eval(row)?,
             Expr::SubPlan(sp) => match (&sp.kind, &sp.result) {
                 (_, Some(SubResult::PerRow(c))) => return super::exec::eval_correlated(sp, c, row),
                 (SubKind::Scalar | SubKind::Exists, Some(SubResult::Value(v))) => v.clone(),
@@ -696,11 +700,18 @@ impl Expr {
         })
     }
 
-    /// Whether the expression reads no input columns.
+    /// Whether the expression reads no input columns and has one value.
     pub fn is_constant(&self) -> bool {
         let mut cols = false;
         self.walk(&mut |e| cols |= matches!(e, Expr::Column(_)));
-        !cols
+        !cols && !self.is_volatile()
+    }
+
+    /// Whether evaluating the expression again gives another result.
+    pub fn is_volatile(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |e| found |= matches!(e, Expr::Sequence(_)));
+        found
     }
 
     /// Calls `f` on this expression and every subexpression.
@@ -742,6 +753,7 @@ impl Expr {
                     e.walk(f);
                 }
             }
+            Expr::Sequence(c) => c.args.iter().for_each(|e| e.walk(f)),
             // The subquery's own plan reads its own rows, not this one's;
             // its parameters read this row.
             Expr::SubPlan(sp) => {
@@ -793,6 +805,7 @@ impl Expr {
                 list.iter_mut().try_for_each(f)
             }
             Expr::Coalesce(args) | Expr::Func { args, .. } => args.iter_mut().try_for_each(f),
+            Expr::Sequence(c) => c.args.iter_mut().try_for_each(f),
             Expr::SubPlan(sp) => {
                 let sp = &mut **sp;
                 if let SubKind::In(arg) = &mut sp.kind {
@@ -910,6 +923,11 @@ impl Expr {
                 func: *func,
                 args: args.iter().map(|e| Ok(*b(e)?)).collect::<Result<_>>()?,
             },
+            Expr::Sequence(c) => {
+                let mut c = c.clone();
+                c.args = c.args.iter().map(|e| Ok(*b(e)?)).collect::<Result<_>>()?;
+                Expr::Sequence(c)
+            }
             Expr::SubPlan(sp) => {
                 let mut sp = sp.clone();
                 if let SubKind::In(arg) = &sp.kind {

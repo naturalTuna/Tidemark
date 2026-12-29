@@ -36,6 +36,7 @@ use super::expr::{Expr, is_true};
 use super::params::{self, CachedPlan, ParamType, PlanCache};
 use super::plan::{OutCol, Plan};
 use super::planner;
+use super::sequence::{self, SessionSequences};
 use super::settings::{self, ServerSetting, Settings};
 use super::sysviews;
 use super::writer::{TableWriter, Writer};
@@ -132,6 +133,8 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::Truncate { .. } => "TRUNCATE TABLE",
             Utility::CreateIndex { .. } => "CREATE INDEX",
             Utility::DropIndex { .. } => "DROP INDEX",
+            Utility::CreateSequence { .. } => "CREATE SEQUENCE",
+            Utility::DropSequence { .. } => "DROP SEQUENCE",
             Utility::Vacuum { .. } => "VACUUM",
             Utility::SwitchWal { .. } => "pg_switch_wal()",
             Utility::Sleep { .. } | Utility::SignalBackend { .. } | Utility::ReloadConf { .. } => {
@@ -356,6 +359,7 @@ impl Database {
             interrupt,
             cancel_key,
             params: RefCell::new(None),
+            sequences: Arc::default(),
         }
     }
 
@@ -558,6 +562,7 @@ pub struct Session {
     cancel_key: i32,
     /// The prepared statement being run by [`Session::run_prepared`].
     params: RefCell<Option<ParamCtx>>,
+    sequences: Arc<SessionSequences>,
 }
 
 /// A prepared statement's execution: its parameters and cached plan.
@@ -782,6 +787,7 @@ impl Session {
             stats: &self.db.stats,
             activity: &self.db.activity,
             locks: &self.db.locks,
+            sequences: &self.sequences,
             user: &self.user,
             database: &self.database,
             pid: self.pid,
@@ -1785,6 +1791,16 @@ impl Session {
 
     fn run_in(&self, txn: &mut Transaction, kind: &Kind<'_>) -> Result<QueryResult> {
         txn.statement_snapshot();
+        let r = self.execute_kind(txn, kind);
+        // A sequence value must not come back after a crash: the commit
+        // waits for the WAL if the transaction has an xid.
+        if self.sequences.take_unflushed() && r.is_ok() {
+            txn.write_xid()?;
+        }
+        r
+    }
+
+    fn execute_kind(&self, txn: &mut Transaction, kind: &Kind<'_>) -> Result<QueryResult> {
         match kind {
             Kind::Utility(u) => self.utility(txn, u),
             Kind::Copy(stmt, input) => self.copy(txn, stmt, *input),
@@ -1916,6 +1932,14 @@ impl Session {
                     }
                 }
                 Ok(r)
+            }
+            Utility::CreateSequence {
+                name,
+                def,
+                if_not_exists,
+            } => sequence::create(self, txn, name, def, *if_not_exists),
+            Utility::DropSequence { names, if_exists } => {
+                sequence::drop(self, txn, names, *if_exists)
             }
             Utility::Truncate { names, cascade } => self.truncate(txn, names, *cascade),
             Utility::CreateIndex {
@@ -3089,6 +3113,8 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
                 | Utility::Truncate { .. }
                 | Utility::CreateIndex { .. }
                 | Utility::DropIndex { .. }
+                | Utility::CreateSequence { .. }
+                | Utility::DropSequence { .. }
                 | Utility::CreateRole { .. }
                 | Utility::AlterRole { .. }
                 | Utility::DropRole { .. }

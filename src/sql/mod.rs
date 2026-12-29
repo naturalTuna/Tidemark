@@ -20,6 +20,7 @@ pub mod params;
 pub mod plan;
 pub mod planner;
 pub mod ri;
+pub mod sequence;
 pub mod session;
 pub mod settings;
 pub mod sysviews;
@@ -44,6 +45,8 @@ mod lock_tests;
 mod prepared_tests;
 #[cfg(test)]
 mod savepoint_tests;
+#[cfg(test)]
+mod sequence_tests;
 #[cfg(test)]
 mod subquery_tests;
 #[cfg(test)]

@@ -4,6 +4,7 @@
 use crate::access::btree::BTreeError;
 use crate::access::btree::key::KeyError;
 use crate::access::heap::HeapError;
+use crate::access::sequence::SequenceError;
 use crate::access::tuple::TupleError;
 use crate::buffer::BufferError;
 use crate::catalog::CatalogError;
@@ -90,6 +91,8 @@ pub mod code {
     pub const IO_ERROR: &str = "58030";
     pub const UNDEFINED_FILE: &str = "58P01";
     pub const INVALID_NAME: &str = "42602";
+    pub const SEQUENCE_GENERATOR_LIMIT_EXCEEDED: &str = "2200H";
+    pub const INVALID_GRANT_OPERATION: &str = "0LP01";
     pub const DUPLICATE_FILE: &str = "58P02";
     pub const READ_ONLY_SQL_TRANSACTION: &str = "25006";
     pub const CANNOT_CONNECT_NOW: &str = "57P03";
@@ -287,6 +290,10 @@ impl From<CatalogError> for SqlError {
             CatalogError::BTree(b) => b.into(),
             CatalogError::Tuple(t) => t.into(),
             CatalogError::Key(k) => k.into(),
+            CatalogError::Sequence(SequenceError::Buffer(BufferError::Dropped { .. })) => {
+                Self::recovery_conflict()
+            }
+            CatalogError::Sequence(_) => Self::internal(msg),
             CatalogError::Transaction(t) => t.into(),
             CatalogError::Vacuum(v) => v.into(),
             CatalogError::Interrupted(i) => i.into(),

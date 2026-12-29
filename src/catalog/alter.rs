@@ -76,7 +76,7 @@ impl Catalog {
     }
 
     /// The rows of a system table whose index `idx` starts with `oid`.
-    fn rows_of(
+    pub(super) fn rows_of(
         &self,
         txn: &mut Transaction,
         idx: RelFileId,

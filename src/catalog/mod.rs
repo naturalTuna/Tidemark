@@ -12,9 +12,11 @@ mod alter;
 mod cache;
 mod privilege;
 pub mod schema;
+mod sequence;
 
 pub use cache::CacheStats;
 pub use privilege::{Grant, PUBLIC_OID, Privileges};
+pub use sequence::{SequenceDef, SequenceInfo, SequenceType};
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -47,6 +49,9 @@ pub enum CatalogError {
 
     #[error(transparent)]
     Tuple(#[from] TupleError),
+
+    #[error(transparent)]
+    Sequence(#[from] crate::access::sequence::SequenceError),
 
     #[error(transparent)]
     Key(#[from] KeyError),
@@ -145,6 +150,7 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 pub enum RelKind {
     Table,
     Index,
+    Sequence,
 }
 
 /// A column of a table.
@@ -266,7 +272,7 @@ pub struct RelationInfo {
     pub name: String,
     pub kind: RelKind,
     pub rel: RelFileId,
-    /// Columns in order (empty for indexes).
+    /// Columns in order (of a table).
     pub columns: Vec<Column>,
     /// The owning role's oid (0 for an index: its table's owner owns it).
     pub owner: u32,
@@ -575,6 +581,7 @@ fn desc_of(table: RelFileId) -> Result<TupleDesc> {
         SYS_CONSTRAINT => constraint_desc(),
         SYS_USER => user_desc(),
         SYS_PRIVILEGE => privilege_desc(),
+        SYS_SEQUENCE => sequence_desc(),
         _ => return Err(CatalogError::Corrupt("not a system table")),
     })
 }
@@ -592,6 +599,7 @@ pub struct Catalog {
     constraint: HeapFile,
     user: HeapFile,
     privilege: HeapFile,
+    sequence: HeapFile,
     indexes: Vec<(SysIndex, BTree)>,
     /// `None` on a reader node: replayed catalog changes do not advance a
     /// generation there.
@@ -646,6 +654,7 @@ impl Catalog {
             constraint: HeapFile::open(SYS_CONSTRAINT, pool.clone())?,
             user: HeapFile::open(SYS_USER, pool.clone())?,
             privilege: HeapFile::open(SYS_PRIVILEGE, pool.clone())?,
+            sequence: HeapFile::open(SYS_SEQUENCE, pool.clone())?,
             indexes,
             cache: engine.as_ref().map(|_| CatalogCache::default()),
             pool,
@@ -678,6 +687,7 @@ impl Catalog {
             SYS_CONSTRAINT => &self.constraint,
             SYS_USER => &self.user,
             SYS_PRIVILEGE => &self.privilege,
+            SYS_SEQUENCE => &self.sequence,
             _ => return Err(CatalogError::Corrupt("not a system table")),
         })
     }
@@ -1616,23 +1626,33 @@ impl Catalog {
 
     /// All tables (system tables included), by oid, as `txn` sees them.
     pub fn tables(&self, txn: &mut Transaction) -> Result<Vec<RelationInfo>> {
-        let snap = txn.snapshot();
-        let me = Me {
-            xid: txn.xid(),
-            cid: txn.command_id(),
-        };
+        let v = View::of(txn);
+        self.relations_of_kind(txn, &v, RELKIND_TABLE)
+    }
+
+    /// The same, committed since the transaction's snapshot or not.
+    pub fn latest_tables(&self, txn: &mut Transaction) -> Result<Vec<RelationInfo>> {
+        let v = self.latest(txn);
+        self.relations_of_kind(txn, &v, RELKIND_TABLE)
+    }
+
+    fn relations_of_kind(
+        &self,
+        txn: &Transaction,
+        v: &View,
+        kind: &str,
+    ) -> Result<Vec<RelationInfo>> {
         let mut rows = Vec::new();
-        for r in self.class.scan_mvcc(snap, me, txn.tm())? {
+        for r in self.class.scan_mvcc(v.snap.clone(), v.me, txn.tm())? {
             let (_, row) = r?;
             let row = deform_tuple(&class_desc(), &row)?;
-            if text(&row, 2)? == RELKIND_TABLE {
+            if text(&row, 2)? == kind {
                 rows.push(row);
             }
         }
-        let v = View::of(txn);
         let mut out = rows
             .iter()
-            .map(|r| self.relation_from_row(&v, r))
+            .map(|r| self.relation_from_row(v, r))
             .collect::<Result<Vec<_>>>()?;
         out.sort_by_key(|r| r.oid);
         Ok(out)
@@ -1740,6 +1760,7 @@ impl Catalog {
         let kind = match text(row, 2)?.as_str() {
             RELKIND_TABLE => RelKind::Table,
             RELKIND_INDEX => RelKind::Index,
+            RELKIND_SEQUENCE => RelKind::Sequence,
             _ => return Err(CatalogError::Corrupt("unknown relkind")),
         };
         let mut columns = Vec::new();
@@ -1932,7 +1953,11 @@ impl Catalog {
         for r in self.class.scan_mvcc(v.snap.clone(), v.me, txn.tm())? {
             let r = deform_tuple(&class_desc(), &r?.1)?;
             if int(&r, 5)? == i64::from(oid) {
-                out.push(format!("owner of table {}", text(&r, 1)?));
+                let kind = match text(&r, 2)?.as_str() {
+                    RELKIND_SEQUENCE => "sequence",
+                    _ => "table",
+                };
+                out.push(format!("owner of {kind} {}", text(&r, 1)?));
             }
         }
         let mut tables = Vec::new();
@@ -1944,7 +1969,11 @@ impl Catalog {
         }
         for t in tables {
             if let Some(t) = self.load_oid(&v, t)? {
-                out.push(format!("privileges for table {}", t.name));
+                let kind = match t.kind {
+                    RelKind::Sequence => "sequence",
+                    _ => "table",
+                };
+                out.push(format!("privileges for {kind} {}", t.name));
             }
         }
         out.sort();

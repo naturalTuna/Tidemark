@@ -3,7 +3,8 @@
 //! pg_stat_activity and pg_locks (r15), pg_stat_replication (r21),
 //! pg_stat_ssl (step 36); and
 //! the catalog views under Tidemark's own names (step 26): tm_tables,
-//! tm_columns, tm_indexes, tm_constraints, tm_users, tm_privileges. The sys_* tables are
+//! tm_columns, tm_indexes, tm_constraints, tm_users, tm_privileges,
+//! tm_sequences. The sys_* tables are
 //! the storage layout; the tm_* views are what users and tools read.
 //! Without a session environment the views are empty.
 
@@ -11,7 +12,8 @@ use std::collections::HashMap;
 
 use super::binder::Env;
 use super::error::Result;
-use crate::catalog::{Catalog, ConstraintInfo, FkAction, PUBLIC_OID, RelationInfo};
+use crate::access::sequence;
+use crate::catalog::{Catalog, CatalogError, ConstraintInfo, FkAction, PUBLIC_OID, RelationInfo};
 use crate::lock::LockTag;
 use crate::stats::StatsCollector;
 use crate::storage::page::PAGE_SIZE;
@@ -49,6 +51,7 @@ pub fn view(
         "tm_constraints" => tm_constraints(cat, txn)?,
         "tm_users" => tm_users(cat, txn)?,
         "tm_privileges" => tm_privileges(cat, txn)?,
+        "tm_sequences" => tm_sequences(cat, txn)?,
         _ => return Ok(None),
     };
     if env.is_none() {
@@ -58,7 +61,7 @@ pub fn view(
 }
 
 /// Names of the system views, which no table or index may take.
-pub const VIEW_NAMES: [&str; 13] = [
+pub const VIEW_NAMES: [&str; 14] = [
     "pg_stat_user_tables",
     "pg_stat_activity",
     "pg_stat_ssl",
@@ -70,6 +73,7 @@ pub const VIEW_NAMES: [&str; 13] = [
     "tm_constraints",
     "tm_users",
     "tm_privileges",
+    "tm_sequences",
     "tm_wait_events",
     "tm_settings",
 ];
@@ -427,7 +431,7 @@ impl RoleNames {
     }
 }
 
-/// tm_privileges: one row per table, grantee and granted privilege
+/// tm_privileges: one row per table or sequence, grantee and granted privilege
 /// (information_schema.table_privileges in PostgreSQL). Owners and
 /// superusers hold every privilege without a row (tm_tables.owner,
 /// tm_users.superuser).
@@ -436,7 +440,9 @@ fn tm_privileges(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
     let columns = vec![("table_name", Text), ("grantee", Text), ("privilege", Text)];
     let names = RoleNames::read(cat, txn)?;
     let mut rows = Vec::new();
-    for t in cat.tables(txn)? {
+    let mut relations = cat.tables(txn)?;
+    relations.extend(cat.sequence_relations(txn)?);
+    for t in relations {
         for g in cat.grants_on(txn, t.oid)? {
             let grantee = match g.grantee {
                 PUBLIC_OID => text("PUBLIC"),
@@ -450,6 +456,62 @@ fn tm_privileges(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
         }
     }
     Ok(ViewRows { columns, rows })
+}
+
+/// tm_sequences: every sequence (PostgreSQL's pg_sequences); last_value is
+/// NULL until the first nextval(). It may be ahead of the values given out
+/// after a crash.
+fn tm_sequences(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
+    use DataType::{Bool, Int8, Text};
+    let columns = vec![
+        ("sequence_name", Text),
+        ("owner", Text),
+        ("data_type", Text),
+        ("start_value", Int8),
+        ("min_value", Int8),
+        ("max_value", Int8),
+        ("increment", Int8),
+        ("cycle", Bool),
+        ("last_value", Int8),
+    ];
+    let names = RoleNames::read(cat, txn)?;
+    let mut rows = Vec::new();
+    for s in cat.sequences(txn)? {
+        // Dropped meanwhile, its file may be gone.
+        let last = match sequence::read(cat.pool(), s.rel) {
+            Ok(s) if s.is_called => Value::Int8(s.last_value),
+            _ => Value::Null,
+        };
+        rows.push(vec![
+            text(&s.name),
+            names.name(s.owner),
+            text(s.def.ty.name()),
+            Value::Int8(s.def.start),
+            Value::Int8(s.def.steps.min),
+            Value::Int8(s.def.steps.max),
+            Value::Int8(s.def.steps.increment),
+            Value::Bool(s.def.steps.cycle),
+            last,
+        ]);
+    }
+    Ok(ViewRows { columns, rows })
+}
+
+/// `SELECT ... FROM sequence`: its page as one row.
+pub fn sequence_state(cat: &Catalog, r: &RelationInfo) -> Result<ViewRows> {
+    let s = sequence::read(cat.pool(), r.rel).map_err(CatalogError::from)?;
+    Ok(ViewRows {
+        columns: vec![
+            ("last_value", DataType::Int8),
+            ("log_cnt", DataType::Int8),
+            ("is_called", DataType::Bool),
+        ],
+        rows: vec![vec![
+            Value::Int8(s.last_value),
+            Value::Int8(s.log_cnt),
+            Value::Bool(s.is_called),
+        ]],
+    })
 }
 
 /// tm_columns: the columns of every table, in table and position order.

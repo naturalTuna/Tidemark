@@ -15,8 +15,12 @@ use super::error::{Result, SqlError, code};
 use super::expr::{BinOp, CastMode, Expr, Func, SubKind, SubPlan, cast};
 use super::params::{self, ParamType};
 use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, RowWait, SortKey};
+use super::sequence::SeqFunc;
 use super::sysviews;
-use crate::catalog::{Catalog, Column, FkAction, IndexInfo, Privileges, RelKind, RelationInfo};
+use crate::catalog::{
+    Catalog, Column, FkAction, IndexInfo, Privileges, RelKind, RelationInfo, SequenceDef,
+    SequenceType,
+};
 use crate::lock::LockMode;
 use crate::stats::StatsCollector;
 use crate::storage::backend::RelFileId;
@@ -28,7 +32,9 @@ use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 /// aggregation layout is known (no real row is this wide).
 const AGG_MARK: usize = 1 << 40;
 
+mod sequence;
 mod window;
+pub use sequence::function_names;
 use window::WIN_MARK;
 
 /// RETURNING: expressions over the row written (for DELETE, removed).
@@ -207,6 +213,15 @@ pub enum Utility {
         if_not_exists: bool,
     },
     DropTable {
+        names: Vec<String>,
+        if_exists: bool,
+    },
+    CreateSequence {
+        name: String,
+        def: SequenceDef,
+        if_not_exists: bool,
+    },
+    DropSequence {
         names: Vec<String>,
         if_exists: bool,
     },
@@ -902,12 +917,23 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             match object_type {
                 ast::ObjectType::Table => Utility::DropTable { names, if_exists },
                 ast::ObjectType::Index => Utility::DropIndex { names, if_exists },
+                ast::ObjectType::Sequence => Utility::DropSequence { names, if_exists },
                 ast::ObjectType::Role | ast::ObjectType::User => {
                     Utility::DropRole { names, if_exists }
                 }
                 _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
             }
         }
+        S::CreateSequence {
+            temporary: false,
+            if_not_exists,
+            name,
+            sequence_options,
+        } => Utility::CreateSequence {
+            name: object_name(name)?,
+            def: super::sequence::definition(sequence_options, SequenceType::BigInt)?,
+            if_not_exists: *if_not_exists,
+        },
         S::Truncate(t) => {
             if t.partitions.is_some() || t.if_exists || t.on_cluster.is_some() {
                 return Err(SqlError::unsupported(format!("statement {stmt}")));
@@ -1745,6 +1771,8 @@ pub struct Binder<'a> {
     /// Whether an expression read a column of the outermost query: an
     /// UPDATE or DELETE that does reads its target table.
     reads_target: bool,
+    /// Calls of volatile functions bound so far.
+    volatile: usize,
 }
 
 /// A query enclosing a subquery being bound.
@@ -1767,6 +1795,10 @@ struct BoundCte {
     correlated_at: Option<usize>,
     /// While its recursive term is bound: the CTE as seen from there.
     self_ref: Option<SelfRef>,
+    /// References to it so far.
+    refs: usize,
+    /// Whether it calls a volatile function.
+    volatile: bool,
 }
 
 /// A recursive CTE seen from its own recursive term (as the work table).
@@ -1900,6 +1932,8 @@ pub struct Env<'a> {
     pub stats: &'a StatsCollector,
     pub activity: &'a super::activity::Activity,
     pub locks: &'a crate::lock::LockManager,
+    /// What the session's nextval() calls returned.
+    pub sequences: &'a Arc<super::sequence::SessionSequences>,
     pub user: &'a str,
     pub database: &'a str,
     pub pid: u32,
@@ -1931,6 +1965,7 @@ impl<'a> Binder<'a> {
             top: false,
             signals: Vec::new(),
             reads_target: false,
+            volatile: 0,
         }
     }
 
@@ -2098,8 +2133,28 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Whether the user holds `need` on `t`.
+    fn may(&mut self, t: &RelationInfo, need: Privileges) -> Result<bool> {
+        match self.env {
+            None => Ok(true),
+            Some(env) => {
+                Actor::new(self.cat, self.txn, env.user)?.holds(self.cat, self.txn, t, need)
+            }
+        }
+    }
+
     /// Looks up, locks, and re-checks table `name`.
     pub(super) fn open_table(&mut self, name: &str, mode: LockMode) -> Result<Arc<RelationInfo>> {
+        self.open_relation(name, RelKind::Table, mode)
+    }
+
+    /// The same for a relation of another kind.
+    pub(super) fn open_relation(
+        &mut self,
+        name: &str,
+        kind: RelKind,
+        mode: LockMode,
+    ) -> Result<Arc<RelationInfo>> {
         for _ in 0..16 {
             let Some(info) = self.cat.lookup_relation(self.txn, name)? else {
                 return Err(err(
@@ -2107,10 +2162,15 @@ impl<'a> Binder<'a> {
                     format!("relation \"{name}\" does not exist"),
                 ));
             };
-            if info.kind != RelKind::Table {
+            if info.kind != kind {
+                let what = match kind {
+                    RelKind::Table => "a table",
+                    RelKind::Index => "an index",
+                    RelKind::Sequence => "a sequence",
+                };
                 return Err(err(
                     code::WRONG_OBJECT_TYPE,
-                    format!("\"{name}\" is not a table"),
+                    format!("\"{name}\" is not {what}"),
                 ));
             }
             self.txn.lock_relation(RelFileId(info.oid), mode)?;
@@ -2252,6 +2312,14 @@ impl<'a> Binder<'a> {
                         )));
                     }
                     // Inlined: every reference runs the CTE's query.
+                    self.ctes[pos].refs += 1;
+                    let cte = &self.ctes[pos];
+                    if cte.volatile && cte.refs > 1 {
+                        return Err(SqlError::unsupported(format!(
+                            "several references to WITH query \"{}\", which calls a sequence function",
+                            cte.name
+                        )));
+                    }
                     let (plan, columns) = (cte.plan.clone(), cte.columns.clone());
                     return derived(&cte.name.clone(), alias.as_ref(), plan, &columns);
                 }
@@ -2259,6 +2327,15 @@ impl<'a> Binder<'a> {
                 if let Some(v) = sysviews::view(&tname, self.cat, self.txn, self.env)? {
                     // A snapshot of the system state, taken now.
                     self.reusable = false;
+                    return view_factor(&tname, alias.as_ref(), v);
+                }
+                if let Some(r) = self.cat.lookup_relation(self.txn, &tname)?
+                    && r.kind == RelKind::Sequence
+                {
+                    let r = self.open_relation(&tname, r.kind, LockMode::AccessShare)?;
+                    self.require(&r, Privileges::SELECT)?;
+                    self.reusable = false;
+                    let v = sysviews::sequence_state(self.cat, &r)?;
                     return view_factor(&tname, alias.as_ref(), v);
                 }
                 let table = self.open_table(&tname, LockMode::AccessShare)?;
@@ -2316,6 +2393,7 @@ impl<'a> Binder<'a> {
                     format!("WITH query name \"{name}\" specified more than once"),
                 ));
             }
+            let calls = self.volatile;
             // Bound once here so that errors in an unreferenced CTE are
             // still reported, as in PostgreSQL; references copy the plan.
             let (plan, columns) = if w.recursive && relation_refs(&*c.query, &name) > 0 {
@@ -2332,6 +2410,8 @@ impl<'a> Binder<'a> {
                 columns,
                 correlated_at,
                 self_ref: None,
+                refs: 0,
+                volatile: self.volatile > calls,
             });
         }
         Ok(())
@@ -2394,6 +2474,8 @@ impl<'a> Binder<'a> {
                 depth: self.outer.len(),
                 refs: 0,
             }),
+            refs: 0,
+            volatile: false,
         });
         let r = self.bind_set_expr(right);
         let refs = self
@@ -2884,6 +2966,7 @@ impl<'a> Binder<'a> {
         {
             return Err(SqlError::unsupported(format!("query {s}")));
         }
+        let calls = self.volatile;
         let distinct = match &s.distinct {
             None | Some(ast::Distinct::All) => false,
             Some(ast::Distinct::Distinct) => true,
@@ -3080,6 +3163,24 @@ impl<'a> Binder<'a> {
         let shown = target.is_some().then(|| exprs[..visible].to_vec());
         if let Some(t) = &target {
             exprs.push(Expr::Column(t.table.columns.len())); // the TID
+        }
+        // Volatile results are computed after the sort, in its order
+        // (PostgreSQL's make_sort_input_target).
+        if self.volatile > calls && !distinct && target.is_none() && !sort_keys.is_empty() {
+            let keys: Vec<SortKey> = sort_keys
+                .iter()
+                .map(|k| SortKey {
+                    expr: super::planner::inline(&k.expr, &exprs),
+                    ..k.clone()
+                })
+                .collect();
+            if !keys.iter().any(|k| k.expr.is_volatile()) {
+                plan = Plan::Sort {
+                    input: Box::new(plan),
+                    keys,
+                };
+                sort_keys.clear();
+            }
         }
         plan = Plan::Project {
             input: Box::new(plan),
@@ -4380,6 +4481,11 @@ impl<'a> Binder<'a> {
                 code::WRONG_OBJECT_TYPE,
                 format!("{name}(*) specified, but {name} is not an aggregate function"),
             ));
+        }
+        if let Some(func) = SeqFunc::from_name(&name)
+            && let Some(b) = self.bind_sequence(func, &arg_asts, scope, clause)?
+        {
+            return Ok(b);
         }
         let args = arg_asts
             .iter()

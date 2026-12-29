@@ -10,6 +10,7 @@ use super::record::{RmgrId, image_stored_len};
 use super::recovery::smgr_info;
 use crate::access::btree::info as btree_info;
 use crate::access::heap::info as heap_info;
+use crate::access::sequence::info as sequence_info;
 use crate::storage::page::Lsn;
 use crate::txn::clog::xact_info;
 
@@ -172,6 +173,13 @@ pub fn type_name(rmgr: u8, info: u8) -> String {
                 xact_info::ABORT => "ABORT",
                 xact_info::ZERO_PAGE => "ZERO_PAGE",
                 xact_info::RUNNING_XACTS => "RUNNING_XACTS",
+                _ => "",
+            },
+        ),
+        x if x == RmgrId::Sequence as u8 => (
+            "Sequence",
+            match info {
+                sequence_info::SET => "SET",
                 _ => "",
             },
         ),

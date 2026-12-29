@@ -360,6 +360,7 @@ fn add_column(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, c: &Column
     .filter(|e| *e != Expr::Const(Value::Null));
     cat.add_column(txn, t, c)?;
     match default {
+        // Evaluated for each row: nextval() numbers them.
         Some(e) => cat.rewrite(txn, t, &mut |mut row| {
             let v = e.eval(&[])?;
             if c.not_null && v.is_null() {

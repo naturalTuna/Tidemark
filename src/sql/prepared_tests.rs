@@ -386,3 +386,25 @@ fn window_calls_take_parameters() {
     let e = exec(&mut s, &mut p, &[Some("1"), Some("-1"), None]).unwrap_err();
     assert_eq!(e.code, code::INVALID_PRECEDING_OR_FOLLOWING_SIZE);
 }
+
+#[test]
+fn sequence_calls_run_at_each_execution() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE SEQUENCE s");
+    ok(
+        &mut s,
+        "CREATE TABLE t (id bigint DEFAULT nextval('s'), v int)",
+    );
+    let mut p = prepare("INSERT INTO t (v) VALUES ($1) RETURNING id", &[23]);
+    for i in 1..=3 {
+        let id = i.to_string();
+        assert_eq!(run(&mut s, &mut p, &[Some("7")]), rows(&[&[&id]]));
+        assert!(p.cache.entry.is_some());
+    }
+    // The sequence as a parameter.
+    let mut p = prepare("SELECT nextval($1)", &[25]);
+    assert_eq!(run(&mut s, &mut p, &[Some("s")]), rows(&[&["4"]]));
+    ok(&mut s, "CREATE SEQUENCE x START 50");
+    assert_eq!(run(&mut s, &mut p, &[Some("x")]), rows(&[&["50"]]));
+}

@@ -17,12 +17,13 @@ pub struct Privileges(u8);
 
 /// Each privilege with its letter in sys_privilege (PostgreSQL's ACL
 /// letters) and its SQL name.
-const ALL: [(Privileges, char, &str); 5] = [
+const ALL: [(Privileges, char, &str); 6] = [
     (Privileges::SELECT, 'r', "SELECT"),
     (Privileges::INSERT, 'a', "INSERT"),
     (Privileges::UPDATE, 'w', "UPDATE"),
     (Privileges::DELETE, 'd', "DELETE"),
     (Privileges::REFERENCES, 'x', "REFERENCES"),
+    (Privileges::USAGE, 'U', "USAGE"),
 ];
 
 impl Privileges {
@@ -32,7 +33,12 @@ impl Privileges {
     pub const UPDATE: Self = Self(1 << 2);
     pub const DELETE: Self = Self(1 << 3);
     pub const REFERENCES: Self = Self(1 << 4);
+    /// Sequences only.
+    pub const USAGE: Self = Self(1 << 5);
+    /// What a table has.
     pub const ALL: Self = Self(0b1_1111);
+    /// What a sequence has.
+    pub const SEQUENCE: Self = Self(1 | 1 << 2 | 1 << 5);
 
     #[must_use]
     pub fn union(self, other: Self) -> Self {

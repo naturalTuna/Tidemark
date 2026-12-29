@@ -24,15 +24,18 @@ pub const SYS_USER_NAME_INDEX: RelFileId = RelFileId(2676);
 /// No PostgreSQL counterpart (it keeps ACLs in pg_class).
 pub const SYS_PRIVILEGE: RelFileId = RelFileId(9100);
 pub const SYS_PRIVILEGE_RELID_GRANTEE_INDEX: RelFileId = RelFileId(9101);
+pub const SYS_SEQUENCE: RelFileId = RelFileId(2224);
+pub const SYS_SEQUENCE_SEQRELID_INDEX: RelFileId = RelFileId(5002);
 
 /// The system tables (their oids equal their relation ids).
-pub const SYSTEM_TABLES: [RelFileId; 6] = [
+pub const SYSTEM_TABLES: [RelFileId; 7] = [
     SYS_CLASS,
     SYS_ATTRIBUTE,
     SYS_INDEX,
     SYS_CONSTRAINT,
     SYS_USER,
     SYS_PRIVILEGE,
+    SYS_SEQUENCE,
 ];
 
 /// The user initdb creates (PostgreSQL's BOOTSTRAP_SUPERUSERID).
@@ -41,6 +44,7 @@ pub const BOOTSTRAP_USER_OID: u32 = 10;
 /// `relkind` values.
 pub const RELKIND_TABLE: &str = "r";
 pub const RELKIND_INDEX: &str = "i";
+pub const RELKIND_SEQUENCE: &str = "S";
 
 /// `contype` values.
 pub const CONTYPE_PRIMARY: &str = "p";
@@ -138,6 +142,26 @@ pub fn index_desc() -> TupleDesc {
     }
 }
 
+/// sys_sequence: seqrelid, seqtypid, seqstart, seqincrement, seqmin,
+/// seqmax, seqcache, seqcycle, and the owning table's oid and column (0, 0
+/// without one; PostgreSQL has them in pg_depend).
+pub fn sequence_desc() -> TupleDesc {
+    TupleDesc {
+        attrs: vec![
+            DataType::Int8,
+            DataType::Int4,
+            DataType::Int8,
+            DataType::Int8,
+            DataType::Int8,
+            DataType::Int8,
+            DataType::Int8,
+            DataType::Bool,
+            DataType::Int8,
+            DataType::Int4,
+        ],
+    }
+}
+
 /// A system index: its relation, the catalog it indexes, the indexed
 /// columns (1-based), and whether it is unique.
 #[derive(Debug, Clone, Copy)]
@@ -149,7 +173,7 @@ pub struct SysIndex {
     pub unique: bool,
 }
 
-pub const SYS_INDEXES: [SysIndex; 7] = [
+pub const SYS_INDEXES: [SysIndex; 8] = [
     SysIndex {
         rel: SYS_CLASS_OID_INDEX,
         name: "sys_class_oid_index",
@@ -199,13 +223,20 @@ pub const SYS_INDEXES: [SysIndex; 7] = [
         columns: &[1, 2],
         unique: true,
     },
+    SysIndex {
+        rel: SYS_SEQUENCE_SEQRELID_INDEX,
+        name: "sys_sequence_seqrelid_index",
+        table: SYS_SEQUENCE,
+        columns: &[1],
+        unique: true,
+    },
 ];
 
 /// A system table: relation id, name, and (column name, type) pairs.
 pub type SysTable = (RelFileId, &'static str, Vec<(&'static str, DataType)>);
 
 /// The system tables with their column names and types.
-pub fn sys_tables() -> [SysTable; 6] {
+pub fn sys_tables() -> [SysTable; 7] {
     [
         (
             SYS_CLASS,
@@ -278,6 +309,22 @@ pub fn sys_tables() -> [SysTable; 6] {
                 ("relid", DataType::Int8),
                 ("grantee", DataType::Int8),
                 ("privileges", DataType::Text),
+            ],
+        ),
+        (
+            SYS_SEQUENCE,
+            "sys_sequence",
+            vec![
+                ("seqrelid", DataType::Int8),
+                ("seqtypid", DataType::Int4),
+                ("seqstart", DataType::Int8),
+                ("seqincrement", DataType::Int8),
+                ("seqmin", DataType::Int8),
+                ("seqmax", DataType::Int8),
+                ("seqcache", DataType::Int8),
+                ("seqcycle", DataType::Bool),
+                ("seqownerrel", DataType::Int8),
+                ("seqownercol", DataType::Int4),
             ],
         ),
     ]

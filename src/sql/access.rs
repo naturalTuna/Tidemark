@@ -45,8 +45,10 @@ impl RoleRef {
 pub struct GrantStmt {
     pub revoke: bool,
     pub privileges: Privileges,
-    /// `None`: ALL TABLES IN SCHEMA public.
-    pub tables: Option<Vec<String>>,
+    /// Table or Sequence.
+    pub kind: RelKind,
+    /// `None`: ALL ... IN SCHEMA public.
+    pub objects: Option<Vec<String>>,
     pub grantees: Vec<RoleRef>,
 }
 
@@ -79,18 +81,35 @@ impl GrantStmt {
         objects: Option<&ast::GrantObjects>,
         grantees: &[ast::Grantee],
     ) -> Result<Self> {
+        use ast::GrantObjects as O;
+        let (kind, all) = match objects {
+            Some(O::Sequences(_) | O::AllSequencesInSchema { .. }) => {
+                (RelKind::Sequence, Privileges::SEQUENCE)
+            }
+            _ => (RelKind::Table, Privileges::ALL),
+        };
         let privileges = match privileges {
-            ast::Privileges::All { .. } => Privileges::ALL,
+            ast::Privileges::All { .. } => all,
             ast::Privileges::Actions(a) => a
                 .iter()
                 .map(privilege)
                 .try_fold(Privileges::NONE, |set, p| Ok::<_, SqlError>(set.union(p?)))?,
         };
-        let tables = match objects {
-            Some(ast::GrantObjects::Tables(t)) => {
+        if let Some(p) = privileges.without(all).names().next() {
+            let what = match kind {
+                RelKind::Sequence => "sequence",
+                _ => "relation",
+            };
+            return Err(SqlError::new(
+                code::INVALID_GRANT_OPERATION,
+                format!("invalid privilege type {p} for {what}"),
+            ));
+        }
+        let objects = match objects {
+            Some(O::Tables(t) | O::Sequences(t)) => {
                 Some(t.iter().map(object_name).collect::<Result<_>>()?)
             }
-            Some(ast::GrantObjects::AllTablesInSchema { schemas }) => {
+            Some(O::AllTablesInSchema { schemas } | O::AllSequencesInSchema { schemas }) => {
                 for s in schemas {
                     if object_name(s)? != "public" {
                         return Err(SqlError::new(
@@ -121,7 +140,8 @@ impl GrantStmt {
         Ok(Self {
             revoke,
             privileges,
-            tables,
+            kind,
+            objects,
             grantees,
         })
     }
@@ -135,6 +155,7 @@ fn privilege(a: &ast::Action) -> Result<Privileges> {
         A::Update { columns } => (Privileges::UPDATE, columns),
         A::References { columns } => (Privileges::REFERENCES, columns),
         A::Delete => return Ok(Privileges::DELETE),
+        A::Usage => return Ok(Privileges::USAGE),
         other => return Err(SqlError::unsupported(format!("privilege {other}"))),
     };
     if columns.is_some() {
@@ -199,10 +220,31 @@ impl Actor {
         table: &RelationInfo,
         need: Privileges,
     ) -> Result<()> {
+        if self.holds(cat, txn, table, need)? {
+            return Ok(());
+        }
+        let kind = match table.kind {
+            RelKind::Sequence => "sequence",
+            _ => "table",
+        };
+        Err(denied(format!(
+            "permission denied for {kind} {}",
+            table.name
+        )))
+    }
+
+    /// Whether [`Actor::require`] would pass.
+    pub fn holds(
+        &self,
+        cat: &Catalog,
+        txn: &mut Transaction,
+        table: &RelationInfo,
+        need: Privileges,
+    ) -> Result<bool> {
         if self.owns(table)
             || table.oid < FIRST_OID && table.oid != SYS_USER.0 && need == Privileges::SELECT
         {
-            return Ok(());
+            return Ok(true);
         }
         let me = self.info.as_ref().map(|u| u.oid);
         let held = cat
@@ -210,14 +252,7 @@ impl Actor {
             .iter()
             .filter(|g| g.grantee == PUBLIC_OID || Some(g.grantee) == me)
             .fold(Privileges::NONE, |set, g| set.union(g.privileges));
-        if held.contains(need) {
-            Ok(())
-        } else {
-            Err(denied(format!(
-                "permission denied for table {}",
-                table.name
-            )))
-        }
+        Ok(held.contains(need))
     }
 
     fn known(&self, user: &str) -> Result<&UserInfo> {
@@ -266,21 +301,27 @@ pub fn run_grant(
     // One order for every statement, so that two of them do not deadlock.
     grantees.sort_unstable();
     grantees.dedup();
-    let names = match &g.tables {
-        Some(t) => t.clone(),
-        None => cat
-            .tables(txn)?
-            .into_iter()
-            .filter(|t| t.oid >= FIRST_OID)
-            .map(|t| t.name)
-            .collect(),
+    let what = match g.kind {
+        RelKind::Sequence => "sequence",
+        _ => "table",
+    };
+    let names = match (&g.objects, g.kind) {
+        (Some(t), _) => t.clone(),
+        (None, kind) => match kind {
+            RelKind::Sequence => cat.sequence_relations(txn)?,
+            _ => cat.tables(txn)?,
+        }
+        .into_iter()
+        .filter(|t| t.oid >= FIRST_OID)
+        .map(|t| t.name)
+        .collect(),
     };
     let mut tables = Vec::new();
     for name in &names {
         // Keeps the table from being dropped; readers and writers go on.
-        let t = Binder::new(cat, txn).open_table(name, LockMode::AccessShare)?;
+        let t = Binder::new(cat, txn).open_relation(name, g.kind, LockMode::AccessShare)?;
         user_table(&t)?;
-        Actor::new(cat, txn, user)?.require_owner(&t, &format!("table {name}"))?;
+        Actor::new(cat, txn, user)?.require_owner(&t, &format!("{what} {name}"))?;
         tables.push(t);
     }
     let (add, remove) = match g.revoke {
@@ -295,7 +336,7 @@ pub fn run_grant(
                 // nothing that could be taken away.
                 if g.revoke {
                     notices.push(format!(
-                        "WARNING: the owner of table {} keeps all privileges on it",
+                        "WARNING: the owner of {what} {} keeps all privileges on it",
                         t.name
                     ));
                 }

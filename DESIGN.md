@@ -4,6 +4,12 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r43 (2026-12-29)
+  - [추가] [윈도 함수], [ALTER TABLE], [시퀀스와 IDENTITY] (재개 지점 35번). (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동. 아래 항목도 같음)
+  - [추가] [행 잠금과 ON CONFLICT] (재개 지점 34번): SELECT ... FOR UPDATE, INSERT ... ON CONFLICT, TRUNCATE. [서브쿼리와 CTE]의 "INTERSECT/EXCEPT는 0A000"을 해시 방식으로 대체. [Savepoint]에 판정을 페이지 latch 안에서 한다는 규칙 추가. [WAL 스트리밍 복제]에 첫 keepalive까지의 10초 제한 추가.
+  - [수정] (재개 지점 31번) [문장 취소와 statement_timeout]의 "정수 리터럴만"을 질의가 고른 pid로 확장. [reader 승격]의 "대기 사본은 보지 않는다"를 대기 사본도 지난 epoch의 운영 노드를 떠나는 것으로 대체. [체크포인트]에 checkpoint_completion_target(분산 쓰기), [서버 실행]의 max_wal_size 의미를 "복구가 재생할 WAL의 목표 상한"으로 변경.
+  - [수정] [SQL 실행]의 "윈도 함수는 이후로 미룬다"(r35)와 [제약조건]의 "ALTER TABLE ADD/DROP CONSTRAINT는 이후로 미룬다"(r12)를 위 항목으로 대체. [내구성]의 rmgr에 sequence 추가.
+  - [수정] control 파일 버전 4: 이전 데이터 디렉터리는 기동을 거부한다 (initdb 다시).
 - r42 (2026-12-23)
   - [추가] [테이블 권한] (재개 지점 32번): 테이블 소유자, 시스템 테이블 sys_privilege, GRANT/REVOKE, ALTER TABLE ... OWNER TO, 문장별 권한 검사와 소유자 검사, 뷰 tm_privileges. (사용자 승인)
   - [수정] [인증과 접속]의 "GRANT/객체 권한은 없다"를 위 항목으로 대체. [카탈로그 조회 뷰]에 tm_privileges와 tm_tables.owner 추가.
@@ -293,7 +299,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 설정 파일 `<dir>/tidemark.conf`: PG 형식(`키 = 값`, `#` 주석, 작은따옴표 문자열, 단위 kB/MB/GB와 ms/s/min/h). 알 수 없는 키는 기동 오류. `-c`가 파일보다 우선한다.
 - 설정과 기본값: listen_addresses='localhost', port=5432, max_connections=100, shared_buffers=128MB(8kB 페이지 수로 환산, 단위 없으면 페이지 수),
   lock_timeout=0, deadlock_timeout=1s, max_key_locks=1000000, autovacuum=on, autovacuum_naptime=60s, autovacuum_vacuum_threshold=50, autovacuum_vacuum_scale_factor=0.2,
-  checkpoint_timeout=5min, max_wal_size=256MB(체크포인트 유발 WAL 양), bgwriter_delay=200ms, bgwriter_lru_maxpages=100.
+  checkpoint_timeout=5min, max_wal_size=256MB(복구가 재생할 WAL의 목표 상한, r43 [체크포인트]), checkpoint_completion_target=0.9(r43), bgwriter_delay=200ms, bgwriter_lru_maxpages=100.
 - 기동 시 shared_buffers ≥ max_connections × 16 + 64 페이지를 검사한다 (세션당 동시 pin 상한 추정 16). 근거: clock-sweep의 give-up 규칙은 pool이 동시 pin 수보다 충분히 커야 한다 (docs/notes.md).
 - 종료: SIGINT/SIGTERM을 받으면 새 접속을 받지 않고, 각 세션에 FATAL 57P01을 보내고 소켓을 닫는다 (실행 중인 문장은 끝까지 실행된다). 최대 5초 기다린 뒤 체크포인트를 하고 프로세스를 끝낸다. 끝나지 않은 트랜잭션은 다음 기동 시 복구로 abort된다.
   근거: 세션 스레드는 동기 read에 묶여 있어 소켓을 닫는 것이 유일한 깨우기 방법이다. 커밋은 동기라 체크포인트 없이 끝나도 정합성은 같고, 체크포인트는 다음 기동의 redo를 줄인다.
@@ -313,7 +319,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - `idle_in_transaction_session_timeout`(기본 0 = 없음, SET 가능): 블록(실패한 블록 포함) 안의 ReadyForQuery부터 재고 FATAL 25P03. 그런 대기에만 소켓 읽기 제한 시간을 걸어 다른 문장은 시스템 호출을 더 하지 않는다. Sync 없는 extended 메시지 사이에서는 재지 않는다.
 - sd_notify: 직접 구현한다(데이터그램 하나, libsystemd 없음). 복구가 끝나고 포트가 열린 뒤 READY(대기 사본, reader, witness도), 종료 시작에 STOPPING. unit은 Type=notify, TimeoutStartSec=infinity(크래시 복구 시간에 상한이 없음).
 - reload: SIGHUP 또는 `SELECT pg_reload_conf()`(superuser)가 tidemark.conf(그 위에 -c)와 TLS 파일을 다시 읽는다. 오류가 하나라도 있으면 아무것도 바꾸지 않는다. TLS 파일만 틀리면 이전 인증서를 유지한다.
-  바뀌는 것: 세션 timeout들, autovacuum*, checkpoint_timeout, max_wal_size, bgwriter_*, archive_timeout, sync_timeout, reader_*, ssl*. 나머지는 로그로 알리고 재시작을 기다린다. replication_mode는 witness의 sync 목록과 얽혀 있어 재시작으로 남긴다.
+  바뀌는 것: 세션 timeout들, autovacuum*, checkpoint_timeout, max_wal_size, checkpoint_completion_target, bgwriter_*, archive_timeout, sync_timeout, reader_*, ssl*. 나머지는 로그로 알리고 재시작을 기다린다. replication_mode는 witness의 sync 목록과 얽혀 있어 재시작으로 남긴다.
   열린 세션은 다음 문장부터 따르되 SET한 값은 유지하고(PG와 같음), 열린 트랜잭션의 lock_timeout은 그대로다. reader는 세션 timeout과 TLS만 적용하고, 대기 사본은 승격이나 재시작 때 다시 읽으며, witness는 무시한다.
 - 뷰 `tm_settings`(name, setting, boot_val, context = reload|restart, pending_restart): 서버의 값(세션의 값은 SHOW). `Config::settings` 목록 하나가 로그, 뷰, reload가 바꾸는 범위를 정한다. 모든 사용자가 읽을 수 있다(PG는 파일 경로 등 일부를 숨긴다).
 
@@ -430,6 +436,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - full page write와 hint bit FPI는 "마지막 체크포인트 redo 시작점 이후 첫 변경" 기준으로 판단한다.
 - control 파일은 4KB 블록 두 개를 번갈아 쓰고, 각 블록에 CRC와 일련번호를 둔다. 읽을 때 유효한 블록 중 일련번호가 가장 큰 것을 쓴다.
   근거: rename 없이 원자적 갱신이 되므로 블록 디바이스 백엔드에서도 동작하고, 디바이스의 섹터 원자적 쓰기에 기대지 않는다 (PG는 512B 섹터 원자성에 기댄다).
+- 분산 쓰기(r43): 시간이나 WAL 양으로 시작한 체크포인트는 페이지 쓰기를 최대 16페이지 묶음씩, 간격의 `checkpoint_completion_target`(기본 0.9, reload 가능, 0 = 한 번에)에 걸쳐 나눈다. 시간과 WAL 중 더 진행된 쪽을 기준으로 한다(PG의 규칙). 종료, 베이스 백업, 승격 뒤 체크포인트는 전속력이고, 진행 중인 분산 체크포인트도 빨리 끝내게 한다. Oracle과 InnoDB는 redo 나이에 따라 항상 나눠 쓴다(incremental/fuzzy checkpoint).
+- max_wal_size는 PG처럼 복구가 많아야 재생할 WAL의 목표다(r43). 끝나기 전까지 복구는 이전 redo 지점에서 시작하므로 max_wal_size / (1 + target)에서 체크포인트를 시작한다(기본 256MB면 약 135MB). 대가: 체크포인트가 잦아져 full page image가 는다.
 
 [트랜잭션과 동시성 제어]
 - 트랜잭션 ID는 64비트.
@@ -468,6 +476,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - Deleted: xmax = INVALID, cmax = 0, XMAX_INVALID, HOT_UPDATED 해제, ctid = 자기 자신.
   - 되돌림은 heap rmgr의 UNDO 레코드(페이지마다 slot과 동작 목록)로 WAL에 남기고 redo는 같은 함수를 쓴다. 되돌리는 시점에 트랜잭션은 진행 중이므로 reader·대기 사본의 스냅샷과 충돌하지 않는다. 도중 크래시는 트랜잭션 전체 abort로 끝난다.
   - 인덱스 엔트리는 지우지 않는다 (죽은 튜플을 가리키는 엔트리는 vacuum이 지움). HOT 갱신을 되돌리면 새 heap-only 버전은 체인에서 떨어진 dead 튜플이 되고 prune이 회수한다.
+- 어떤 버전이 지금 유효한지(스냅샷이 아니라 최신 기준: unique 검사, FK 검사, Read Committed 재확인)는 페이지 latch 안에서 튜플 헤더를 읽어 판정한다(r43). ROLLBACK TO는 나중에 커밋할 트랜잭션의 버전도 되돌리므로, 복사해 둔 헤더와 "그 xid가 커밋했다"를 합치면 없는 행을 있다고 볼 수 있다.
 - RELEASE는 그 savepoint와 이후 savepoint를 스택에서 뺀다. 스택이 비면 undo 목록도 비운다.
 - 메모리 상태: ROLLBACK TO 이후에 만든 relation 파일은 트랜잭션 종료 시 결과와 관계없이 지운다. 되돌린 DROP은 drop_on_commit에서 뺀다. 되돌린 범위에 카탈로그 변경이 있으면 카탈로그 캐시 세대를 올린다. 되돌린 삽입은 통계에서 abort된 트랜잭션처럼 센다. cid는 되감지 않는다. SI 스냅샷은 유지한다 (PG와 같음).
 - lock: savepoint 이후에 얻은 테이블·키 lock도 최상위 트랜잭션 종료까지 유지한다 (InnoDB와 같음, PG·Oracle은 해제). 되돌린 행을 기다리던 다른 트랜잭션은 최상위 트랜잭션 종료 때 깨어난다 (PG는 subxact abort 때).
@@ -483,13 +492,13 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - `ALTER TABLE [IF EXISTS] t OWNER TO 역할`: 다른 역할에 넘기는 것은 superuser만(PG는 새 역할의 멤버). 새 소유자가 받아 둔 권한 행은 지운다.
 - 검사는 바인딩할 때 테이블 lock을 잡은 뒤 한다(42501 `permission denied for table t`). GRANT/REVOKE와 역할 변경은 카탈로그 세대를 올리므로 캐시된 prepared 계획도 다시 바인딩되며 검사된다: 실행마다 드는 비용이 없다. PG는 실행기 시작 때마다 검사한다.
   - SELECT와 COPY TO는 읽는 모든 테이블(서브쿼리, CTE 포함)에 SELECT, INSERT와 COPY FROM은 INSERT, UPDATE/DELETE는 그 권한에 더해 대상 테이블의 컬럼을 읽으면(WHERE, SET의 오른쪽) SELECT가 필요하다(PG와 같음). EXPLAIN도 같다. FK 생성은 부모 테이블의 REFERENCES가 필요하고, FK 검사 자체는 사용자 권한을 보지 않는다.
-  - DROP TABLE, CREATE/DROP INDEX, ALTER ... OWNER는 소유자만(42501 `must be owner of table t`): lock 전에 한 번, lock을 잡은 뒤 다시 검사한다. VACUUM은 남의 테이블을 WARNING과 함께 건너뛴다(PG와 같음).
+  - DROP TABLE, TRUNCATE, ALTER TABLE, CREATE/DROP INDEX, DROP SEQUENCE는 소유자만(42501 `must be owner of table t`): lock 전에 한 번, lock을 잡은 뒤 다시 검사한다. VACUUM은 남의 테이블을 WARNING과 함께 건너뛴다(PG와 같음).
   - 시스템 테이블(sys_user 제외)과 뷰, SHOW TABLES/DESCRIBE는 누구나 읽는다. CREATE TABLE은 모든 사용자가 할 수 있다(스키마가 없다; PG 15+는 public 스키마 CREATE를 기본으로 막음).
 - DROP ROLE은 소유한 테이블이나 받은 권한이 있으면 2BP01로 거절하고 대상을 메시지에 적는다(다섯 개까지). 먼저 OWNER TO와 `REVOKE ALL ON ALL TABLES IN SCHEMA public`을 한다(DROP OWNED, REASSIGN OWNED 없음).
 - 역할 lock(LockTag::Role, pg_locks의 locktype과 대기 이벤트 `role`): 테이블 생성과 소유자 변경은 AccessShare, GRANT/REVOKE는 ShareRowExclusive(같은 행을 동시에 고치지 않음), DROP ROLE은 AccessExclusive. 기다린 뒤에는 최신 스냅샷으로 다시 확인해 없는 역할을 가리키는 행이 남지 않는다.
 
 [카탈로그 조회 뷰] (r34, 26단계)
-- 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes, owner(r42)), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password), tm_privileges(table_name, grantee, privilege; r42).
+- 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes, owner(r42)), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password), tm_privileges(table_name, grantee, privilege; r42), tm_sequences(r43 [시퀀스와 IDENTITY]).
   sys_*는 저장 구조, tm_*는 사용자 인터페이스다 (Oracle의 obj$/col$ 대 DBA_/USER_ 뷰, PG의 pg_class + information_schema, MySQL의 information_schema). sys_tables 같은 이름은 sys_constraint/sys_index와 한 글자 차이라 피했다.
 - tm_users는 모두 읽을 수 있고 verifier가 없다 (sys_user는 superuser만; PG의 pg_roles 대 pg_authid).
 - 뷰는 문장의 MVCC 스냅샷으로 읽어 자기 트랜잭션의 미커밋 DDL이 보인다 (PG와 같음). size_bytes는 파일의 블록 수 × 8192 (읽지 못하면 NULL; 빈 공간은 계산하지 않음).
@@ -503,7 +512,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 취소의 유효 구간은 질의 메시지 도착부터 ReadyForQuery까지다(simple은 메시지, extended는 Execute마다). idle 중 취소는 무시하고, 구간 카운터로 늦게 온 취소가 다음 문장을 치지 않게 한다 (PG에는 이 경쟁이 있다).
 - statement_timeout은 문장마다(여러 문장 simple query 안에서도, PG 13+), extended는 Execute마다 (Parse/Bind/Describe는 재지 않음; PG는 첫 Parse/Bind부터).
 - CancelRequest는 연결을 닫아 답하고(PG와 같음) access.conf를 적용하지 않는다(키가 자격). 틀린 키·pid는 로그만 남긴다. 대기 사본은 무시한다.
-- `SELECT pg_cancel_backend(pid)`(정수 리터럴만): superuser는 아무 세션이나, 그 밖에는 같은 사용자의 세션만. 세션이 있으면 true(idle이어도), 없으면 false와 PG의 WARNING.
+- `SELECT pg_cancel_backend(식)`: superuser는 아무 세션이나, 그 밖에는 같은 사용자의 세션만. 세션이 있으면 true(idle이어도), 없으면 false와 PG의 WARNING.
+  문장 자신의 select 목록 항목이면 질의가 고른 pid에도 쓴다(r43; pg_terminate_backend도 같음): `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE ...`. 계획은 pid를 계산하고, 행이 모두 모인 뒤 세션이 신호를 보낸다. ORDER BY와 LIMIT이 대상을 정하고, 실패한 질의는 아무에게도 보내지 않는다(PG는 실행 중 행마다 부른다). 다른 위치(WHERE, 서브쿼리, 식 안, 그 항목의 ORDER BY·GROUP BY, DISTINCT, EXPLAIN ANALYZE)는 0A000.
 - 동기 복제(sync/sync_strict) 커밋 대기는 취소나 statement_timeout으로 대기를 멈춘다: 커밋은 로컬 WAL에 남고, WARNING "canceling wait for synchronous replication due to user request|statement timeout; the transaction has already committed locally, but might not have been replicated to the standby" (PG와 같은 문구). 취소는 소비되어 메시지의 뒤 문장은 실행된다. 그룹의 묵시적 커밋은 자기 statement_timeout 구간을 갖고 extended의 Sync에서도 취소할 수 있다.
 - CREATE INDEX는 빌드의 heap 페이지 사이에서(취소하면 인덱스 롤백), VACUUM은 prune 단계의 페이지 사이와 인덱스 단계 전에 검사한다(인덱스 항목을 지우기 시작하면 끝까지 한다). autovacuum은 충돌 lock 요청으로 취소되지 않는다(그대로).
 - `SELECT pg_sleep(n)`(숫자 리터럴, 최상위만; void를 ''로 출력): 테스트와 비교용.
@@ -523,13 +533,13 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   비교: PG는 백엔드마다 catcache/relcache와 lock 획득 때 처리하는 shared-invalidation 메시지(항목 단위), Oracle은 SGA의 공유 dictionary cache(객체 단위 무효화). Tidemark는 Oracle처럼 공유하되 전체 무효화(단순; DDL은 드물다).
 - relation 이름 중복은 sys_class(relname) unique 인덱스로 막는다. B+Tree unique 검사(PG의 _bt_check_unique: 같은 키의 heap 튜플을 넣은 트랜잭션이 진행 중이면 종료를 기다린 뒤 재확인, 커밋된 살아 있는 행이면 중복 오류)는 이를 위해 8단계에서 구현하고 10단계 PK/UNIQUE가 재사용한다.
 - Xid(1)은 항상 커밋된 것으로 취급하는 부트스트랩 xid다 (initdb가 쓰는 카탈로그 행). 일반 xid는 2부터.
-- OID는 16384부터 하나의 카운터로 발급하고 relfilenode = oid로 시작한다. control 파일과 8192개마다의 NEXTOID WAL 레코드로 보존해 크래시 후 재사용하지 않는다.
+- OID는 16384부터 하나의 카운터로 발급하고 relfilenode = oid로 시작한다(TRUNCATE와 ALTER TABLE의 다시 쓰기가 새 파일 번호를 준다. lock tag는 oid 그대로, r43). control 파일과 8192개마다의 NEXTOID WAL 레코드로 보존해 크래시 후 재사용하지 않는다.
 - 파일 생명주기는 PG의 pending deletes: CREATE는 즉시 파일을 만들고 abort 시 삭제, DROP은 커밋 후 삭제. COMMIT/ABORT 레코드가 삭제할 relation 목록을 담아 redo에서도 삭제한다. 크래시 당시 진행 중이던 CREATE의 파일은 남을 수 있다 (PG와 같은 한계).
 - CREATE INDEX는 테이블에 Share lock을 잡고 기존 행 중 죽지 않은 버전을 모두 색인한다 (CONCURRENTLY 미지원).
 
 [SQL 실행]
 - 9단계 범위: CREATE/DROP TABLE·INDEX, INSERT(VALUES, SELECT), SELECT(WHERE, INNER/LEFT JOIN, GROUP BY, 집계 count/sum/avg/min/max, HAVING, ORDER BY, LIMIT/OFFSET, DISTINCT), UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK와 격리 수준 지정.
-  윈도 함수는 이후로 미룬다. 서브쿼리·CTE·UNION은 [서브쿼리와 CTE](r35), EXPLAIN은 [EXPLAIN](r35).
+  윈도 함수는 [윈도 함수](r43), 서브쿼리·CTE·UNION은 [서브쿼리와 CTE](r35), EXPLAIN은 [EXPLAIN](r35).
 - 플래너는 비용 기반 플래너(ANALYZE 포함, 단계 미정) 전까지 규칙 기반이다 (r14: 12단계에서 플래너 통계를 수집하지 않는다): WHERE에 인덱스 선두 컬럼의 등호·범위 조건이 있으면 index scan, 등호 조인은 hash join, 나머지는 nested loop. 인덱스 조건으로 고른 행도 WHERE 전체로 다시 검사한다.
 - hash join, 집계, 정렬, DISTINCT는 메모리 안에서만 처리한다 (work_mem 초과 시 디스크 spill 없음).
 - 타입 규칙은 PG를 따른다: 정수 리터럴은 int4(넘치면 int8), 문자열 리터럴은 문맥 타입으로 변환되는 unknown, 정수 나눗셈은 정수, 정수 overflow와 0 나누기는 오류, NULL은 3값 논리.
@@ -550,15 +560,50 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 
 [서브쿼리와 CTE] (r35, 34단계; PG의 subquery pull-up·InitPlan·SubPlan, Oracle의 unnesting과 비교)
 - FROM의 서브쿼리는 자기 계획으로 바인딩하고 별칭(컬럼 별칭 포함)의 scope가 된다. 별칭 없음 허용(PG 16+). LATERAL, 컬럼 정의 목록은 0A000.
-- WITH: CTE마다 WITH 위치에서 한 번 바인딩해(참조 안 된 CTE의 오류와 lock도 PG처럼) 참조마다 계획을 복사한다(항상 inline). MATERIALIZED/NOT MATERIALIZED는 받고 무시한다. PG 12+는 부작용 없고 한 번 참조되는 CTE만 inline하고, Oracle은 휴리스틱(`MATERIALIZE`/`INLINE` 힌트)이다. 휘발성 함수가 없고 문장 스냅샷이 하나라 inline도 같은 행을 내며, 비용은 참조마다 다시 실행하는 것이다. 데이터 변경 CTE는 0A000.
+- WITH: CTE마다 WITH 위치에서 한 번 바인딩해(참조 안 된 CTE의 오류와 lock도 PG처럼) 참조마다 계획을 복사한다(항상 inline). MATERIALIZED/NOT MATERIALIZED는 받고 무시한다. PG 12+는 부작용 없고 한 번 참조되는 CTE만 inline하고, Oracle은 휴리스틱(`MATERIALIZE`/`INLINE` 힌트)이다. 문장 스냅샷이 하나라 inline도 같은 행을 내며(휘발성인 시퀀스 함수를 부르는 CTE는 한 번만 참조할 수 있다, 그 이상은 0A000; r43), 비용은 참조마다 다시 실행하는 것이다. 데이터 변경 CTE는 0A000.
 - 플래너는 프로젝션 위의 조건을 입력 위의 식으로 바꿔(컬럼을 프로젝션 식으로 치환) 밀어 넣고 Sort와 UNION ALL의 각 가지를 통과시킨다. Aggregate, Distinct, Limit, 재귀 union에서 멈춘다. PG는 서브쿼리를 끌어올려 대부분 없앤다.
 - 식 안의 서브쿼리: 스칼라(행 없으면 NULL, 두 행이면 21000), EXISTS, `x [NOT] IN (SELECT ...)`(공통 타입, 3값 논리). `Expr::SubPlan`으로 바인딩한다.
   - 비상관(PG InitPlan): 실행마다 본 계획 전에 한 번 돌려 결과를 노드에 제자리 저장한다(IN은 해시 집합). PG와 달리 쓰이지 않아도 먼저 실행되고(오류도 남), 그 값으로 index scan을 못 한다.
   - 상관(PG SubPlan): 바깥 컬럼을 참조하면 그 서브쿼리의 파라미터가 되고(사이의 서브쿼리는 차례로 넘겨받는다, PG의 PARAM_EXEC), 계획 안에서는 `Expr::OuterParam`이다. 바깥 행마다 계획을 복사해 파라미터를 상수로 바꾸고 실행한다. 플래너는 `컬럼 = 바깥 파라미터`로도 인덱스를 고르고, 범위는 실행마다 다시 계산한다(PG는 파라미터화된 index scan을 rescan). semi-join 변환, 결과 캐시(PG Memoize, hashed SubPlan)는 없다.
   - 바깥 컬럼 참조는 GROUP BY 규칙을 따른다(묶이지 않은 컬럼은 42803). 집계 안에서 바깥 컬럼만 읽어도 집계는 안쪽 질의의 것이다(PG는 바깥 질의의 집계로 본다). 바깥 컬럼을 읽는 CTE는 정의된 깊이에서만 참조할 수 있다(0A000).
   - `= ANY`/`ALL`, 행 값 `(a, b) IN (...)`, CHECK·DEFAULT·LIMIT 안의 서브쿼리는 0A000.
-- UNION [ALL]: 가지마다 공통 타입으로 맞추고(타입 없는 리터럴 `NULL`, `'x'`는 다른 쪽 타입을 따름) 컬럼 이름은 왼쪽 것. `Append`, UNION은 그 위 Distinct. 결과의 ORDER BY는 결과 컬럼 이름이나 위치만(그 밖은 0A000, PG와 같음). INTERSECT/EXCEPT는 0A000.
+- UNION [ALL]: 가지마다 공통 타입으로 맞추고(타입 없는 리터럴 `NULL`, `'x'`는 다른 쪽 타입을 따름) 컬럼 이름은 왼쪽 것. `Append`, UNION은 그 위 Distinct. 결과의 ORDER BY는 결과 컬럼 이름이나 위치만(그 밖은 0A000, PG와 같음). INTERSECT/EXCEPT [ALL]은 오른쪽 입력을 해시한다(정렬 방식 없음, r43).
 - WITH RECURSIVE: 자기를 참조하는 CTE는 `기본 항 UNION [ALL] 재귀 항`이어야 하고 재귀 항에서 한 번만, 식 안의 서브쿼리 밖에서 참조한다(그 밖은 42P19). 결과 타입은 기본 항의 것이다(재귀 항이 넓히면 42804, PG와 같음). 실행(`RecursiveUnion`): 기본 항의 행을 내고, 직전 회차가 낸 행을 work table로 재귀 항을 다시 돌리기를 새 행이 없을 때까지 한다. 행을 요청받는 만큼만 만들어 위의 LIMIT이 끝없는 재귀를 멈춘다(PG와 같음). UNION은 이미 낸 행을 버려 순환을 멈춘다. 재귀 CTE 안의 WITH·ORDER BY·LIMIT은 0A000. PG가 거부하는 외부 조인의 nullable 쪽·집계 안의 재귀 참조는 검사하지 않는다(회차마다 계산된다).
+
+[윈도 함수] (r43, 재개 지점 35번; PG의 WindowAgg와 비교)
+- row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value, nth_value와 모든 집계의 OVER(FILTER 포함), `WINDOW w AS`.
+- `Plan::Window`는 서로 다른 윈도 정의마다 하나이고, 입력 전체를 PARTITION BY·ORDER BY로 정렬해 메모리에 둔다(정렬·해시와 같은 한계; PG는 디스크로 넘긴다).
+- 프레임: ROWS(offset 포함), RANGE는 UNBOUNDED와 CURRENT ROW만. RANGE offset, GROUPS, EXCLUDE는 0A000.
+  끝만 늘어나는 프레임(기본 프레임 포함)은 파티션마다 한 번 집계한다. 시작이 움직이는 프레임은 행마다 다시 집계한다(O(행 × 프레임); PG는 역전이 함수를 쓴다).
+- PARTITION BY 컬럼에 대한 조건만 노드 아래로 밀어 넣는다.
+
+[행 잠금과 ON CONFLICT] (r43, 재개 지점 34번; PG의 튜플 xmax·MultiXact, Oracle의 블록 내 lock과 비교)
+- SELECT ... FOR UPDATE [OF t] [NOWAIT | SKIP LOCKED]는 [제약조건]의 키 잠금을 쓴다(메모리, TID가 아니라 unique 인덱스와 키 값): 행의 모든 unique 키에 Exclusive. 그래서 새 FK 참조(Share)도 기다린다. PRIMARY KEY나 NOT NULL 컬럼의 unique 인덱스가 없는 테이블은 거절한다. 테이블 하나만이고 FOR SHARE는 없다.
+  근거: 페이지를 더럽히지 않고 WAL도 없으며 MultiXact가 필요 없다. 대가: max_key_locks에 포함된다.
+- UPDATE/DELETE는 행을 잠그는 트랜잭션 수(페이지 latch 안에서 읽는 카운터)가 0이 아닐 때만, 변경하는 순간에만 키에 RowShare를 잡는다. 잠그는 쪽은 카운터를 올리고, 키를 잡고, latch 안에서 행을 보므로 둘 중 하나는 반드시 상대를 본다.
+- LockRows는 PG처럼 Sort 위, LIMIT 아래다. 그 사이 바뀐 행은 최신 버전으로 재평가한다(Snapshot Isolation은 40001).
+- INSERT ... ON CONFLICT DO NOTHING | DO UPDATE는 충돌 행을 먼저 찾는다. 찾은 뒤 인덱스에 넣기 전에 끼어든 키가 있으면 넣은 버전을 되돌리고(r37의 Inserted undo) 다시 찾는다. PG의 speculative insertion과 달리 token이 없어, 다른 트랜잭션은 삽입이 아니라 우리 트랜잭션의 끝을 기다린다.
+- TRUNCATE [CASCADE]는 테이블과 인덱스에 새 파일을 준다. 더 오래된 스냅샷은 빈 테이블을 본다(PG와 같음). 소유자만(TRUNCATE 권한 없음).
+
+[ALTER TABLE] (r43, 재개 지점 35번; PG의 ATRewriteTable과 비교)
+- RENAME TO/COLUMN, SET·DROP DEFAULT, SET·DROP NOT NULL, ADD·DROP COLUMN, ADD·DROP CONSTRAINT, ALTER COLUMN ... ADD GENERATED AS IDENTITY (OWNER TO는 r42). 테이블에 AccessExclusive를 잡는다. 여러 동작은 쓴 순서대로 하고 다시 쓰기는 동작마다 따로 한다(PG는 pass로 정렬해 묶는다).
+- ADD COLUMN: 기본값이 없으면 카탈로그만 바꾸고 짧은 행은 NULL로 읽는다. 있으면 테이블을 다시 쓴다(PG 11+는 상수 기본값을 pg_attribute.attmissingval에 두어 다시 쓰지 않는다).
+- DROP COLUMN: 다시 쓰고 컬럼 번호를 당긴다(PG는 표시만 하고 공간을 남긴다). 하나 남은 컬럼은 지울 수 없다.
+- ADD CONSTRAINT(CHECK, UNIQUE, PRIMARY KEY, FOREIGN KEY)는 테이블 lock 아래 기존 행을 검사하고, FK도 행마다 키 잠금을 잡지 않는다. NOT VALID는 없다.
+- 다시 쓰기는 TRUNCATE처럼 새 파일을 준다: 그보다 오래된 Snapshot Isolation 트랜잭션은 빈 테이블을 본다. PG의 다시 쓰는 ADD COLUMN도 같지만 PG의 DROP COLUMN은 그렇지 않다.
+- 카탈로그를 바꾼 트랜잭션은 자기 스냅샷으로 카탈로그를 읽으므로(r34), Snapshot Isolation에서 그 스냅샷이 테이블의 최신 커밋된 정의보다 오래되면 40001로 실패한다.
+- 범위 밖: ALTER COLUMN TYPE, RENAME CONSTRAINT, SET/DROP IDENTITY.
+
+[시퀀스와 IDENTITY] (r43, 재개 지점 35번; PG의 시퀀스 relation, Oracle의 SEQ$ + SGA 캐시와 비교)
+- 시퀀스는 relation 하나(relkind S, 페이지 하나)이고 nextval·setval은 트랜잭션 밖에서 제자리에서 바꾼다: 롤백해도 번호는 돌아오지 않고, 아무도 남의 커밋을 기다리지 않는다.
+- WAL(Sequence rmgr)은 32번 뒤의 값을 적고 그때까지는 페이지만 바꾼다. 크래시 뒤에는 적힌 값부터 이어 번호를 건너뛸 수 있지만 되풀이하지 않는다. redo는 페이지 LSN과 관계없이 항상 페이지를 새로 만들고, 체크포인트 뒤 첫 호출은 다시 기록한다.
+- 아직 flush되지 않은 기록에 기대는 값을 받은 문장은 트랜잭션에 xid를 주어 커밋이 WAL을 기다리게 한다(PG는 기록한 호출에서만). 한계: 다른 세션의 기록에 기댄 값은 로컬 flush만 기다리고 동기 대기 사본은 기다리지 않을 수 있다.
+- 정의(타입, start, increment, min, max, cache, cycle)와 소유 컬럼은 시스템 테이블 `sys_sequence`(rel 2224)에 둔다(PG는 pg_sequence와 pg_depend). CACHE는 기록만 하고 세션은 한 번에 하나씩 받는다. 뷰 tm_sequences.
+- nextval, currval, setval의 이름은 바인딩 때 찾으므로 상수나 파라미터여야 한다(그 밖은 0A000). DEFAULT는 이름을 텍스트로 갖고, DROP SEQUENCE가 기본값들에서 찾는다.
+- 휘발성 식은 정렬 뒤에 계산하고, 플래너가 밀어 넣거나 복사하지 않는다.
+- SERIAL/BIGSERIAL과 GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY는 컬럼이 소유하는 시퀀스를 만든다: 컬럼·테이블과 함께 지워지고 OWNER TO를 따라가며 TRUNCATE ... RESTART IDENTITY로 처음으로 돌아간다. IDENTITY는 sys_attribute.attidentity로 표시하고 시퀀스 권한이 필요 없다(SERIAL은 필요, PG와 같음).
+- 권한: GRANT ... ON SEQUENCE | ALL SEQUENCES IN SCHEMA public (USAGE, SELECT, UPDATE).
+- 범위 밖: ALTER SEQUENCE, OWNED BY, TEMPORARY, pg_get_serial_sequence, smallserial(smallint 타입 없음).
 
 [COPY] (r36, 35단계; PG copyfromparse.c·copyto.c와 비교)
 - 범위: `COPY t [(cols)] FROM STDIN`(text, CSV), `COPY t [(cols)] | (질의) TO STDOUT`, 서버 파일 `FROM|TO '/절대/경로'`(superuser만). binary 형식, PROGRAM, FORCE_QUOTE/FORCE_NULL/FORCE_NOT_NULL, HEADER MATCH, ON_ERROR, WHERE는 0A000. FREEZE는 받고 효과 없음, ENCODING은 UTF8만.
@@ -580,7 +625,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - PRIMARY KEY는 unique 인덱스 + 컬럼 NOT NULL + indisprimary, 테이블당 하나. UNIQUE는 unique 인덱스. 인덱스 이름이 곧 제약 이름이다.
 - 제약 이름은 PG 규칙을 따른다 (t_pkey, t_a_key, t_a_check / 여러 컬럼을 참조하는 CHECK는 t_check, 충돌 시 숫자 접미사). 오류는 23502, 23505, 23514.
 - 검사 순서는 PG와 같다: NOT NULL(컬럼 순서) → CHECK(이름 순서) → 인덱스 삽입 시 UNIQUE/PK.
-- 10단계 범위는 CREATE TABLE의 컬럼/테이블 제약이다. ALTER TABLE ADD/DROP CONSTRAINT는 이후로 미룬다.
+- 10단계 범위는 CREATE TABLE의 컬럼/테이블 제약이다. ALTER TABLE로 넣고 빼는 것은 [ALTER TABLE](r43).
 - DEFAULT는 sys_attribute에 SQL 텍스트로 저장하고 INSERT/UPDATE의 DEFAULT 위치에서 다시 바인딩한다. 컬럼을 참조할 수 없다.
 - PK와 UNIQUE는 B+Tree 인덱스로 강제한다.
 - FOREIGN KEY는 다음 범위로 제한한다:
@@ -638,7 +683,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 
 [내구성]
 - WAL 기반. fsync 의미(파일 및 디렉토리 fsync)를 정확히 지킨다.
-- WAL 레코드는 연산 단위 physiological 방식이다 (PG와 동일). 레코드는 rmgr(heap, btree, xlog, smgr)와 연산 종류, block ref 목록(필요 시 full page image 포함), main data로 구성하고, rmgr별 redo 함수로 재생한다. 복구는 redo만 한다 (undo 없음, 미완료 트랜잭션은 MVCC/CLOG가 처리).
+- WAL 레코드는 연산 단위 physiological 방식이다 (PG와 동일). 레코드는 rmgr(heap, btree, xlog, smgr, xact, sequence)와 연산 종류, block ref 목록(필요 시 full page image 포함), main data로 구성하고, rmgr별 redo 함수로 재생한다. 복구는 redo만 한다 (undo 없음, 미완료 트랜잭션은 MVCC/CLOG가 처리).
   근거: 학습 우선. WAL이 작고, redo 의미를 직접 구현한다. 재생이 원래 실행과 같은 결과(같은 슬롯 등)를 내야 하는 부담을 감수한다.
 - LSN은 WAL 스트림의 바이트 위치(u64)다.
 - WAL 세그먼트는 16MB, 파일 이름은 timeline + 세그먼트 번호. 재활용하지 않고, 다 쓴 세그먼트는 삭제하며 새 세그먼트는 0으로 채워 만든다.
@@ -858,7 +903,9 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 승격되는 reader: 쓰기 전에 갱신으로 지시를 확인한다 (실패하면 프로세스를 끝낸다; witness가 그 reader나 다른 후보에게 다시 지시한다). 그다음 lease 갱신 스레드를 시작하고, 세션과 리스너를 닫고, reader로서 가진 설정으로 writer 기동을 실행한다. 그래서 공유 스토리지 클러스터의 모든 노드는 자기 설정 파일에 writer 설정(max_wal_senders, replication_port)을 갖는다.
   reader의 세션은 끊긴다 (PolarDB는 유지한다; 여기서는 프로세스가 다시 시작하는 것과 같다).
 - 새 writer 찾기: primary_address는 주소 목록을 받는다. reader와 대기 사본은 주소를 차례로 시도한다 (libpq 다중 호스트 연결 문자열; witness에 주소 등록 없음). 매 시도는 마지막으로 쓴 주소의 다음부터 시작해, 접속은 받지만 writer가 아닌 노드가 다른 주소를 가리지 않게 한다.
-  writer의 epoch는 모든 Keepalive에 실린다. reader는 keepalive마다, 그리고 붙어 있는 동안 10ms마다 자기 WAL에서 본 최신 epoch와 비교해 더 오래된 writer를 떠난다. 대기 사본은 보지 않는다 (WAL을 저장소가 아니라 연결에서 받는다).
+  writer의 epoch는 모든 Keepalive에 실린다. reader는 keepalive마다, 그리고 붙어 있는 동안 10ms마다 자기 WAL에서 본 최신 epoch와 비교해 더 오래된 writer를 떠난다.
+  대기 사본도 지난 epoch의 운영 노드를 떠난다(r43). 최신 epoch는 control 파일, 재생한 EPOCH 레코드, heartbeat에 대한 witness의 답(WAL보다 먼저 새 leader를 알린다)에서 안다. sender의 첫 keepalive가 WAL보다 먼저 가므로 그런 노드에서는 아무것도 받지 않고, 얼어 있는 노드는 wal_receiver_timeout을 기다리지 않고 떠난다. 아카이브 복구의 재생도 control 파일의 epoch를 올린다.
+  남은 것: 새 witness 디렉터리로 과거 시점에 복원한 클러스터는 옛 대기 사본이 본 것보다 낮은 epoch로 이끌 수 있다. 그 대기 사본은 거절하므로 베이스 백업을 다시 받는다.
   한계: 새 EPOCH 레코드를 아직 읽지 않은 reader는 깨어난 옛 writer에 붙을 수 있다. 그 reader의 첫 보고가 옛 writer에게 running-xacts를 기록하게 하고, 그 쓰기가 옛 writer를 abort시킨다.
 - 옛 writer: writer로 다시 기동하면 witness가 거절한다 (다른 leader). `--role reader`로 다시 합류한다.
 
@@ -896,6 +943,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   LSN 컬럼은 pg_lsn이 없어 text(`X/Y`, pg_current_wal_lsn()과 같은 형식)이고 'startup'에서는 NULL이다. write_lsn은 flush_lsn과 같다 (수신기가 append와 flush를 함께 보고). sender는 pg_stat_activity에 보이지 않는다(PG는 보임). sender가 없는 서버(대기 사본 포함)에서는 빈 뷰.
 - 뒤처진 대기 사본(r21): 실행 중인 대기 사본은 운영 노드가 "already been removed"로 거절해도 아카이브로 출처를 바꾸지 않고 wal_retrieve_retry_interval마다 재접속한다(로그는 오류가 바뀔 때 한 번). 아카이브 경로가 있으면 대기 사본을 재시작해 기동 재생이 아카이브에서 따라잡게 한다. 없으면 새 베이스 백업으로 다시 만든다. 대기 사본 쪽 아카이브는 이후 단계로 미룬다(r20).
   근거: PG startup 프로세스는 스트리밍과 restore_command를 번갈아 시도하지만, 수신기가 이어 붙이는 로컬 WAL 끝과 아카이브에서 복원한 세그먼트를 맞추는 상태 기계가 필요하다. 15단계 범위에서는 재시작으로 같은 결과를 얻는다.
+- 대기 사본은 첫 keepalive가 올 때까지 운영 노드의 메시지마다 최대 10초만 기다린다(r43; wal_receiver_timeout = 0이어도). 멈춘 옛 운영 노드에 다시 붙어 끝없이 기다리지 않게 한다.
 
 [전환과 timeline] (r22, 16단계)
 - timeline history 파일: PG와 같은 `TTTTTTTT.history` 텍스트. 한 줄에 `부모 timeline<TAB>분기 LSN(X/Y)<TAB>이유`, 조상 전체를 오래된 순으로 담는다. timeline 1에는 없다.

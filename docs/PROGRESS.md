@@ -263,7 +263,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    남은 한계: 읽지 않는 클라이언트에 쓰느라 막힌 세션은 쓰기가 끝나야 종료된다. replication_mode, 포트, 메모리 설정은 재시작이 필요하다. 대기 사본은 승격이나 재시작 때 설정을 다시 읽는다.
    다음 추천: (1) 12:30 4 vCPU 측정 결과 검토(29번). (2) 대기 사본이 writer epoch를 보지 않는 한계(38번). (3) GRANT(테이블 권한). (4) 체크포인트 분산 쓰기.
 
-31. (완료, 2026-12-23) 후속 묶음. 단위 4개(DESIGN r41 반영 포함). 설계는 `docs/notes.md` "Signals from a query, standby epoch check, spread checkpoints"(DESIGN 반영 대기).
+31. (완료, 2026-12-23) 후속 묶음. 단위 4개(DESIGN r41 반영 포함). 설계는 사용자 지시로 DESIGN r43에 반영.
    - `232e78f` 30번의 설계를 DESIGN r41 [운영 기능]으로 옮김.
    - `07c0cfb` `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE ...`: 행을 모두 계산한 뒤 신호를 보내므로 ORDER BY/LIMIT이 대상을 정하고, 질의가 실패하면 아무도 끊기지 않는다.
    - `d147849` 대기 사본이 지난 epoch의 운영 노드를 떠난다(WAL의 EPOCH 레코드와 witness 응답으로 앎). 얼어 있는 운영 노드도 wal_receiver_timeout을 기다리지 않고 떠난다. 프로세스 테스트: `a_standby_leaves_a_frozen_writer_for_the_promoted_reader`.
@@ -301,7 +301,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 684개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과. 4 vCPU 반복은 다시 하지 않았다.
    다음 추천: (1) 8 클라이언트 점 조회 TPS 하락의 원인(2 vCPU 안에서 클라이언트 수를 늘려 대기 이벤트와 잠금 확인부터). (2) 기본 설정에서 PG와 지연 분포(p99, 최대) 비교. (3) simple 질의에서 권한 검사 비용 확인.
 
-34. (완료, 2026-12-23) SQL 기능 10단위와 8 클라이언트 점 조회 조사. 설계 제안은 `docs/notes.md` "SQL additions of 2026-12-23"(DESIGN 반영 대기).
+34. (완료, 2026-12-23) SQL 기능 10단위와 8 클라이언트 점 조회 조사. 설계는 사용자 지시로 DESIGN r43에 반영.
    - 단위 1: 8 클라이언트 점 조회 하락(33번)의 원인 조사. `bench/client_cost.sh`(질의당 CPU를 서버·pgbench·irq로 나눔). vCPU 0,1에서 짧게 측정해 변동이 크다: Tidemark c8은 pgbench `-j8`에서 약 6~9천 TPS, `-j2`에서 약 1.1~2.8만. PG도 같이 떨어진다(각각 약 7~9천, 0.9~2.3만). 잠금 futex 대기는 스레드 표본의 3~6%뿐이고, 스레드를 재우고 깨우는 irq 시간이 질의당 100~200us로 대부분이다. 결론: 2 vCPU에서는 전역 잠금이 아니라 VM의 스레드 깨우기 비용이며 클라이언트 스레드 수에 달렸다. 4 vCPU에서 PG의 약 40%였던 격차가 전부 이것인지는 확인하지 않았다.
    - 단위 2·3: 문자열·수학·날짜 함수(`sql/funcs.rs`; replace, substring, trim, position, lpad, split_part, floor, ceil, power, greatest, concat, extract, date_trunc 등). numeric의 sqrt/power/exp/ln/log는 0A000.
    - 단위 4: 집계 `FILTER`, `string_agg`(ORDER BY·DISTINCT 포함), `bool_and`/`bool_or`/`every`.
@@ -319,7 +319,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 702개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) 윈도 함수(row_number, rank, lag/lead, sum over), (2) ALTER TABLE ADD/DROP COLUMN·CONSTRAINT, (3) 시퀀스와 SERIAL/IDENTITY, (4) 기본 설정에서 PG와 지연 분포 비교.
 
-35. (완료, 2026-12-29) SQL 기능 10단위: 윈도 함수, ALTER TABLE, 시퀀스. 설계는 `docs/notes.md` "Window functions, ALTER TABLE and sequences"(DESIGN 반영 대기, 31·34번도 대기 중). **데이터 디렉터리 형식 4: initdb를 다시 해야 한다.**
+35. (완료, 2026-12-29) SQL 기능 10단위: 윈도 함수, ALTER TABLE, 시퀀스. 설계는 사용자 지시로 DESIGN r43에 반영. **데이터 디렉터리 형식 4: initdb를 다시 해야 한다.**
    - 단위 1~4: 윈도 함수. `row_number`, `rank`, `dense_rank`, 집계 `OVER`(FILTER 포함), `lag`/`lead`/`first_value`/`last_value`/`nth_value`/`ntile`/`percent_rank`/`cume_dist`, `WINDOW w AS`, `ROWS` 프레임.
    - 단위 5~8: `ALTER TABLE` RENAME TO/COLUMN, SET·DROP DEFAULT, SET·DROP NOT NULL, ADD·DROP COLUMN, ADD·DROP CONSTRAINT(CHECK, UNIQUE, PRIMARY KEY, FOREIGN KEY; 기존 행 검사).
    - 단위 9: `CREATE`/`DROP SEQUENCE`, `nextval`, `currval`, `lastval`, `setval`, `GRANT ... ON SEQUENCE`, 뷰 `tm_sequences`. 새 WAL rmgr `Sequence`, 새 카탈로그 `sys_sequence`.

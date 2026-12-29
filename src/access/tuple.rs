@@ -265,6 +265,64 @@ pub fn deform_tuple(desc: &TupleDesc, tuple: &[u8]) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+/// A choice of columns to decode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Columns {
+    wanted: Vec<bool>,
+    /// Behind the last wanted one: nothing from here on is looked at.
+    end: usize,
+}
+
+impl Columns {
+    pub fn new(wanted: Vec<bool>) -> Self {
+        let end = wanted.iter().rposition(|&w| w).map_or(0, |i| i + 1);
+        Self { wanted, end }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.end == 0
+    }
+}
+
+/// Decodes the columns `cols` of `tuple` into their places in `row`, which
+/// is as wide as `desc`, and leaves the other places alone. Values already
+/// in `row` are overwritten, their memory reused where possible.
+pub fn deform_columns(
+    desc: &TupleDesc,
+    tuple: &[u8],
+    cols: &Columns,
+    row: &mut [Value],
+) -> Result<()> {
+    if cols.is_empty() {
+        return Ok(());
+    }
+    let h = TupleHeader::decode(tuple)?;
+    let natts = usize::from(h.natts);
+    if natts > desc.attrs.len() {
+        return Err(TupleError::Corrupt("more attributes than descriptor"));
+    }
+    let has_null = h.has_null();
+    let mut rest = &tuple[usize::from(h.hoff)..];
+    let places = desc.attrs.iter().zip(row).zip(&cols.wanted);
+    for (i, ((ty, out), &wanted)) in places.take(cols.end).enumerate() {
+        let present =
+            i < natts && (!has_null || tuple[TUPLE_HEADER_SIZE + i / 8] & (1 << (i % 8)) != 0);
+        if !present {
+            if wanted {
+                *out = Value::Null;
+            }
+            continue;
+        }
+        let used = if wanted {
+            ty.decode_into(rest, out)?
+        } else {
+            ty.skip(rest)?
+        };
+        rest = &rest[used..];
+    }
+    Ok(())
+}
+
 /// Records a deleter/updater. Clears the xmax hint bits, since they
 /// described the previous (invalid) xmax.
 pub fn set_xmax(tuple: &mut [u8], xmax: Xid, cmax: CommandId) -> Result<()> {
@@ -504,7 +562,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn roundtrip(cols in prop::collection::vec(column(), 0..40), xmin in any::<u64>(), cmin in any::<u32>()) {
+        fn roundtrip(cols in prop::collection::vec(column(), 0..40), xmin in any::<u64>(), cmin in any::<u32>(), choice in any::<u64>()) {
             let d = TupleDesc::new(cols.iter().map(|c| c.0).collect()).unwrap();
             let vals: Vec<Value> = cols.into_iter().map(|c| c.1).collect();
             let t = form_tuple(&d, &vals, Xid(xmin), CommandId(cmin)).unwrap();
@@ -512,6 +570,14 @@ mod tests {
             prop_assert_eq!(h.xmin, Xid(xmin));
             prop_assert_eq!(h.cmin, CommandId(cmin));
             prop_assert_eq!(h.has_null(), vals.iter().any(Value::is_null));
+            // Any choice of columns, over what an earlier row left.
+            let wanted: Vec<bool> = (0..vals.len()).map(|i| choice & (1 << (i % 64)) != 0).collect();
+            let cols = Columns::new(wanted.clone());
+            let mut row = vec![Value::Text("before".into()); vals.len()];
+            deform_columns(&d, &t, &cols, &mut row).unwrap();
+            for ((got, v), w) in row.iter().zip(&vals).zip(wanted) {
+                prop_assert_eq!(got, if w { v } else { &Value::Text("before".into()) });
+            }
             prop_assert_eq!(deform_tuple(&d, &t).unwrap(), vals);
         }
     }

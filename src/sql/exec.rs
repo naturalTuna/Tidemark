@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::error::{Result, SqlError};
-use super::expr::{
-    BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, in_set, is_true,
-};
+use super::expr::{BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, in_set};
 use super::lock_rows::LockRows;
-use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey, tid_value};
+use super::plan::{
+    AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey, WindowCall, tid_value,
+};
 use super::window::Window;
 use crate::access::btree::{BTree, ScanCursor};
-use crate::access::heap::HeapFile;
-use crate::access::tuple::{Tid, TupleDesc, deform_tuple};
+use crate::access::heap::{HeapFile, PageRows};
+use crate::access::tuple::{Columns, Tid, TupleDesc, deform_columns};
 use crate::access::visibility::Me;
 use crate::buffer::BufferPool;
 use crate::catalog::{Catalog, IndexInfo, RelationInfo};
@@ -31,8 +31,65 @@ use crate::types::{DataType, Numeric, Value};
 pub type Row = Vec<Value>;
 
 /// A row source.
+///
+/// A row's columns that the operator above does not read (it said so when
+/// the tree was built, see [`Need`]) hold any value.
 pub trait Operator {
     fn next(&mut self) -> Result<Option<Row>>;
+
+    /// Puts the next row in `row`, whose memory is used again; false at the
+    /// end. For callers that are done with a row before they ask for the
+    /// next: called again and again with the same `row`, a scan allocates
+    /// nothing.
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        match self.next()? {
+            Some(r) => {
+                *row = r;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+/// Which columns of an input's rows are read, so that scans decode only
+/// those.
+#[derive(Debug, Clone)]
+struct Need(Vec<bool>);
+
+impl Need {
+    fn none(width: usize) -> Self {
+        Self(vec![false; width])
+    }
+
+    fn all(width: usize) -> Self {
+        Self(vec![true; width])
+    }
+
+    /// Those that `exprs` read.
+    fn of<'a>(width: usize, exprs: impl IntoIterator<Item = &'a Expr>) -> Self {
+        Self::none(width).and(exprs)
+    }
+
+    /// Also those that `exprs` read.
+    fn and<'a>(mut self, exprs: impl IntoIterator<Item = &'a Expr>) -> Self {
+        for e in exprs {
+            e.walk(&mut |e| {
+                if let Expr::Column(i) = e
+                    && let Some(n) = self.0.get_mut(*i)
+                {
+                    *n = true;
+                }
+            });
+        }
+        self
+    }
+
+    /// The first `width` columns, and the others.
+    fn split(mut self, width: usize) -> (Self, Self) {
+        let right = self.0.split_off(width.min(self.0.len()));
+        (self, Self(right))
+    }
 }
 
 /// What scans need to read rows as one statement sees them.
@@ -142,49 +199,95 @@ pub(super) fn eval_all(exprs: &[Expr], row: &[Value]) -> Result<Row> {
 
 pub(super) fn passes(filter: &Option<Expr>, row: &[Value]) -> Result<bool> {
     Ok(match filter {
-        Some(f) => is_true(&f.eval(row)?),
+        Some(f) => f.holds(row)?,
         None => true,
     })
+}
+
+/// Decodes the tuples of a scan: first the columns that decide whether the
+/// row is wanted, and only if it is the others that are read.
+struct RowReader {
+    desc: TupleDesc,
+    filter: Option<Expr>,
+    deciding: Columns,
+    others: Columns,
+}
+
+impl RowReader {
+    /// `keys`: columns the caller of [`RowReader::read`] checks itself.
+    fn new(desc: TupleDesc, filter: Option<Expr>, need: Need, keys: &[u16]) -> Self {
+        let width = desc.attrs.len();
+        let mut deciding = Need::of(width, &filter).0;
+        for &c in keys {
+            if let Some(d) = deciding.get_mut(usize::from(c).wrapping_sub(1)) {
+                *d = true;
+            }
+        }
+        let others = need.0.iter().zip(&deciding).map(|(&n, &d)| n && !d);
+        Self {
+            others: Columns::new(others.collect()),
+            deciding: Columns::new(deciding),
+            desc,
+            filter,
+        }
+    }
+
+    /// Decodes `tuple` into `row` if `check` and the filter hold.
+    fn read(
+        &self,
+        tuple: &[u8],
+        row: &mut Row,
+        check: impl FnOnce(&[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        let width = self.desc.attrs.len();
+        if row.len() != width {
+            row.clear();
+            row.resize(width, Value::Null);
+        }
+        deform_columns(&self.desc, tuple, &self.deciding, row)?;
+        if !check(row)? || !passes(&self.filter, row)? {
+            return Ok(false);
+        }
+        deform_columns(&self.desc, tuple, &self.others, row)?;
+        Ok(true)
+    }
 }
 
 /// Sequential scan returning visible rows with their TIDs.
 pub struct SeqScan {
     heap: HeapFile,
-    desc: TupleDesc,
     env: Arc<ExecEnv>,
-    filter: Option<Expr>,
+    reader: RowReader,
     nblocks: u32,
     next_blk: u32,
-    buffered: std::vec::IntoIter<(Tid, Vec<u8>)>,
+    /// The visible tuples of the block read last, and the next one to look
+    /// at.
+    page: PageRows,
+    pos: usize,
 }
 
 impl SeqScan {
-    pub fn new(
-        heap: HeapFile,
-        desc: TupleDesc,
-        filter: Option<Expr>,
-        env: Arc<ExecEnv>,
-    ) -> Result<Self> {
+    fn new(heap: HeapFile, reader: RowReader, env: Arc<ExecEnv>) -> Result<Self> {
         let nblocks = heap.nblocks()?;
         Ok(Self {
             heap,
-            desc,
             env,
-            filter,
+            reader,
             nblocks,
             next_blk: 0,
-            buffered: Vec::new().into_iter(),
+            page: PageRows::default(),
+            pos: 0,
         })
     }
 
-    pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
+    /// Puts the next row in `row` and returns its TID.
+    fn advance(&mut self, row: &mut Row) -> Result<Option<Tid>> {
         loop {
-            if let Some((tid, t)) = self.buffered.next() {
-                let row = deform_tuple(&self.desc, &t)?;
-                if passes(&self.filter, &row)? {
-                    return Ok(Some((tid, row)));
+            while let Some((tid, t)) = self.page.get(self.pos) {
+                self.pos += 1;
+                if self.reader.read(t, row, |_| Ok(true))? {
+                    return Ok(Some(tid));
                 }
-                continue;
             }
             if self.next_blk >= self.nblocks {
                 return Ok(None);
@@ -192,18 +295,26 @@ impl SeqScan {
             self.env.check()?;
             let blk = BlockNumber(self.next_blk);
             self.next_blk += 1;
+            self.pos = 0;
             let env = &self.env;
-            self.buffered = self
-                .heap
-                .read_page_mvcc(blk, &env.snap, &env.me, env.tm.as_ref())?
-                .into_iter();
+            self.heap
+                .read_page_into(blk, &env.snap, &env.me, env.tm.as_ref(), &mut self.page)?;
         }
+    }
+
+    pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
+        let mut row = Row::new();
+        Ok(self.advance(&mut row)?.map(|tid| (tid, row)))
     }
 }
 
 impl Operator for SeqScan {
     fn next(&mut self) -> Result<Option<Row>> {
         Ok(self.next_with_tid()?.map(|(_, r)| r))
+    }
+
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        Ok(self.advance(row)?.is_some())
     }
 }
 
@@ -212,9 +323,8 @@ impl Operator for SeqScan {
 /// scan that is not run to its end (LIMIT) reads little of the index.
 pub struct IndexScan {
     heap: HeapFile,
-    desc: TupleDesc,
     env: Arc<ExecEnv>,
-    filter: Option<Expr>,
+    reader: RowReader,
     tree: BTree,
     /// The ranges after the one `cursor` is in.
     ranges: std::vec::IntoIter<KeyRange>,
@@ -253,7 +363,7 @@ impl SeenTids {
 
 impl IndexScan {
     /// Opens `plan`, a [`Plan::IndexScan`].
-    fn open(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Self> {
+    fn open(plan: &Plan, env: &Arc<ExecEnv>, need: Need) -> Result<Self> {
         let Plan::IndexScan {
             table,
             index,
@@ -269,16 +379,20 @@ impl IndexScan {
         if backward {
             ranges.reverse();
         }
+        let keyed = (*order != ScanOrder::Any).then(|| (table.clone(), index.clone()));
+        let keys: &[u16] = match &keyed {
+            Some((_, index)) => &index.columns,
+            None => &[],
+        };
         Ok(Self {
             heap: HeapFile::open(table.rel, env.pool.clone())?,
-            desc: table.desc(),
             env: env.clone(),
-            filter: filter.clone(),
+            reader: RowReader::new(table.desc(), filter.clone(), need, keys),
             tree: index.open_tree(&env.pool),
             ranges: ranges.into_iter(),
             cursor: None,
             entries: Vec::new().into_iter(),
-            keyed: (*order != ScanOrder::Any).then(|| (table.clone(), index.clone())),
+            keyed,
             backward,
             seen: SeenTids::default(),
         })
@@ -310,7 +424,8 @@ impl IndexScan {
         }
     }
 
-    pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
+    /// Puts the next row in `row` and returns its TID.
+    fn advance(&mut self, row: &mut Row) -> Result<Option<Tid>> {
         while let Some((key, tid)) = self.next_entry()? {
             let env = &self.env;
             env.check()?;
@@ -327,17 +442,20 @@ impl IndexScan {
             if self.keyed.is_none() && !self.seen.insert(tid) {
                 continue;
             }
-            let row = deform_tuple(&self.desc, &t)?;
-            if let Some((table, index)) = &self.keyed
-                && Catalog::index_key(table, index, &row)? != key
-            {
-                continue;
-            }
-            if passes(&self.filter, &row)? {
-                return Ok(Some((tid, row)));
+            let at_its_place = |row: &[Value]| match &self.keyed {
+                Some((table, index)) => Ok(Catalog::index_key(table, index, row)? == key),
+                None => Ok(true),
+            };
+            if self.reader.read(&t, row, at_its_place)? {
+                return Ok(Some(tid));
             }
         }
         Ok(None)
+    }
+
+    pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
+        let mut row = Row::new();
+        Ok(self.advance(&mut row)?.map(|tid| (tid, row)))
     }
 }
 
@@ -345,11 +463,15 @@ impl Operator for IndexScan {
     fn next(&mut self) -> Result<Option<Row>> {
         Ok(self.next_with_tid()?.map(|(_, r)| r))
     }
+
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        Ok(self.advance(row)?.is_some())
+    }
 }
 
 /// A scan of one table returning TIDs (UPDATE and DELETE targets).
 pub enum TableScan {
-    Seq(SeqScan),
+    Seq(Box<SeqScan>),
     Index(Box<IndexScan>),
 }
 
@@ -362,19 +484,26 @@ impl TableScan {
     }
 }
 
-/// Opens a scan node of the plan (`Scan` or `IndexScan`).
+/// Opens a scan node of the plan (`Scan` or `IndexScan`), decoding every
+/// column.
 pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
+    open_scan(plan, env, Need::all(plan.width()))
+}
+
+fn open_scan(plan: &Plan, env: &Arc<ExecEnv>, need: Need) -> Result<TableScan> {
     match plan {
         Plan::Scan { table, filter } => {
             let heap = HeapFile::open(table.rel, env.pool.clone())?;
-            Ok(TableScan::Seq(SeqScan::new(
+            let reader = RowReader::new(table.desc(), filter.clone(), need, &[]);
+            Ok(TableScan::Seq(Box::new(SeqScan::new(
                 heap,
-                table.desc(),
-                filter.clone(),
+                reader,
                 env.clone(),
-            )?))
+            )?)))
         }
-        Plan::IndexScan { .. } => Ok(TableScan::Index(Box::new(IndexScan::open(plan, env)?))),
+        Plan::IndexScan { .. } => Ok(TableScan::Index(Box::new(IndexScan::open(
+            plan, env, need,
+        )?))),
         _ => Err(SqlError::internal("not a table scan")),
     }
 }
@@ -411,25 +540,79 @@ struct Filter {
 impl Operator for Filter {
     fn next(&mut self) -> Result<Option<Row>> {
         while let Some(row) = self.input.next()? {
-            if is_true(&self.pred.eval(&row)?) {
+            if self.pred.holds(&row)? {
                 return Ok(Some(row));
             }
         }
         Ok(None)
+    }
+
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        while self.input.next_into(row)? {
+            if self.pred.holds(row)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
 struct Project {
     input: Box<dyn Operator>,
     exprs: Vec<Expr>,
+    /// For each of `exprs` that is a column no other one reads, that
+    /// column: its value is moved, not copied.
+    moved: Vec<Option<usize>>,
+    /// The input row.
+    row: Row,
+}
+
+impl Project {
+    fn new(input: Box<dyn Operator>, exprs: Vec<Expr>, width: usize) -> Self {
+        let mut reads = vec![0u32; width];
+        for e in &exprs {
+            e.walk(&mut |e| {
+                if let Expr::Column(i) = e
+                    && let Some(n) = reads.get_mut(*i)
+                {
+                    *n += 1;
+                }
+            });
+        }
+        let moved = exprs
+            .iter()
+            .map(|e| match e {
+                Expr::Column(i) if reads.get(*i) == Some(&1) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        Self {
+            input,
+            exprs,
+            moved,
+            row: Row::new(),
+        }
+    }
 }
 
 impl Operator for Project {
     fn next(&mut self) -> Result<Option<Row>> {
-        match self.input.next()? {
-            Some(row) => Ok(Some(eval_all(&self.exprs, &row)?)),
-            None => Ok(None),
+        let mut out = Row::with_capacity(self.exprs.len());
+        Ok(self.next_into(&mut out)?.then_some(out))
+    }
+
+    fn next_into(&mut self, out: &mut Row) -> Result<bool> {
+        if !self.input.next_into(&mut self.row)? {
+            return Ok(false);
         }
+        out.clear();
+        for (e, moved) in self.exprs.iter().zip(&self.moved) {
+            out.push(match moved.and_then(|i| self.row.get_mut(i)) {
+                Some(v) => std::mem::replace(v, Value::Null),
+                None => e.eval(&self.row)?,
+            });
+        }
+        Ok(true)
     }
 }
 
@@ -886,7 +1069,8 @@ impl Aggregate {
             groups.push(new_group(Vec::new(), &self.aggs));
             index.insert(Vec::new(), 0);
         }
-        while let Some(row) = input.next()? {
+        let mut row = Row::new();
+        while input.next_into(&mut row)? {
             let keys = eval_all(&self.group_by, &row)?;
             let mut k = Vec::new();
             group_key(&keys, &mut k);
@@ -985,12 +1169,13 @@ fn top_rows(input: &mut dyn Operator, keys: &[SortKey], n: usize) -> Result<Vec<
         kept.sort_by(|(a, _), (b, _)| compare_keys(a, b, keys));
         kept.truncate(n);
     };
-    while let Some(row) = input.next()? {
+    let mut row = Row::new();
+    while input.next_into(&mut row)? {
         let key = sort_key(&row, keys)?;
         if cut && compare_keys(&key, &kept[n - 1].0, keys) != Ordering::Less {
             continue;
         }
-        kept.push((key, row));
+        kept.push((key, std::mem::take(&mut row)));
         if kept.len() >= most {
             shrink(&mut kept);
             cut = true;
@@ -1051,8 +1236,9 @@ impl Operator for Limit {
         if self.remaining == Some(0) {
             return Ok(None);
         }
+        let mut skipped = Row::new();
         while self.skip > 0 {
-            if self.input.next()?.is_none() {
+            if !self.input.next_into(&mut skipped)? {
                 return Ok(None);
             }
             self.skip -= 1;
@@ -1333,6 +1519,13 @@ impl Operator for Timed {
         self.stats.borrow_mut().record(start.elapsed(), r.is_some());
         Ok(r)
     }
+
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        let start = Instant::now();
+        let r = self.input.next_into(row)?;
+        self.stats.borrow_mut().record(start.elapsed(), r);
+        Ok(r)
+    }
 }
 
 /// Builds the operator tree for `plan`.
@@ -1344,34 +1537,51 @@ pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
 fn build_with(
     plan: &Plan,
     env: &Arc<ExecEnv>,
+    ins: Option<&mut Instrument>,
+) -> Result<Box<dyn Operator>> {
+    build_for(plan, env, ins, Need::all(plan.width()))
+}
+
+/// Builds the operator tree for `plan` when only the columns `need` of its
+/// rows are read.
+fn build_for(
+    plan: &Plan,
+    env: &Arc<ExecEnv>,
     mut ins: Option<&mut Instrument>,
+    need: Need,
 ) -> Result<Box<dyn Operator>> {
     let start = Instant::now();
     let op: Box<dyn Operator> = match plan {
-        Plan::Scan { .. } | Plan::IndexScan { .. } => match table_scan(plan, env)? {
-            TableScan::Seq(s) => Box::new(s),
+        Plan::Scan { .. } | Plan::IndexScan { .. } => match open_scan(plan, env, need)? {
+            TableScan::Seq(s) => s,
             TableScan::Index(s) => s,
         },
         Plan::Values { rows, .. } => Box::new(Values {
             rows: rows.clone().into_iter(),
         }),
         Plan::Filter { input, pred } => Box::new(Filter {
-            input: build_with(input, env, ins.as_deref_mut())?,
+            input: build_for(input, env, ins.as_deref_mut(), need.and([pred]))?,
             pred: pred.clone(),
         }),
-        Plan::Project { input, exprs } => Box::new(Project {
-            input: build_with(input, env, ins.as_deref_mut())?,
-            exprs: exprs.clone(),
-        }),
+        Plan::Project { input, exprs } => {
+            let width = input.width();
+            let need = Need::of(width, exprs);
+            Box::new(Project::new(
+                build_for(input, env, ins.as_deref_mut(), need)?,
+                exprs.clone(),
+                width,
+            ))
+        }
         Plan::NestedLoop {
             left,
             right,
             kind,
             on,
         } => {
-            let mut r = build_with(right, env, ins.as_deref_mut())?;
+            let (lneed, rneed) = need.and(on).split(left.width());
+            let mut r = build_for(right, env, ins.as_deref_mut(), rneed)?;
             Box::new(NestedLoop {
-                left: build_with(left, env, ins.as_deref_mut())?,
+                left: build_for(left, env, ins.as_deref_mut(), lneed)?,
                 right: Inner::new(collect(r.as_mut())?, *kind, left.width()),
                 right_width: right.width(),
                 kind: *kind,
@@ -1389,40 +1599,59 @@ fn build_with(
             left_keys,
             right_keys,
             residual,
-        } => Box::new(HashJoin::new(
-            build_with(left, env, ins.as_deref_mut())?,
-            build_with(right, env, ins.as_deref_mut())?,
-            (left.width(), right.width()),
-            *kind,
-            left_keys.clone(),
-            right_keys,
-            residual.clone(),
-        )?),
+        } => {
+            let (lneed, rneed) = need.and(residual).split(left.width());
+            Box::new(HashJoin::new(
+                build_for(left, env, ins.as_deref_mut(), lneed.and(left_keys))?,
+                build_for(right, env, ins.as_deref_mut(), rneed.and(right_keys))?,
+                (left.width(), right.width()),
+                *kind,
+                left_keys.clone(),
+                right_keys,
+                residual.clone(),
+            )?)
+        }
         Plan::Aggregate {
             input,
             group_by,
             aggs,
-        } => Box::new(Aggregate {
-            input: Some(build_with(input, env, ins.as_deref_mut())?),
-            group_by: group_by.clone(),
-            aggs: aggs.clone(),
-            out: Vec::new().into_iter(),
-        }),
+        } => {
+            let need = Need::of(input.width(), group_by).and(aggs.iter().flat_map(AggCall::exprs));
+            Box::new(Aggregate {
+                input: Some(build_for(input, env, ins.as_deref_mut(), need)?),
+                group_by: group_by.clone(),
+                aggs: aggs.clone(),
+                out: Vec::new().into_iter(),
+            })
+        }
         Plan::Window {
             input,
             partition,
             order,
             calls,
-        } => Box::new(Window::new(
-            build_with(input, env, ins.as_deref_mut())?,
-            partition.clone(),
-            order.clone(),
-            calls.clone(),
-            env.clone(),
-        )),
+        } => {
+            let need = need.split(input.width()).0.and(
+                partition
+                    .iter()
+                    .chain(order.iter().map(|k| &k.expr))
+                    .chain(calls.iter().flat_map(WindowCall::exprs)),
+            );
+            Box::new(Window::new(
+                build_for(input, env, ins.as_deref_mut(), need)?,
+                partition.clone(),
+                order.clone(),
+                calls.clone(),
+                env.clone(),
+            ))
+        }
         Plan::Sort { input, keys, top } => Box::new(Sort {
             top: *top,
-            input: Some(build_with(input, env, ins.as_deref_mut())?),
+            input: Some(build_for(
+                input,
+                env,
+                ins.as_deref_mut(),
+                need.and(keys.iter().map(|k| &k.expr)),
+            )?),
             keys: keys.clone(),
             out: Vec::new().into_iter(),
         }),
@@ -1435,7 +1664,7 @@ fn build_with(
             limit,
             offset,
         } => Box::new(Limit {
-            input: build_with(input, env, ins.as_deref_mut())?,
+            input: build_for(input, env, ins.as_deref_mut(), need)?,
             remaining: *limit,
             skip: *offset,
         }),
@@ -1447,7 +1676,7 @@ fn build_with(
         Plan::Append { inputs } => Box::new(Append {
             inputs: inputs
                 .iter()
-                .map(|i| build_with(i, env, ins.as_deref_mut()))
+                .map(|i| build_for(i, env, ins.as_deref_mut(), need.clone()))
                 .collect::<Result<Vec<_>>>()?
                 .into_iter(),
             current: None,

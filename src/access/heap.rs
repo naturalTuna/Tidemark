@@ -129,6 +129,44 @@ pub enum HeapError {
 /// Result alias for this module.
 pub type Result<T> = std::result::Result<T, HeapError>;
 
+/// Copies of tuples, one behind the other in memory that is used again for
+/// the next lot: a scan allocates nothing per row.
+#[derive(Debug, Default)]
+pub struct PageRows {
+    data: Vec<u8>,
+    /// Each tuple's TID and its end in `data`.
+    rows: Vec<(Tid, usize)>,
+}
+
+impl PageRows {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn get(&self, i: usize) -> Option<(Tid, &[u8])> {
+        let &(tid, end) = self.rows.get(i)?;
+        let start = match i {
+            0 => 0,
+            _ => self.rows[i - 1].1,
+        };
+        Some((tid, &self.data[start..end]))
+    }
+
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.rows.clear();
+    }
+
+    fn push(&mut self, tid: Tid, tuple: &[u8]) {
+        self.data.extend_from_slice(tuple);
+        self.rows.push((tid, self.data.len()));
+    }
+}
+
 /// A heap relation.
 #[derive(Debug)]
 pub struct HeapFile {
@@ -1066,10 +1104,7 @@ impl HeapFile {
         })
     }
 
-    /// Visible tuples of one page. Suggested hint bits are applied if the
-    /// exclusive lock is free, to tuples whose xmin/xmax are unchanged.
-    /// The tuples of block `blk` visible to `snap` (one page of a
-    /// sequential scan), setting hint bits opportunistically.
+    /// The tuples of block `blk` visible to `snap`, copied out.
     pub fn read_page_mvcc(
         &self,
         blk: BlockNumber,
@@ -1077,13 +1112,32 @@ impl HeapFile {
         me: &Me,
         tm: &dyn TransactionManager,
     ) -> Result<Vec<(Tid, Vec<u8>)>> {
+        let mut rows = PageRows::default();
+        self.read_page_into(blk, snap, me, tm, &mut rows)?;
+        Ok((0..rows.len())
+            .filter_map(|i| rows.get(i).map(|(tid, t)| (tid, t.to_vec())))
+            .collect())
+    }
+
+    /// Puts the tuples of block `blk` visible to `snap` in `out`, in place
+    /// of what it held (one page of a sequential scan). Suggested hint bits
+    /// are applied if the exclusive lock is free, to tuples whose xmin/xmax
+    /// are unchanged.
+    pub fn read_page_into(
+        &self,
+        blk: BlockNumber,
+        snap: &Snapshot,
+        me: &Me,
+        tm: &dyn TransactionManager,
+        out: &mut PageRows,
+    ) -> Result<()> {
+        out.clear();
         let pin = self.pool.fetch(self.tag(blk))?;
-        let mut out = Vec::new();
         let mut hints: Vec<(SlotId, Xid, Xid, u16)> = Vec::new();
         {
             let page = pin.read();
             if is_new_page(&page) {
-                return Ok(out);
+                return Ok(());
             }
             let p = SlottedPage::open(&page[..])?;
             for s in 0..p.slot_count() {
@@ -1095,7 +1149,7 @@ impl HeapFile {
                     hints.push((slot, h.xmin, h.xmax, v.hints));
                 }
                 if v.visible {
-                    out.push((Tid { blk, slot }, t.to_vec()));
+                    out.push(Tid { blk, slot }, t);
                 }
             }
         }
@@ -1117,7 +1171,7 @@ impl HeapFile {
                 page.mark_dirty_hint();
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Sets hint bits on the tuple at `tid` if the page's exclusive lock is

@@ -291,6 +291,31 @@ impl DataType {
         Ok(())
     }
 
+    /// The number of bytes the non-null value at the start of `buf` takes,
+    /// without decoding it.
+    pub fn skip(&self, buf: &[u8]) -> Result<usize> {
+        match self.fixed_len() {
+            Some(n) if n <= buf.len() => Ok(n),
+            Some(_) => Err(TypeError::Truncated),
+            None => Ok(varlena::decode(buf)?.1),
+        }
+    }
+
+    /// As [`DataType::decode`], into `out`, whose memory a text reuses.
+    /// Returns the number of bytes consumed.
+    pub fn decode_into(&self, buf: &[u8], out: &mut Value) -> Result<usize> {
+        if let (DataType::Text | DataType::Varchar(_), Value::Text(s)) = (self, &mut *out) {
+            let (data, used) = varlena::decode(buf)?;
+            let text = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
+            s.clear();
+            s.push_str(text);
+            return Ok(used);
+        }
+        let (v, used) = self.decode(buf)?;
+        *out = v;
+        Ok(used)
+    }
+
     /// Decodes one non-null value at the start of `buf`.
     /// Returns the value and the number of bytes consumed.
     pub fn decode(&self, buf: &[u8]) -> Result<(Value, usize)> {
@@ -489,9 +514,13 @@ mod tests {
                 prop_assert_eq!(out.len() - before, t.encoded_len(v));
             }
             let mut pos = 0;
+            let mut reused = Value::Text("before".into());
             for (t, v) in &vals {
                 let (got, used) = t.decode(&out[pos..]).unwrap();
                 prop_assert!(same(&got, v), "{:?} != {:?}", got, v);
+                prop_assert_eq!(t.skip(&out[pos..]).unwrap(), used);
+                prop_assert_eq!(t.decode_into(&out[pos..], &mut reused).unwrap(), used);
+                prop_assert!(same(&reused, v), "{:?} != {:?}", reused, v);
                 pos += used;
             }
             prop_assert_eq!(pos, out.len());
@@ -505,6 +534,7 @@ mod tests {
             let r = t.decode(&out[..cut]);
             if cut < out.len() {
                 prop_assert!(r.is_err());
+                prop_assert!(t.skip(&out[..cut]).is_err());
             }
         }
     }

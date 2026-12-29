@@ -4,6 +4,7 @@
 //! The binder resolves names and types; an [`Expr`] refers to input columns
 //! by position and its operands already have matching types.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -413,19 +414,80 @@ pub(super) fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     })
 }
 
-/// LIKE matching with `%`, `_`, and backslash escapes (on chars).
-fn like(s: &[char], p: &[char]) -> bool {
-    let Some((&c, rest)) = p.split_first() else {
-        return s.is_empty();
-    };
-    match c {
-        '%' => (0..=s.len()).any(|i| like(&s[i..], rest)),
-        '_' => !s.is_empty() && like(&s[1..], rest),
-        '\\' => match rest.split_first() {
-            Some((&e, rest2)) => s.first() == Some(&e) && like(&s[1..], rest2),
-            None => s.first() == Some(&'\\') && s.len() == 1,
-        },
-        _ => s.first() == Some(&c) && like(&s[1..], rest),
+/// LIKE matching with `%`, `_` (one character), and backslash escapes.
+///
+/// Works on the bytes: a character is only stepped over for `_`, and UTF-8
+/// characters never match in the middle of another. After a mismatch only
+/// the last `%` is tried one place further on, since what an earlier one
+/// could take, the last can as well; so the time is at most the product of
+/// the lengths.
+fn like(s: &str, p: &str) -> bool {
+    let (s, p) = (s.as_bytes(), p.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    // Where to go on after a mismatch: past the last `%`, and the place in
+    // `s` that it takes everything before.
+    let mut retry: Option<(usize, usize)> = None;
+    loop {
+        let matched = match p.get(j) {
+            Some(b'%') => {
+                j += 1;
+                if j == p.len() {
+                    return true;
+                }
+                retry = Some((j, i));
+                continue;
+            }
+            None if i == s.len() => return true,
+            None => false,
+            Some(b'_') if i < s.len() => {
+                i += char_len(s[i]);
+                j += 1;
+                true
+            }
+            // A backslash at the end stands for itself.
+            Some(b'\\') if j + 1 < p.len() && s.get(i) == Some(&p[j + 1]) => {
+                i += 1;
+                j += 2;
+                true
+            }
+            Some(b'\\') if j + 1 < p.len() => false,
+            Some(c) if s.get(i) == Some(c) => {
+                i += 1;
+                j += 1;
+                true
+            }
+            Some(_) => false,
+        };
+        if matched {
+            continue;
+        }
+        let Some((after, from)) = retry else {
+            return false;
+        };
+        let mut from = match s.get(from) {
+            Some(&b) => from + char_len(b),
+            None => return false,
+        };
+        // Straight to the next place where the text after the `%` can start.
+        let first = p[after];
+        if !matches!(first, b'%' | b'_' | b'\\') {
+            match s[from..].iter().position(|&b| b == first) {
+                Some(n) => from += n,
+                None => return false,
+            }
+        }
+        retry = Some((after, from));
+        (i, j) = (from, after);
+    }
+}
+
+/// The length of the UTF-8 character that starts with byte `b`.
+fn char_len(b: u8) -> usize {
+    match b {
+        0..=0x7f => 1,
+        0x80..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
     }
 }
 
@@ -622,13 +684,122 @@ fn numeric_to_float8(n: &Numeric) -> Result<f64> {
 }
 
 /// Truth value of a predicate result: only TRUE passes.
-pub fn is_true(v: &Value) -> bool {
-    matches!(v, Value::Bool(true))
+fn bool_value(b: Option<bool>) -> Value {
+    b.map_or(Value::Null, Value::Bool)
 }
 
 impl Expr {
     pub fn col(i: usize) -> Self {
         Expr::Column(i)
+    }
+
+    /// The value over `row`, borrowed where it is there already: comparing
+    /// a text column with a constant copies neither.
+    pub fn eval_ref<'a>(&'a self, row: &'a [Value]) -> Result<Cow<'a, Value>> {
+        match self {
+            Expr::Const(v) => Ok(Cow::Borrowed(v)),
+            Expr::Column(i) => row
+                .get(*i)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| SqlError::internal("column index out of range")),
+            // A cast that changes nothing (a VARCHAR column used as text).
+            Expr::Cast {
+                arg,
+                to: to @ (DataType::Text | DataType::Varchar(None)),
+                mode,
+            } => match arg.eval_ref(row)? {
+                v if matches!(*v, Value::Text(_)) => Ok(v),
+                v => cast(v.into_owned(), *to, *mode).map(Cow::Owned),
+            },
+            e => e.eval(row).map(Cow::Owned),
+        }
+    }
+
+    /// Whether the condition holds over `row` (it is not false or NULL).
+    pub fn holds(&self, row: &[Value]) -> Result<bool> {
+        Ok(self.truth(row)? == Some(true))
+    }
+
+    /// The truth value over `row` of a boolean expression, `None` for NULL:
+    /// how conditions are evaluated, without a `Value` for each step.
+    pub fn truth(&self, row: &[Value]) -> Result<Option<bool>> {
+        Ok(match self {
+            Expr::Binary { op, l, r } if op.is_comparison() => {
+                let a = l.eval_ref(row)?;
+                let b = r.eval_ref(row)?;
+                if a.is_null() || b.is_null() {
+                    return Ok(None);
+                }
+                let o = compare(&a, &b)
+                    .ok_or_else(|| SqlError::internal("comparison of mismatched types"))?;
+                Some(match op {
+                    BinOp::Eq => o == Ordering::Equal,
+                    BinOp::NotEq => o != Ordering::Equal,
+                    BinOp::Lt => o == Ordering::Less,
+                    BinOp::LtEq => o != Ordering::Greater,
+                    BinOp::Gt => o == Ordering::Greater,
+                    _ => o != Ordering::Less,
+                })
+            }
+            Expr::And(l, r) => match l.truth(row)? {
+                Some(false) => Some(false),
+                lv => match (lv, r.truth(row)?) {
+                    (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                },
+            },
+            Expr::Or(l, r) => match l.truth(row)? {
+                Some(true) => Some(true),
+                lv => match (lv, r.truth(row)?) {
+                    (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
+            },
+            Expr::Not(a) => a.truth(row)?.map(|b| !b),
+            Expr::IsNull { arg, negated } => Some(arg.eval_ref(row)?.is_null() != *negated),
+            Expr::Like {
+                arg,
+                pattern,
+                negated,
+                case_insensitive,
+            } => {
+                let (s, p) = (arg.eval_ref(row)?, pattern.eval_ref(row)?);
+                match (&*s, &*p) {
+                    // The padding of a CHAR value counts here.
+                    (Value::Text(s) | Value::Bpchar(s), Value::Text(p)) => {
+                        let found = if *case_insensitive {
+                            like(&s.to_ascii_lowercase(), &p.to_ascii_lowercase())
+                        } else {
+                            like(s, p)
+                        };
+                        Some(found != *negated)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::InList { arg, list, negated } => {
+                let a = arg.eval_ref(row)?;
+                if a.is_null() {
+                    return Ok(None);
+                }
+                let mut saw_null = false;
+                for e in list {
+                    let v = e.eval_ref(row)?;
+                    if v.is_null() {
+                        saw_null = true;
+                    } else if compare(&a, &v) == Some(Ordering::Equal) {
+                        return Ok(Some(!negated));
+                    }
+                }
+                if saw_null { None } else { Some(*negated) }
+            }
+            e => match &*e.eval_ref(row)? {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            },
+        })
     }
 
     pub fn eval(&self, row: &[Value]) -> Result<Value> {
@@ -663,109 +834,47 @@ impl Expr {
                 Value::Numeric(n) => Value::Numeric(n.neg()),
                 _ => return Err(SqlError::internal("negation of a non-number")),
             },
+            Expr::Binary { op, .. } if op.is_comparison() => bool_value(self.truth(row)?),
+            Expr::Binary {
+                op: BinOp::Concat,
+                l,
+                r,
+            } => match (l.eval(row)?, r.eval(row)?) {
+                (Value::Null, _) | (_, Value::Null) => Value::Null,
+                (Value::Text(mut x), Value::Text(y)) => {
+                    x.push_str(&y);
+                    Value::Text(x)
+                }
+                (Value::Bytea(mut x), Value::Bytea(y)) => {
+                    x.extend_from_slice(&y);
+                    Value::Bytea(x)
+                }
+                _ => return Err(SqlError::internal("|| on non-text")),
+            },
             Expr::Binary { op, l, r } => {
-                let a = l.eval(row)?;
-                let b = r.eval(row)?;
+                let a = l.eval_ref(row)?;
+                let b = r.eval_ref(row)?;
                 if a.is_null() || b.is_null() {
                     return Ok(Value::Null);
                 }
-                match op {
-                    BinOp::Concat => match (a, b) {
-                        (Value::Text(mut x), Value::Text(y)) => {
-                            x.push_str(&y);
-                            Value::Text(x)
-                        }
-                        (Value::Bytea(mut x), Value::Bytea(y)) => {
-                            x.extend_from_slice(&y);
-                            Value::Bytea(x)
-                        }
-                        _ => return Err(SqlError::internal("|| on non-text")),
-                    },
-                    op if op.is_comparison() => {
-                        let o = compare(&a, &b)
-                            .ok_or_else(|| SqlError::internal("comparison of mismatched types"))?;
-                        Value::Bool(match op {
-                            BinOp::Eq => o == Ordering::Equal,
-                            BinOp::NotEq => o != Ordering::Equal,
-                            BinOp::Lt => o == Ordering::Less,
-                            BinOp::LtEq => o != Ordering::Greater,
-                            BinOp::Gt => o == Ordering::Greater,
-                            _ => o != Ordering::Less,
-                        })
-                    }
-                    op => arith(*op, &a, &b)?,
-                }
+                arith(*op, &a, &b)?
             }
-            Expr::And(l, r) => match l.eval(row)? {
-                Value::Bool(false) => Value::Bool(false),
-                lv => match (lv, r.eval(row)?) {
-                    (_, Value::Bool(false)) => Value::Bool(false),
-                    (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
-                    _ => Value::Null,
-                },
-            },
-            Expr::Or(l, r) => match l.eval(row)? {
-                Value::Bool(true) => Value::Bool(true),
-                lv => match (lv, r.eval(row)?) {
-                    (_, Value::Bool(true)) => Value::Bool(true),
-                    (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-                    _ => Value::Null,
-                },
-            },
-            Expr::Not(a) => match a.eval(row)? {
-                Value::Bool(b) => Value::Bool(!b),
-                _ => Value::Null,
-            },
-            Expr::IsNull { arg, negated } => Value::Bool(arg.eval(row)?.is_null() != *negated),
+            Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not(_)
+            | Expr::IsNull { .. }
+            | Expr::Like { .. }
+            | Expr::InList { .. } => bool_value(self.truth(row)?),
             Expr::Cast { arg, to, mode } => cast(arg.eval(row)?, *to, *mode)?,
             Expr::Case { whens, otherwise } => {
                 for (cond, val) in whens {
-                    if is_true(&cond.eval(row)?) {
+                    if cond.holds(row)? {
                         return val.eval(row);
                     }
                 }
                 match otherwise {
                     Some(e) => e.eval(row)?,
                     None => Value::Null,
-                }
-            }
-            Expr::Like {
-                arg,
-                pattern,
-                negated,
-                case_insensitive,
-            } => match (arg.eval(row)?, pattern.eval(row)?) {
-                // The padding of a CHAR value counts here.
-                (Value::Text(s) | Value::Bpchar(s), Value::Text(p)) => {
-                    let (s, p) = if *case_insensitive {
-                        (s.to_ascii_lowercase(), p.to_ascii_lowercase())
-                    } else {
-                        (s, p)
-                    };
-                    let s: Vec<char> = s.chars().collect();
-                    let p: Vec<char> = p.chars().collect();
-                    Value::Bool(like(&s, &p) != *negated)
-                }
-                _ => Value::Null,
-            },
-            Expr::InList { arg, list, negated } => {
-                let a = arg.eval(row)?;
-                if a.is_null() {
-                    return Ok(Value::Null);
-                }
-                let mut saw_null = false;
-                for e in list {
-                    let v = e.eval(row)?;
-                    if v.is_null() {
-                        saw_null = true;
-                    } else if compare(&a, &v) == Some(Ordering::Equal) {
-                        return Ok(Value::Bool(!negated));
-                    }
-                }
-                if saw_null {
-                    Value::Null
-                } else {
-                    Value::Bool(*negated)
                 }
             }
             Expr::Coalesce(args) => {
@@ -1236,11 +1345,7 @@ mod tests {
 
     #[test]
     fn like_patterns() {
-        let l = |s: &str, p: &str| {
-            let s: Vec<char> = s.chars().collect();
-            let p: Vec<char> = p.chars().collect();
-            like(&s, &p)
-        };
+        let l = like;
         assert!(l("hello", "h%o"));
         assert!(l("hello", "_ello"));
         assert!(!l("hello", "_llo"));
@@ -1248,5 +1353,59 @@ mod tests {
         assert!(l("a%b", "a\\%b"));
         assert!(!l("axb", "a\\%b"));
         assert!(l("한글", "_글"));
+        assert!(!l("한글", "__글"));
+        assert!(l("a\\", "a\\"));
+        assert!(!l("ab", "a\\"));
+        // Would take forever trying every place for every `%`.
+        assert!(!l(&"a".repeat(5000), &format!("{}b", "%a".repeat(30))));
+    }
+
+    /// The definition of LIKE, character by character.
+    fn like_by_definition(s: &[char], p: &[char]) -> bool {
+        let Some((&c, rest)) = p.split_first() else {
+            return s.is_empty();
+        };
+        match c {
+            '%' => (0..=s.len()).any(|i| like_by_definition(&s[i..], rest)),
+            '_' => !s.is_empty() && like_by_definition(&s[1..], rest),
+            '\\' => match rest.split_first() {
+                Some((&e, rest2)) => s.first() == Some(&e) && like_by_definition(&s[1..], rest2),
+                None => s == ['\\'],
+            },
+            _ => s.first() == Some(&c) && like_by_definition(&s[1..], rest),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+        #[test]
+        fn like_follows_its_definition(s in "[ab한\u{e9}😀\\\\%_]{0,8}", p in "[ab한\u{e9}😀\\\\%_%]{0,7}") {
+            let sc: Vec<char> = s.chars().collect();
+            let pc: Vec<char> = p.chars().collect();
+            proptest::prop_assert_eq!(like(&s, &p), like_by_definition(&sc, &pc), "{:?} LIKE {:?}", s, p);
+        }
+    }
+
+    #[test]
+    fn borrowed_and_owned_evaluation_agree() {
+        let row = [Value::Text("x".into()), Value::Null, Value::Int4(3)];
+        let text = Expr::Cast {
+            arg: Box::new(Expr::Column(0)),
+            to: DataType::Text,
+            mode: CastMode::Explicit,
+        };
+        assert!(matches!(
+            text.eval_ref(&row),
+            Ok(Cow::Borrowed(Value::Text(_)))
+        ));
+        assert_eq!(text.eval(&row).unwrap(), Value::Text("x".into()));
+        for e in [
+            Expr::Column(1),
+            Expr::Column(2),
+            Expr::Neg(Box::new(Expr::Column(2))),
+        ] {
+            assert_eq!(*e.eval_ref(&row).unwrap(), e.eval(&row).unwrap());
+        }
+        assert!(Expr::Column(3).eval_ref(&row).is_err());
     }
 }

@@ -32,7 +32,7 @@ use super::datum::{format_value, parse_value};
 use super::error::{Result, SqlError, code};
 use super::exec::{self, ExecEnv};
 use super::explain;
-use super::expr::{Expr, is_true};
+use super::expr::Expr;
 use super::params::{self, CachedPlan, ParamType, PlanCache};
 use super::plan::{OutCol, Plan};
 use super::planner;
@@ -3000,7 +3000,7 @@ impl Session {
             let old = deform_tuple(&tw.table.desc(), &tuple)?;
             let both: exec::Row = old.iter().chain(row).cloned().collect();
             if let Some(f) = &u.filter
-                && !is_true(&f.eval(&both)?)
+                && !f.holds(&both)?
             {
                 return Ok(None);
             }
@@ -3152,7 +3152,7 @@ impl Session {
                         };
                         let r = deform_tuple(&desc, &t)?;
                         let passes = match &filter {
-                            Some(f) => is_true(&f.eval(&r)?),
+                            Some(f) => f.holds(&r)?,
                             None => true,
                         };
                         if !passes {

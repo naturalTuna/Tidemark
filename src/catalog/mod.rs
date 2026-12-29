@@ -161,6 +161,16 @@ pub struct Column {
     pub not_null: bool,
     /// DEFAULT expression as SQL text.
     pub default: Option<String>,
+    /// GENERATED ... AS IDENTITY; `default` takes the next value then.
+    pub identity: Option<Identity>,
+}
+
+/// When an identity column takes a value given to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// Only with OVERRIDING SYSTEM VALUE.
+    Always,
+    ByDefault,
 }
 
 impl Column {
@@ -171,6 +181,7 @@ impl Column {
             ty,
             not_null: false,
             default: None,
+            identity: None,
         }
     }
 }
@@ -465,6 +476,14 @@ fn attribute_row(relid: u32, attnum: usize, c: &Column) -> Vec<Value> {
         Value::Int4(typmod),
         Value::Bool(c.not_null),
         c.default.clone().map_or(Value::Null, Value::Text),
+        Value::Text(
+            match c.identity {
+                None => "",
+                Some(Identity::Always) => "a",
+                Some(Identity::ByDefault) => "d",
+            }
+            .to_owned(),
+        ),
     ]
 }
 
@@ -1165,6 +1184,9 @@ impl Catalog {
                 what: format!("table {name}"),
             });
         }
+        for s in self.owned_sequences(txn, info.oid)? {
+            self.drop_owned_sequence(txn, &s)?;
+        }
         for idx in self.indexes_of(txn, info.oid)? {
             self.drop_index_rows(txn, idx.oid)?;
             txn.drop_on_commit(idx.rel);
@@ -1778,6 +1800,12 @@ impl Catalog {
                     ty: oid_to_type(int(&a, 3)? as i32, int(&a, 4)? as i32)?,
                     not_null: boolean(&a, 5)?,
                     default: opt_text(&a, 6)?,
+                    identity: match text(&a, 7)?.as_str() {
+                        "" => None,
+                        "a" => Some(Identity::Always),
+                        "d" => Some(Identity::ByDefault),
+                        _ => return Err(CatalogError::Corrupt("unknown attidentity")),
+                    },
                 });
             }
         }

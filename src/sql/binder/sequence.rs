@@ -128,7 +128,7 @@ impl Binder<'_> {
             SeqFunc::Setval => [Privileges::UPDATE; 2],
             SeqFunc::Currval | SeqFunc::Lastval => [Privileges::USAGE, Privileges::SELECT],
         };
-        let mut allowed = self.env.is_none();
+        let mut allowed = self.trusted;
         for p in any {
             allowed = allowed || self.may(&r, p)?;
         }

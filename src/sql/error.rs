@@ -92,6 +92,7 @@ pub mod code {
     pub const UNDEFINED_FILE: &str = "58P01";
     pub const INVALID_NAME: &str = "42602";
     pub const SEQUENCE_GENERATOR_LIMIT_EXCEEDED: &str = "2200H";
+    pub const GENERATED_ALWAYS: &str = "428C9";
     pub const INVALID_GRANT_OPERATION: &str = "0LP01";
     pub const DUPLICATE_FILE: &str = "58P02";
     pub const READ_ONLY_SQL_TRANSACTION: &str = "25006";

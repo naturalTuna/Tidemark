@@ -7,13 +7,17 @@ use sqlparser::ast;
 
 use super::access;
 use super::binder::{
-    Binder, ConstraintDef, column_def, ident, object_name, parse_expr, table_constraint,
+    Binder, ConstraintDef, column_def, ident, object_name, parse_expr, sequence_type,
+    table_constraint,
 };
 use super::error::{Result, SqlError, code};
 use super::expr::Expr;
-use super::ri;
 use super::session::{QueryResult, Session, check_not_view};
-use crate::catalog::{Catalog, CatalogError, Column, ConstraintInfo, ConstraintKind, RelationInfo};
+use super::{ri, sequence};
+use crate::catalog::{
+    Catalog, CatalogError, Column, ConstraintInfo, ConstraintKind, Identity, RelationInfo,
+    SequenceDef,
+};
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
 use crate::txn::Transaction;
@@ -36,8 +40,15 @@ pub enum AlterOp {
     DropNotNull(String),
     AddColumn {
         column: Column,
+        /// Of a SERIAL or IDENTITY column.
+        sequence: Option<SequenceDef>,
         constraints: Vec<ConstraintDef>,
         if_not_exists: bool,
+    },
+    AddIdentity {
+        column: String,
+        identity: Identity,
+        options: Vec<ast::SequenceOptions>,
     },
     AddConstraint(ConstraintDef),
     DropConstraint {
@@ -108,6 +119,17 @@ fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
                 C::DropDefault => AlterOp::DropDefault(column),
                 C::SetNotNull => AlterOp::SetNotNull(column),
                 C::DropNotNull => AlterOp::DropNotNull(column),
+                C::AddGenerated {
+                    generated_as: Some(g),
+                    sequence_options,
+                } => AlterOp::AddIdentity {
+                    column,
+                    identity: match g {
+                        ast::GeneratedAs::Always => Identity::Always,
+                        _ => Identity::ByDefault,
+                    },
+                    options: sequence_options.clone().unwrap_or_default(),
+                },
                 _ => return Err(SqlError::unsupported(format!("ALTER TABLE {op}"))),
             }
         }
@@ -131,9 +153,10 @@ fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
             ..
         } => {
             let mut constraints = Vec::new();
-            let column = column_def(def, table, &mut constraints)?;
+            let (column, sequence) = column_def(def, table, &mut constraints)?;
             AlterOp::AddColumn {
                 column,
+                sequence,
                 constraints,
                 if_not_exists: *if_not_exists,
             }
@@ -226,6 +249,7 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
     match op {
         AlterOp::AddColumn {
             column,
+            sequence,
             constraints,
             if_not_exists,
         } => {
@@ -237,8 +261,51 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
                 notices.push(format!("NOTICE: {}, skipping", e.message));
                 return Ok(notices);
             }
-            add_column(cat, txn, t, column)?;
+            let mut column = column.clone();
+            let made = match sequence {
+                Some(d) => Some(sequence::for_column(
+                    cat,
+                    txn,
+                    &t.name,
+                    &mut column,
+                    d,
+                    t.owner,
+                )?),
+                None => None,
+            };
+            add_column(cat, txn, t, &column)?;
+            if let Some(s) = made {
+                cat.own_sequence(txn, &s, t.oid, t.columns.len() as u16 + 1)?;
+            }
             add_constraints(s, txn, t.oid, constraints)?;
+        }
+        AlterOp::AddIdentity {
+            column: name,
+            identity,
+            options,
+        } => {
+            let i = column(t, name)?;
+            let mut c = t.columns[i].clone();
+            let wrong = |what: &str| {
+                Err(SqlError::new(
+                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{name}\" of relation \"{}\" {what}", t.name),
+                ))
+            };
+            if !c.not_null {
+                return wrong("must be declared NOT NULL before identity can be added");
+            }
+            if c.identity.is_some() {
+                return wrong("is already an identity column");
+            }
+            if c.default.is_some() {
+                return wrong("already has a default value");
+            }
+            let def = sequence::definition(options, sequence_type(c.ty)?)?;
+            let s = sequence::for_column(cat, txn, &t.name, &mut c, &def, t.owner)?;
+            c.identity = Some(*identity);
+            cat.change_column(txn, t, i, &c)?;
+            cat.own_sequence(txn, &s, t.oid, i as u16 + 1)?;
         }
         AlterOp::AddConstraint(def) => {
             add_constraints(s, txn, t.oid, std::slice::from_ref(def))?;
@@ -315,6 +382,7 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
         AlterOp::SetDefault { column: name, expr } => {
             let i = column(t, name)?;
             let mut c = t.columns[i].clone();
+            not_identity(t, &c)?;
             Binder::new(cat, txn).bind_default(&c, expr)?;
             c.default = Some(expr.to_string());
             cat.change_column(txn, t, i, &c)?;
@@ -322,6 +390,7 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
         AlterOp::DropDefault(name) => {
             let i = column(t, name)?;
             let mut c = t.columns[i].clone();
+            not_identity(t, &c)?;
             c.default = None;
             cat.change_column(txn, t, i, &c)?;
         }
@@ -332,6 +401,7 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
             if !c.not_null {
                 return Ok(notices);
             }
+            not_identity(t, &c)?;
             if cat
                 .constraints_of(txn, t.oid)?
                 .iter()
@@ -347,6 +417,21 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
         }
     }
     Ok(notices)
+}
+
+/// An error if `c` is an identity column, whose default and NOT NULL
+/// belong together.
+fn not_identity(t: &RelationInfo, c: &Column) -> Result<()> {
+    if c.identity.is_none() {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        code::SYNTAX_ERROR,
+        format!(
+            "column \"{}\" of relation \"{}\" is an identity column",
+            c.name, t.name
+        ),
+    ))
 }
 
 /// Adds a column. Without a default the existing rows stay as they are;
@@ -563,6 +648,7 @@ fn drop_column(
         })
         .collect();
     let what = format!("column {} of table {}", t.columns[i].name, t.name);
+    sequence::require_unused(cat, txn, t, Some(i))?;
     let notices = drop_dependent(cat, txn, &dependent, what, cascade)?;
     for c in &own {
         cat.drop_constraint(txn, c)?;

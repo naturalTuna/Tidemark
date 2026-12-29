@@ -16,6 +16,7 @@ use crate::catalog::{
     Catalog, CatalogError, PUBLIC_OID, Privileges, RelKind, RelationInfo, UserInfo,
 };
 use crate::lock::LockMode;
+use crate::storage::backend::RelFileId;
 use crate::txn::Transaction;
 use crate::wal::recovery::FIRST_OID;
 
@@ -398,5 +399,12 @@ pub fn alter_owner(
         ));
     }
     cat.set_owner(txn, &t, owner)?;
+    // Its sequences go with it.
+    for s in cat.owned_sequences(txn, t.oid)? {
+        txn.lock_relation(RelFileId(s.oid), LockMode::AccessExclusive)?;
+        if let Some(s) = cat.lookup_oid(txn, s.oid)? {
+            cat.set_owner(txn, &s, owner)?;
+        }
+    }
     Ok(Some(()))
 }

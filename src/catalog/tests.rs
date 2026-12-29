@@ -135,12 +135,14 @@ fn cols() -> Vec<Column> {
             ty: DataType::Int4,
             not_null: true,
             default: None,
+            identity: None,
         },
         Column {
             name: "name".into(),
             ty: DataType::Varchar(Some(10)),
             not_null: false,
             default: None,
+            identity: None,
         },
     ]
 }
@@ -325,12 +327,14 @@ fn people() -> Vec<Column> {
             ty: DataType::Int4,
             not_null: true,
             default: None,
+            identity: None,
         },
         Column {
             name: "email".into(),
             ty: DataType::Text,
             not_null: false,
             default: None,
+            identity: None,
         },
     ]
 }

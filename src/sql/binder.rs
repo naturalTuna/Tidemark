@@ -18,7 +18,7 @@ use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, RowWait, SortKey};
 use super::sequence::SeqFunc;
 use super::sysviews;
 use crate::catalog::{
-    Catalog, Column, FkAction, IndexInfo, Privileges, RelKind, RelationInfo, SequenceDef,
+    Catalog, Column, FkAction, Identity, IndexInfo, Privileges, RelKind, RelationInfo, SequenceDef,
     SequenceType,
 };
 use crate::lock::LockMode;
@@ -209,6 +209,8 @@ pub enum Utility {
     CreateTable {
         name: String,
         columns: Vec<Column>,
+        /// Of the SERIAL and IDENTITY columns, by position.
+        sequences: Vec<(usize, SequenceDef)>,
         constraints: Vec<ConstraintDef>,
         if_not_exists: bool,
     },
@@ -229,6 +231,8 @@ pub enum Utility {
         names: Vec<String>,
         /// Also every table that refers to them.
         cascade: bool,
+        /// RESTART IDENTITY.
+        restart: bool,
     },
     CreateIndex {
         name: Option<String>,
@@ -749,30 +753,59 @@ pub(super) fn column_def(
     c: &ast::ColumnDef,
     table: &str,
     out: &mut Vec<ConstraintDef>,
-) -> Result<Column> {
+) -> Result<(Column, Option<SequenceDef>)> {
     let name = ident(&c.name);
-    let mut col = Column {
-        name: name.clone(),
-        ty: data_type(&c.data_type)?,
-        not_null: false,
-        default: None,
+    let serial = serial_type(&c.data_type);
+    let mut col = match serial {
+        Some(ty) => Column::new(&name, ty),
+        None => Column::new(&name, data_type(&c.data_type)?),
     };
-    let (mut saw_null, mut saw_not_null) = (false, false);
+    let mut sequence = match serial {
+        Some(ty) => Some(super::sequence::definition(&[], sequence_type(ty)?)?),
+        None => None,
+    };
+    let (mut saw_null, mut saw_not_null) = (false, serial.is_some());
+    let syntax = |what: &str| {
+        err(
+            code::SYNTAX_ERROR,
+            format!("{what} for column \"{name}\" of table \"{table}\""),
+        )
+    };
     for o in &c.options {
         let cname = o.name.as_ref().map(ident);
         match &o.option {
             ast::ColumnOption::Null => saw_null = true,
             ast::ColumnOption::NotNull => saw_not_null = true,
             ast::ColumnOption::Default(e) => {
-                if col.default.is_some() {
-                    return Err(err(
-                        code::SYNTAX_ERROR,
-                        format!(
-                            "multiple default values specified for column \"{name}\" of table \"{table}\""
-                        ),
-                    ));
+                if col.identity.is_some() {
+                    return Err(syntax("both default and identity specified"));
+                }
+                if col.default.is_some() || serial.is_some() {
+                    return Err(syntax("multiple default values specified"));
                 }
                 col.default = Some(e.to_string());
+            }
+            ast::ColumnOption::Generated {
+                generated_as: generated @ (ast::GeneratedAs::Always | ast::GeneratedAs::ByDefault),
+                sequence_options: Some(options),
+                generation_expr: None,
+                ..
+            } => {
+                if col.identity.is_some() {
+                    return Err(syntax("multiple identity specifications"));
+                }
+                if col.default.is_some() || serial.is_some() {
+                    return Err(syntax("both default and identity specified"));
+                }
+                sequence = Some(super::sequence::definition(
+                    options,
+                    sequence_type(col.ty)?,
+                )?);
+                col.identity = Some(match generated {
+                    ast::GeneratedAs::Always => Identity::Always,
+                    _ => Identity::ByDefault,
+                });
+                saw_not_null = true;
             }
             ast::ColumnOption::PrimaryKey(p) => out.push(pk_def(p, cname, vec![name.clone()])?),
             ast::ColumnOption::Unique(u) => out.push(unique_def(u, cname, vec![name.clone()])?),
@@ -792,7 +825,34 @@ pub(super) fn column_def(
         ));
     }
     col.not_null = saw_not_null;
-    Ok(col)
+    Ok((col, sequence))
+}
+
+/// The column type SERIAL and BIGSERIAL stand for.
+fn serial_type(t: &ast::DataType) -> Option<DataType> {
+    let ast::DataType::Custom(name, args) = t else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    match object_name(name).ok()?.as_str() {
+        "serial" | "serial4" => Some(DataType::Int4),
+        "bigserial" | "serial8" => Some(DataType::Int8),
+        _ => None,
+    }
+}
+
+/// The type of the sequence of an identity column of type `t`.
+pub(super) fn sequence_type(t: DataType) -> Result<SequenceType> {
+    match t {
+        DataType::Int4 => Ok(SequenceType::Integer),
+        DataType::Int8 => Ok(SequenceType::BigInt),
+        _ => Err(err(
+            code::INVALID_PARAMETER_VALUE,
+            "identity column type must be smallint, integer, or bigint",
+        )),
+    }
 }
 
 /// Parses an expression stored as SQL text in the catalog.
@@ -888,6 +948,12 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                 .iter()
                 .map(|c| column_def(c, &table, &mut constraints))
                 .collect::<Result<Vec<_>>>()?;
+            let (columns, defs): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+            let sequences = defs
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, d)| Some((i, d?)))
+                .collect();
             for tc in &ct.constraints {
                 constraints.push(table_constraint(tc)?);
             }
@@ -902,6 +968,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             Utility::CreateTable {
                 name: table,
                 columns,
+                sequences,
                 constraints,
                 if_not_exists: ct.if_not_exists,
             }
@@ -938,7 +1005,6 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             if t.partitions.is_some() || t.if_exists || t.on_cluster.is_some() {
                 return Err(SqlError::unsupported(format!("statement {stmt}")));
             }
-            // RESTART IDENTITY has nothing to do: there are no sequences.
             Utility::Truncate {
                 names: t
                     .table_names
@@ -946,6 +1012,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                     .map(|n| object_name(&n.name))
                     .collect::<Result<_>>()?,
                 cascade: t.cascade == Some(ast::CascadeOption::Cascade),
+                restart: t.identity == Some(ast::TruncateIdentityOption::Restart),
             }
         }
         S::CreateIndex(ci) => {
@@ -1773,6 +1840,8 @@ pub struct Binder<'a> {
     reads_target: bool,
     /// Calls of volatile functions bound so far.
     volatile: usize,
+    /// Sequence calls need no privilege.
+    trusted: bool,
 }
 
 /// A query enclosing a subquery being bound.
@@ -1966,6 +2035,7 @@ impl<'a> Binder<'a> {
             signals: Vec::new(),
             reads_target: false,
             volatile: 0,
+            trusted: false,
         }
     }
 
@@ -3308,7 +3378,6 @@ impl<'a> Binder<'a> {
             || i.partitioned.is_some()
             || !i.after_columns.is_empty()
             || i.by_name
-            || i.overriding.is_some()
         {
             return Err(SqlError::unsupported(format!("statement {i}")));
         }
@@ -3403,6 +3472,22 @@ impl<'a> Binder<'a> {
                 }
             })
         };
+        // What becomes of a value given for column `col`: kept, or replaced
+        // by the default.
+        let keeps = |col: usize| -> Result<bool> {
+            let c = &table.columns[col];
+            match (c.identity, i.overriding) {
+                (Some(_), Some(ast::InsertOverriding::User)) => Ok(false),
+                (Some(Identity::Always), None) => Err(err(
+                    code::GENERATED_ALWAYS,
+                    format!(
+                        "cannot insert a non-DEFAULT value into column \"{}\"",
+                        c.name
+                    ),
+                )),
+                _ => Ok(true),
+            }
+        };
         let full_row = |vals: Vec<Expr>| -> Vec<Expr> {
             let mut row = defaults.clone();
             for (v, &col) in vals.into_iter().zip(&targets) {
@@ -3430,7 +3515,12 @@ impl<'a> Binder<'a> {
                         continue;
                     }
                     let b = self.bind_expr(e, &Scope::default(), Clause::Values)?;
-                    vals.push(assign(b, col)?);
+                    let v = assign(b, col)?;
+                    vals.push(if keeps(col)? {
+                        v
+                    } else {
+                        defaults[col].clone()
+                    });
                 }
                 rows.push(full_row(vals));
             }
@@ -3445,7 +3535,12 @@ impl<'a> Binder<'a> {
                 .iter()
                 .enumerate()
                 .zip(&targets)
-                .map(|((k, c), &col)| assign(BExpr::known(Expr::Column(k), c.ty), col))
+                .map(|((k, c), &col)| {
+                    if !keeps(col)? {
+                        return Ok(defaults[col].clone());
+                    }
+                    assign(BExpr::known(Expr::Column(k), c.ty), col)
+                })
                 .collect::<Result<Vec<_>>>()?;
             Plan::Project {
                 input: Box::new(plan),
@@ -3530,18 +3625,20 @@ impl<'a> Binder<'a> {
 
     /// Binds a DEFAULT expression for column `col` (no column references).
     pub fn bind_default(&mut self, col: &Column, e: &ast::Expr) -> Result<Expr> {
-        let b = self
-            .bind_expr(e, &Scope::default(), Clause::Default)
-            .map_err(|e| {
-                if e.code == code::UNDEFINED_COLUMN {
-                    err(
-                        code::INVALID_COLUMN_REFERENCE,
-                        "cannot use column reference in DEFAULT expression",
-                    )
-                } else {
-                    e
-                }
-            })?;
+        // An identity column's sequence is part of the table.
+        self.trusted = col.identity.is_some();
+        let b = self.bind_expr(e, &Scope::default(), Clause::Default);
+        self.trusted = false;
+        let b = b.map_err(|e| {
+            if e.code == code::UNDEFINED_COLUMN {
+                err(
+                    code::INVALID_COLUMN_REFERENCE,
+                    "cannot use column reference in DEFAULT expression",
+                )
+            } else {
+                e
+            }
+        })?;
         let found = b.ty.name();
         coerce(b, col.ty, Coercion::Assignment).map_err(|e| {
             if e.code == code::DATATYPE_MISMATCH {
@@ -3638,8 +3735,14 @@ impl<'a> Binder<'a> {
                 assignments.push((col, e));
                 continue;
             }
-            let b = self.bind_expr(&a.value, scope, Clause::Update)?;
             let c = &table.columns[col];
+            if c.identity == Some(Identity::Always) {
+                return Err(err(
+                    code::GENERATED_ALWAYS,
+                    format!("column \"{n}\" can only be updated to DEFAULT"),
+                ));
+            }
+            let b = self.bind_expr(&a.value, scope, Clause::Update)?;
             let found = b.ty.name();
             let e = coerce(b, c.ty, Coercion::Assignment).map_err(|e| {
                 if e.code == code::DATATYPE_MISMATCH {

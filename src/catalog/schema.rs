@@ -68,7 +68,8 @@ pub fn class_desc() -> TupleDesc {
 }
 
 /// sys_attribute: attrelid, attnum, attname, atttypid, atttypmod,
-/// attnotnull, attdefault (DEFAULT expression as SQL text, or NULL).
+/// attnotnull, attdefault (DEFAULT expression as SQL text, or NULL),
+/// attidentity (`a`: GENERATED ALWAYS, `d`: BY DEFAULT, else empty).
 pub fn attribute_desc() -> TupleDesc {
     TupleDesc {
         attrs: vec![
@@ -78,6 +79,7 @@ pub fn attribute_desc() -> TupleDesc {
             DataType::Int4,
             DataType::Int4,
             DataType::Bool,
+            DataType::Text,
             DataType::Text,
         ],
     }
@@ -261,6 +263,7 @@ pub fn sys_tables() -> [SysTable; 7] {
                 ("atttypmod", DataType::Int4),
                 ("attnotnull", DataType::Bool),
                 ("attdefault", DataType::Text),
+                ("attidentity", DataType::Text),
             ],
         ),
         (

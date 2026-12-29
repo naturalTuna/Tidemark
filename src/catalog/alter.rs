@@ -62,7 +62,7 @@ impl Catalog {
     }
 
     /// Puts `row` in the place of the catalog row at `tid`.
-    fn replace_row(
+    pub(super) fn replace_row(
         &self,
         txn: &mut Transaction,
         table: RelFileId,
@@ -87,7 +87,7 @@ impl Catalog {
     }
 
     /// Changes the sys_class row of relation `oid`.
-    fn change_class(
+    pub(super) fn change_class(
         &self,
         txn: &mut Transaction,
         oid: u32,
@@ -293,6 +293,13 @@ impl Catalog {
                     row = new;
                     self.replace_row(txn, SYS_CONSTRAINT, tid, &row, &table.name)?;
                 }
+            }
+        }
+        for s in self.owned_sequences(txn, table.oid)? {
+            match s.def.owned_by {
+                Some((_, c)) if c == gone => self.drop_owned_sequence(txn, &s)?,
+                Some((t, c)) if c > gone => self.own_sequence(txn, &s, t, c - 1)?,
+                _ => {}
             }
         }
         self.change_class(txn, table.oid, &table.name, |row| {

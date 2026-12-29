@@ -2356,7 +2356,7 @@ const READER_WAIT: Duration = Duration::from_secs(10);
 
 /// A writer's database and a reader node on the same storage, not
 /// attached yet.
-fn writer_and_reader() -> (Arc<Database>, Arc<crate::reader::Reader>, Arc<Database>) {
+pub(super) fn writer_and_reader() -> (Arc<Database>, Arc<crate::reader::Reader>, Arc<Database>) {
     let mem = Arc::new(MemBackend::default());
     crate::catalog::initdb(mem.clone(), Arc::new(SingleModeFlush::new(FENCE)), cfg()).unwrap();
     let engine = Arc::new(
@@ -2391,7 +2391,7 @@ fn writer_and_reader() -> (Arc<Database>, Arc<crate::reader::Reader>, Arc<Databa
 }
 
 /// The reader has taken in everything the writer wrote.
-fn reader_caught_up(w: &Database, r: &crate::reader::Reader) {
+pub(super) fn reader_caught_up(w: &Database, r: &crate::reader::Reader) {
     let wal = w.engine().unwrap().wal();
     wal.flush_all();
     let end = wal.flushed_lsn();
@@ -2401,7 +2401,7 @@ fn reader_caught_up(w: &Database, r: &crate::reader::Reader) {
 }
 
 /// Attaches the reader as the link does, and lets it get its snapshots.
-fn reader_attached(w: &Database, r: &crate::reader::Reader) {
+pub(super) fn reader_attached(w: &Database, r: &crate::reader::Reader) {
     let e = w.engine().unwrap();
     e.wal().flush_all();
     r.attached(e.wal().flushed_lsn());

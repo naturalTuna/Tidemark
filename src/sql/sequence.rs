@@ -19,7 +19,9 @@ use super::session::{QueryResult, Session, check_not_view};
 use super::{access, sysviews};
 use crate::access::sequence::{self, SequenceError, State, Steps};
 use crate::buffer::BufferPool;
-use crate::catalog::{Catalog, CatalogError, RelKind, SequenceDef, SequenceInfo, SequenceType};
+use crate::catalog::{
+    Catalog, CatalogError, Column, RelKind, RelationInfo, SequenceDef, SequenceInfo, SequenceType,
+};
 use crate::lock::LockMode;
 use crate::txn::Transaction;
 use crate::types::{DataType, Value};
@@ -367,7 +369,20 @@ pub fn drop(
         )?;
         access::Actor::new(cat, txn, s.user())?.require_owner(&r, &what)?;
         let info = cat.sequence(txn, &r)?;
-        if used_by_default(cat, txn, name)? {
+        if let Some((t, c)) = info.def.owned_by
+            && let Some(t) = cat.lookup_oid(txn, t)?
+            && let Some(c) = t.columns.get(usize::from(c).wrapping_sub(1))
+            && c.identity.is_some()
+        {
+            return Err(SqlError::new(
+                code::DEPENDENT_OBJECTS_STILL_EXIST,
+                format!(
+                    "cannot drop {what} because column {} of table {} requires it",
+                    c.name, t.name
+                ),
+            ));
+        }
+        if used_by_default(cat, txn, name, &|_, _| false)? {
             return Err(CatalogError::DependentObjects { what }.into());
         }
         cat.drop_sequence(txn, &info)?;
@@ -375,13 +390,84 @@ pub fn drop(
     Ok(done)
 }
 
-/// Whether a column's DEFAULT names the sequence `name`.
-fn used_by_default(cat: &Catalog, txn: &mut Transaction, name: &str) -> Result<bool> {
+/// Creates the sequence of a SERIAL or IDENTITY column `c` of `table`,
+/// named table_column_seq, and makes it the column's default. The caller
+/// ties it to the column.
+pub fn for_column(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    table: &str,
+    c: &mut Column,
+    def: &SequenceDef,
+    owner: u32,
+) -> Result<SequenceInfo> {
+    let name = cat.choose_relation_name(txn, &format!("{table}_{}_seq", c.name))?;
+    let s = cat.create_sequence(txn, &name, def, owner)?;
+    // Quoted if the parser would fold or split it (PostgreSQL's
+    // quote_identifier).
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    let ident = if plain {
+        name
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    };
+    c.default = Some(format!(
+        "nextval('{}'::regclass)",
+        ident.replace('\'', "''")
+    ));
+    Ok(s)
+}
+
+/// An error if a DEFAULT elsewhere uses a sequence that goes away with
+/// `table`, or with only its column `column`.
+pub fn require_unused(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    table: &RelationInfo,
+    column: Option<usize>,
+) -> Result<()> {
+    for s in cat.owned_sequences(txn, table.oid)? {
+        let goes = |c: usize| column.is_none_or(|g| g == c);
+        if !s
+            .def
+            .owned_by
+            .is_some_and(|(_, c)| goes(usize::from(c) - 1))
+        {
+            continue;
+        }
+        if used_by_default(cat, txn, &s.name, &|t, c| t == table.oid && goes(c))? {
+            let what = match column {
+                Some(c) => format!("column {} of table {}", table.columns[c].name, table.name),
+                None => format!("table {}", table.name),
+            };
+            return Err(CatalogError::DependentObjects { what }.into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether the DEFAULT of a column names the sequence `name`, other than
+/// of those (by table and position) for which `except` holds.
+fn used_by_default(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    name: &str,
+    except: &dyn Fn(u32, usize) -> bool,
+) -> Result<bool> {
     for t in cat.latest_tables(txn)? {
         if t.oid < FIRST_OID {
             continue;
         }
-        for text in t.columns.iter().filter_map(|c| c.default.as_deref()) {
+        for (i, c) in t.columns.iter().enumerate() {
+            let Some(text) = &c.default else {
+                continue;
+            };
+            if except(t.oid, i) {
+                continue;
+            }
             if function_names(&parse_expr(text)?).iter().any(|n| n == name) {
                 return Ok(true);
             }

@@ -77,6 +77,7 @@ fn cols(n: usize) -> Vec<Column> {
             },
             not_null: i == 0,
             default: None,
+            identity: None,
         })
         .collect()
 }

@@ -183,6 +183,74 @@ impl Catalog {
         self.relations_of_kind(txn, &v, RELKIND_SEQUENCE)
     }
 
+    /// The sequences that go away with a column of `table`.
+    pub fn owned_sequences(&self, txn: &mut Transaction, table: u32) -> Result<Vec<SequenceInfo>> {
+        let v = self.latest(txn);
+        let mut out = Vec::new();
+        for r in self.sequence.scan_mvcc(v.snap.clone(), v.me, txn.tm())? {
+            let row = deform_tuple(&sequence_desc(), &r?.1)?;
+            let def = def_from_row(&row)?;
+            if def.owned_by.is_some_and(|(t, _)| t == table) {
+                let r = self
+                    .load_oid(&v, int(&row, 0)? as u32)?
+                    .ok_or(CatalogError::Corrupt("sequence without sys_class row"))?;
+                out.push(SequenceInfo {
+                    oid: r.oid,
+                    name: r.name,
+                    rel: r.rel,
+                    owner: r.owner,
+                    def,
+                });
+            }
+        }
+        out.sort_by_key(|s| s.oid);
+        Ok(out)
+    }
+
+    /// Makes `s` go away with column `column` (1-based) of `table`.
+    pub fn own_sequence(
+        &self,
+        txn: &mut Transaction,
+        s: &SequenceInfo,
+        table: u32,
+        column: u16,
+    ) -> Result<()> {
+        let mut def = s.def.clone();
+        def.owned_by = Some((table, column));
+        for (tid, _) in self.rows_of(txn, SYS_SEQUENCE_SEQRELID_INDEX, s.oid)? {
+            self.replace_row(txn, SYS_SEQUENCE, tid, &sequence_row(s.oid, &def), &s.name)?;
+        }
+        txn.next_command();
+        Ok(())
+    }
+
+    /// Sets `s` back to its start. Unlike setval() this is transactional:
+    /// the sequence gets a new file.
+    pub fn restart_sequence(&self, txn: &mut Transaction, s: &SequenceInfo) -> Result<()> {
+        txn.lock_relation(RelFileId(s.oid), LockMode::AccessExclusive)?;
+        txn.write_xid()?;
+        let rel = RelFileId(self.engine()?.allocate_oid()?);
+        self.change_class(txn, s.oid, &s.name, |row| {
+            row[3] = Value::Int8(i64::from(rel.0));
+        })?;
+        self.engine()?.create_relation(rel)?;
+        txn.drop_on_abort(rel);
+        sequence::create(&self.pool, rel, State::at(s.def.start, false))?;
+        txn.drop_on_commit(s.rel);
+        txn.next_command();
+        Ok(())
+    }
+
+    /// Drops a sequence with what owns it.
+    pub(super) fn drop_owned_sequence(
+        &self,
+        txn: &mut Transaction,
+        s: &SequenceInfo,
+    ) -> Result<()> {
+        txn.lock_relation(RelFileId(s.oid), LockMode::AccessExclusive)?;
+        self.drop_sequence(txn, s)
+    }
+
     /// Drops the sequence `s`, which the caller has locked AccessExclusive.
     pub fn drop_sequence(&self, txn: &mut Transaction, s: &SequenceInfo) -> Result<()> {
         for (tid, _) in self.rows_of(txn, SYS_SEQUENCE_SEQRELID_INDEX, s.oid)? {

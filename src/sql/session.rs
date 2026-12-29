@@ -1875,6 +1875,7 @@ impl Session {
             Utility::CreateTable {
                 name,
                 columns,
+                sequences,
                 constraints,
                 if_not_exists,
             } => {
@@ -1886,9 +1887,19 @@ impl Session {
                     )));
                 }
                 check_not_view(name)?;
-                let constraints = self.name_constraints(txn, name, columns, constraints, &[])?;
                 let owner = access::user_oid(cat, txn, &self.user)?;
-                cat.create_table_with(txn, name, columns, &constraints, owner)?;
+                let mut columns = columns.clone();
+                let mut owned = Vec::new();
+                for (i, def) in sequences {
+                    let c = &mut columns[*i];
+                    owned.push((*i, sequence::for_column(cat, txn, name, c, def, owner)?));
+                }
+                let columns = &columns[..];
+                let constraints = self.name_constraints(txn, name, columns, constraints, &[])?;
+                let t = cat.create_table_with(txn, name, columns, &constraints, owner)?;
+                for (i, s) in owned {
+                    cat.own_sequence(txn, &s, t.oid, i as u16 + 1)?;
+                }
                 // After the fact, when the referenced tables are locked;
                 // an error undoes the statement.
                 for c in &constraints {
@@ -1927,6 +1938,7 @@ impl Session {
                                 &format!("table {name}"),
                                 LockMode::AccessExclusive,
                             )?;
+                            sequence::require_unused(cat, txn, &info, None)?;
                             cat.drop_table(txn, name)?;
                         }
                     }
@@ -1941,7 +1953,11 @@ impl Session {
             Utility::DropSequence { names, if_exists } => {
                 sequence::drop(self, txn, names, *if_exists)
             }
-            Utility::Truncate { names, cascade } => self.truncate(txn, names, *cascade),
+            Utility::Truncate {
+                names,
+                cascade,
+                restart,
+            } => self.truncate(txn, names, *cascade, *restart),
             Utility::CreateIndex {
                 name,
                 table,
@@ -2819,6 +2835,7 @@ impl Session {
         txn: &mut Transaction,
         names: &[String],
         cascade: bool,
+        restart: bool,
     ) -> Result<QueryResult> {
         let cat = &self.db.catalog;
         let mut result = QueryResult::tag("TRUNCATE TABLE");
@@ -2862,6 +2879,11 @@ impl Session {
         }
         for t in &tables {
             cat.truncate_table(txn, t)?;
+            if restart {
+                for s in cat.owned_sequences(txn, t.oid)? {
+                    cat.restart_sequence(txn, &s)?;
+                }
+            }
         }
         Ok(result)
     }

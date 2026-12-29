@@ -454,10 +454,13 @@ fn node_with<'p>(
             inputs.push(input);
             "WindowAgg".to_owned()
         }
-        Plan::Sort { input, keys } => {
+        Plan::Sort { input, keys, top } => {
             let l = labels(input, q);
             let keys: Vec<String> = keys.iter().map(|k| sort_key(k, &l)).collect();
             details.push(format!("Sort Key: {}", keys.join(", ")));
+            if let Some(n) = top {
+                details.push(format!("Top-N: {n}"));
+            }
             inputs.push(input);
             "Sort".to_owned()
         }

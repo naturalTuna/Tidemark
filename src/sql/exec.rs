@@ -929,6 +929,7 @@ impl Operator for Aggregate {
 struct Sort {
     input: Option<Box<dyn Operator>>,
     keys: Vec<SortKey>,
+    top: Option<u64>,
     out: std::vec::IntoIter<Row>,
 }
 
@@ -963,17 +964,46 @@ pub(super) fn compare_keys(a: &[Value], b: &[Value], keys: &[SortKey]) -> Orderi
     Ordering::Equal
 }
 
+/// The values of the sort keys for a row.
+fn sort_key(row: &[Value], keys: &[SortKey]) -> Result<Vec<Value>> {
+    keys.iter().map(|k| k.expr.eval(row)).collect()
+}
+
+/// The first `n` rows of `input` in the order of `keys`: those a sort of all
+/// rows would put first, also among equal ones. Keeps at most 2 `n` rows (or
+/// a few): once there are that many, it sorts them and drops all but `n`,
+/// and from then on also every row not below the last of those.
+fn top_rows(input: &mut dyn Operator, keys: &[SortKey], n: usize) -> Result<Vec<Row>> {
+    const FEW: usize = 64;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let most = n.saturating_mul(2).max(FEW);
+    let mut kept: Vec<(Vec<Value>, Row)> = Vec::new();
+    let mut cut = false;
+    let shrink = |kept: &mut Vec<(Vec<Value>, Row)>| {
+        kept.sort_by(|(a, _), (b, _)| compare_keys(a, b, keys));
+        kept.truncate(n);
+    };
+    while let Some(row) = input.next()? {
+        let key = sort_key(&row, keys)?;
+        if cut && compare_keys(&key, &kept[n - 1].0, keys) != Ordering::Less {
+            continue;
+        }
+        kept.push((key, row));
+        if kept.len() >= most {
+            shrink(&mut kept);
+            cut = true;
+        }
+    }
+    shrink(&mut kept);
+    Ok(kept.into_iter().map(|(_, r)| r).collect())
+}
+
 fn sort_rows(rows: Vec<Row>, keys: &[SortKey]) -> Result<Vec<Row>> {
     let mut keyed = rows
         .into_iter()
-        .map(|r| {
-            Ok((
-                keys.iter()
-                    .map(|k| k.expr.eval(&r))
-                    .collect::<Result<Vec<_>>>()?,
-                r,
-            ))
-        })
+        .map(|r| Ok((sort_key(&r, keys)?, r)))
         .collect::<Result<Vec<_>>>()?;
     keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, keys));
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
@@ -982,8 +1012,11 @@ fn sort_rows(rows: Vec<Row>, keys: &[SortKey]) -> Result<Vec<Row>> {
 impl Operator for Sort {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(mut input) = self.input.take() {
-            let rows = collect(input.as_mut())?;
-            self.out = sort_rows(rows, &self.keys)?.into_iter();
+            let rows = match self.top.and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => top_rows(input.as_mut(), &self.keys, n)?,
+                None => sort_rows(collect(input.as_mut())?, &self.keys)?,
+            };
+            self.out = rows.into_iter();
         }
         Ok(self.out.next())
     }
@@ -1387,7 +1420,8 @@ fn build_with(
             calls.clone(),
             env.clone(),
         )),
-        Plan::Sort { input, keys } => Box::new(Sort {
+        Plan::Sort { input, keys, top } => Box::new(Sort {
+            top: *top,
             input: Some(build_with(input, env, ins.as_deref_mut())?),
             keys: keys.clone(),
             out: Vec::new().into_iter(),

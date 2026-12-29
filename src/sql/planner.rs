@@ -341,9 +341,10 @@ fn push(plan: Plan, preds: Vec<Expr>) -> Plan {
                 above,
             )
         }
-        Plan::Sort { input, keys } => Plan::Sort {
+        Plan::Sort { input, keys, top } => Plan::Sort {
             input: Box::new(push(*input, preds)),
             keys,
+            top,
         },
         Plan::Distinct { input } => filtered(
             Plan::Distinct {
@@ -512,7 +513,7 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             group_by,
             aggs,
         },
-        Plan::Sort { input, keys } => sorted(*input, keys, false, indexes)?,
+        Plan::Sort { input, keys, .. } => sorted(*input, keys, None, indexes)?,
         Plan::Distinct { input } => Plan::Distinct {
             input: boxed(*input, indexes)?,
         },
@@ -522,7 +523,7 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             offset,
         } => Plan::Limit {
             input: Box::new(match limit {
-                Some(_) => first_rows(*input, indexes)?,
+                Some(n) => first_rows(*input, Some(n.saturating_add(offset)), indexes)?,
                 None => physical(*input, indexes)?,
             }),
             limit,
@@ -590,10 +591,11 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
 }
 
 /// [`physical`] for the input of a LIMIT, which may not be read to its end.
-fn first_rows(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
+/// `top`: how many of its rows are read at most, if known.
+fn first_rows(plan: Plan, top: Option<u64>, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
     Ok(match plan {
         Plan::Project { input, exprs } => Plan::Project {
-            input: Box::new(first_rows(*input, indexes)?),
+            input: Box::new(first_rows(*input, top, indexes)?),
             exprs,
         },
         Plan::LockRows {
@@ -604,32 +606,35 @@ fn first_rows(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             exprs,
             wait,
         } => Plan::LockRows {
-            input: Box::new(first_rows(*input, indexes)?),
+            // It may skip rows (SKIP LOCKED, rows changed meanwhile).
+            input: Box::new(first_rows(*input, None, indexes)?),
             table,
             indexes: keys,
             filter,
             exprs,
             wait,
         },
-        Plan::Sort { input, keys } => sorted(*input, keys, true, indexes)?,
+        Plan::Sort { input, keys, .. } => sorted(*input, keys, Some(top), indexes)?,
         other => physical(other, indexes)?,
     })
 }
 
 /// `input` in the order of `keys`: by an index scan if one gives it, or
-/// sorted. `limited`: only the first rows may be wanted.
+/// sorted. `first`: only the first rows may be wanted, and how many at most
+/// if that is known.
 fn sorted(
     input: Plan,
     keys: Vec<SortKey>,
-    limited: bool,
+    first: Option<Option<u64>>,
     indexes: &mut IndexLookup<'_>,
 ) -> Result<Plan> {
-    if let Some(p) = in_index_order(&input, &keys, limited, indexes)? {
+    if let Some(p) = in_index_order(&input, &keys, first.is_some(), indexes)? {
         return Ok(p);
     }
     Ok(Plan::Sort {
         input: boxed(input, indexes)?,
         keys,
+        top: first.flatten(),
     })
 }
 

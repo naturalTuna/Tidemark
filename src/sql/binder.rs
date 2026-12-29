@@ -3004,6 +3004,7 @@ impl<'a> Binder<'a> {
         Ok(Plan::Sort {
             input: Box::new(plan),
             keys,
+            top: None,
         })
     }
 
@@ -3621,6 +3622,7 @@ impl<'a> Binder<'a> {
                 plan = Plan::Sort {
                     input: Box::new(plan),
                     keys,
+                    top: None,
                 };
                 sort_keys.clear();
             }
@@ -3638,6 +3640,7 @@ impl<'a> Binder<'a> {
             plan = Plan::Sort {
                 input: Box::new(plan),
                 keys: sort_keys,
+                top: None,
             };
         }
         if let (Some(t), Some(exprs)) = (target, shown) {

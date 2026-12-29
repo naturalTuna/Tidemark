@@ -320,6 +320,9 @@ pub enum Plan {
     Sort {
         input: Box<Plan>,
         keys: Vec<SortKey>,
+        /// Only this many rows are wanted (LIMIT): the others need not be
+        /// kept.
+        top: Option<u64>,
     },
     Distinct {
         input: Box<Plan>,
@@ -537,7 +540,7 @@ impl Plan {
                 }
                 input.for_each_expr(f)
             }
-            Plan::Sort { input, keys } => {
+            Plan::Sort { input, keys, .. } => {
                 for k in keys {
                     f(&mut k.expr)?;
                 }

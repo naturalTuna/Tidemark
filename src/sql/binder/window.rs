@@ -473,6 +473,7 @@ impl Binder<'_> {
                 plan = Plan::Sort {
                     input: Box::new(plan),
                     keys: keys.clone(),
+                    top: None,
                 };
                 sorted = keys;
             }

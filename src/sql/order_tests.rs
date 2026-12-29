@@ -270,3 +270,62 @@ fn values_known_at_run_time_and_row_locks_keep_the_order() {
     assert_eq!(answer(&mut other, sql), "2");
     ok(&mut s, "COMMIT");
 }
+
+/// A sort for LIMIT keeps only the first rows, and they are the ones a full
+/// sort puts first, equal ones included.
+#[test]
+fn a_limited_sort_gives_the_first_rows_of_a_full_one() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (id int, a int, b text)");
+    ok(
+        &mut s,
+        "INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
+         SELECT i, nullif(i * 7919 % 101, 5), 'x' || (i % 3) FROM n",
+    );
+    for order in [
+        "a",
+        "a DESC",
+        "b, a DESC NULLS LAST",
+        "a * -1, b",
+        "id DESC",
+    ] {
+        let sql = format!("SELECT id, a, b FROM t ORDER BY {order}");
+        let all = q(&mut s, &sql);
+        for (n, skip) in [
+            (0, 0),
+            (1, 0),
+            (10, 0),
+            (31, 2),
+            (40, 200),
+            (500, 0),
+            (999, 0),
+            (2000, 7),
+        ] {
+            let got = q(&mut s, &format!("{sql} LIMIT {n} OFFSET {skip}"));
+            let want: Vec<_> = all.iter().skip(skip).take(n).cloned().collect();
+            assert_eq!(got, want, "{order} LIMIT {n} OFFSET {skip}");
+        }
+    }
+    assert_eq!(
+        plan(&mut s, "SELECT id FROM t ORDER BY a LIMIT 10 OFFSET 5"),
+        [
+            "Limit",
+            "  Count: 10",
+            "  Offset: 5",
+            "  ->  Sort",
+            "        Sort Key: a",
+            "        Top-N: 15",
+            "        ->  Seq Scan on t",
+        ]
+    );
+    // Rows may be skipped between the sort and LIMIT.
+    ok(&mut s, "CREATE TABLE k (id int PRIMARY KEY, a int)");
+    ok(&mut s, "INSERT INTO k VALUES (1, 3), (2, 2), (3, 1)");
+    let sql = "SELECT id FROM k ORDER BY a LIMIT 1 FOR UPDATE SKIP LOCKED";
+    let p = plan(&mut s, sql).join("\n");
+    assert!(p.contains("Sort Key") && !p.contains("Top-N"), "{p}");
+    ok(&mut s, "BEGIN");
+    assert_eq!(answer(&mut s, sql), "3");
+    assert_eq!(answer(&mut db.session(), sql), "2");
+}

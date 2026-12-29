@@ -3113,7 +3113,7 @@ impl Session {
             let start = started.map(|_| Instant::now());
             let next = rows.next_with_tid()?;
             if let (Some(i), Some(start)) = (ins.as_deref_mut(), start) {
-                // Opening the scan (an index scan collects its range) is
+                // Opening the scan (a sequential scan asks for the file size) is
                 // part of the first call.
                 let took = start.elapsed() + opened.take().unwrap_or_default();
                 i.record(plan, took, next.is_some());

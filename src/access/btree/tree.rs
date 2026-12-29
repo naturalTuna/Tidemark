@@ -659,24 +659,14 @@ impl BTree {
     }
 
     /// Entries whose key lies within the bounds, in key order (then TID).
-    /// Bounds are memcomparable keys without a TID.
+    /// Bounds are memcomparable keys without a TID. For anything but a loop
+    /// over all of them see [`ScanCursor`].
     pub fn scan(&self, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> Result<BTreeScan<'_>> {
         Ok(BTreeScan {
             tree: self,
-            lower,
-            upper,
-            keys: true,
-            state: ScanState::Start,
+            cursor: ScanCursor::new(lower, upper, true, false),
             buffered: Vec::new().into_iter(),
         })
-    }
-
-    /// Like [`scan`](Self::scan), but the entries come with an empty key:
-    /// for callers that only want the TIDs, so no key is copied.
-    pub fn scan_tids(&self, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> Result<BTreeScan<'_>> {
-        let mut scan = self.scan(lower, upper)?;
-        scan.keys = false;
-        Ok(scan)
     }
 
     fn fetch(&self, blk: u32) -> Result<PinGuard<'_>> {
@@ -1251,48 +1241,117 @@ fn choose_split(
         .ok_or(BTreeError::Corrupt("no valid split point"))
 }
 
+/// The entries of one leaf that a scan returns: `(key, tid)`.
+pub type Entries = Vec<(Vec<u8>, Tid)>;
+
 #[derive(Debug)]
 enum ScanState {
     Start,
+    /// Forward: the block to read next.
     Next(u32),
+    /// Backward: what is left are the entries below this one.
+    Before(Vec<u8>),
     Done,
 }
 
-/// Iterator over index entries within bounds: `(key, tid)`.
+/// A position in an index: gives the entries within bounds one leaf at a
+/// time, in key order or in the reverse order. It holds no page between two
+/// leaves, so it may be kept for as long as the caller likes.
+///
+/// Forward it follows the right-links. Backward it descends from the root
+/// for each leaf, to the entries below the lower fence of the last one:
+/// left-links would need care about concurrent splits and page deletions
+/// (PostgreSQL's `_bt_lock_and_validate_left`).
 #[derive(Debug)]
-pub struct BTreeScan<'a> {
-    tree: &'a BTree,
+pub struct ScanCursor {
     lower: Bound<Vec<u8>>,
     upper: Bound<Vec<u8>>,
-    /// Whether entries carry their key (`scan_tids`: an empty key).
+    /// Whether entries carry their key (an empty key if not).
     keys: bool,
+    backward: bool,
     state: ScanState,
-    buffered: std::vec::IntoIter<(Vec<u8>, Tid)>,
 }
 
-impl BTreeScan<'_> {
-    /// Copies the qualifying entries of the next leaf into `buffered`.
-    fn load(&mut self) -> Result<()> {
-        let (pin, target) = match self.state {
-            ScanState::Start => {
-                let target: &[u8] = match &self.lower {
-                    Bound::Included(k) | Bound::Excluded(k) => k,
-                    Bound::Unbounded => &[],
+fn above_lower(lower: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+    match lower {
+        Bound::Included(k) => key >= k.as_slice(),
+        Bound::Excluded(k) => key > k.as_slice(),
+        Bound::Unbounded => true,
+    }
+}
+
+fn below_upper(upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+    match upper {
+        Bound::Included(k) => key <= k.as_slice(),
+        Bound::Excluded(k) => key < k.as_slice(),
+        Bound::Unbounded => true,
+    }
+}
+
+impl ScanCursor {
+    /// Bounds are memcomparable keys without a TID; `keys` tells whether to
+    /// return the entries' keys.
+    pub fn new(lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>, keys: bool, backward: bool) -> Self {
+        Self {
+            lower,
+            upper,
+            keys,
+            backward,
+            state: ScanState::Start,
+        }
+    }
+
+    /// The qualifying entries of the next leaf of `tree` (maybe none);
+    /// `None` at the end. After an error there is nothing more.
+    pub fn next_leaf(&mut self, tree: &BTree) -> Result<Option<Entries>> {
+        match std::mem::replace(&mut self.state, ScanState::Done) {
+            ScanState::Done => Ok(None),
+            ScanState::Before(target) => self.leaf_before(tree, Some(target)).map(Some),
+            ScanState::Start if self.backward => {
+                let target = match &self.upper {
+                    Bound::Unbounded => None,
+                    Bound::Excluded(k) => Some(k.clone()),
+                    // Above the key with any TID.
+                    Bound::Included(k) => {
+                        let mut t = k.clone();
+                        t.extend([u8::MAX; TID_LEN + 1]);
+                        Some(t)
+                    }
                 };
-                (self.tree.descend(target)?.0, Some(target))
+                self.leaf_before(tree, target).map(Some)
             }
-            ScanState::Next(blk) => (self.tree.fetch(blk)?, None),
-            ScanState::Done => return Ok(()),
-        };
-        let mut pin = pin;
+            ScanState::Start => {
+                let target = match &self.lower {
+                    Bound::Included(k) | Bound::Excluded(k) => k.clone(),
+                    Bound::Unbounded => Vec::new(),
+                };
+                let pin = tree.descend(&target)?.0;
+                self.leaf_at(tree, pin, Some(&target)).map(Some)
+            }
+            ScanState::Next(blk) => self.leaf_at(tree, tree.fetch(blk)?, None).map(Some),
+        }
+    }
+
+    fn entry(&self, key: &[u8], tid: &[u8]) -> Result<(Vec<u8>, Tid)> {
+        let key = if self.keys { key.to_vec() } else { Vec::new() };
+        Ok((key, decode_tid(tid)?))
+    }
+
+    /// Forward: the entries of the pinned leaf, from `target` on.
+    fn leaf_at<'t>(
+        &mut self,
+        tree: &'t BTree,
+        mut pin: PinGuard<'t>,
+        target: Option<&[u8]>,
+    ) -> Result<Entries> {
         loop {
             let page = pin.read();
             let node = Node::open(&page[..])?;
-            let start = match &target {
+            let start = match target {
                 Some(t) if node.must_move_right(t)? => {
                     let next = node.opaque().next;
                     drop(page);
-                    pin = self.tree.fetch(next)?;
+                    pin = tree.fetch(next)?;
                     continue;
                 }
                 Some(t) => node.lower_bound(t)?,
@@ -1301,42 +1360,111 @@ impl BTreeScan<'_> {
             let mut out = Vec::new();
             let mut finished = false;
             for s in start..node.slot_count() {
-                let entry = node.key_at(s)?;
-                let cut = entry
-                    .len()
-                    .checked_sub(TID_LEN)
-                    .ok_or(BTreeError::Corrupt("leaf entry shorter than tid"))?;
-                let key = &entry[..cut];
-                let above_lower = match &self.lower {
-                    Bound::Included(k) => key >= k.as_slice(),
-                    Bound::Excluded(k) => key > k.as_slice(),
-                    Bound::Unbounded => true,
-                };
-                if !above_lower {
+                let (key, tid) = split_entry(node.key_at(s)?)?;
+                if !above_lower(&self.lower, key) {
                     continue;
                 }
-                let below_upper = match &self.upper {
-                    Bound::Included(k) => key <= k.as_slice(),
-                    Bound::Excluded(k) => key < k.as_slice(),
-                    Bound::Unbounded => true,
-                };
-                if !below_upper {
+                if !below_upper(&self.upper, key) {
                     finished = true;
                     break;
                 }
-                let key = if self.keys { key.to_vec() } else { Vec::new() };
-                out.push((key, decode_tid(&entry[cut..])?));
+                out.push(self.entry(key, tid)?);
             }
             let next = node.opaque().next;
-            self.state = if finished || next == P_NONE {
-                ScanState::Done
-            } else {
-                ScanState::Next(next)
-            };
-            self.buffered = out.into_iter();
-            return Ok(());
+            if !finished && next != P_NONE {
+                self.state = ScanState::Next(next);
+            }
+            return Ok(out);
         }
     }
+
+    /// Backward: descends to the leaf with the greatest entries below
+    /// `target` (`None`: of all) and returns those, greatest first.
+    ///
+    /// On the way it keeps the greatest separator or high key below
+    /// `target`, the leaf's lower fence: every entry in between is on the
+    /// leaf it ends at. The next leaf is found from there. A leaf deleted
+    /// meanwhile gave its range to its right sibling, which a new descent
+    /// finds in its place.
+    fn leaf_before(&mut self, tree: &BTree, target: Option<Vec<u8>>) -> Result<Entries> {
+        let below = |k: &[u8]| target.as_deref().is_none_or(|t| k < t);
+        let mut fence: Vec<u8> = Vec::new();
+        let (_, mut pin) = tree.root_page()?;
+        loop {
+            let to = {
+                let page = pin.read();
+                let node = Node::open(&page[..])?;
+                let op = node.opaque();
+                let ignored = op.flags & (flags::HALF_DEAD | flags::DELETED) != 0;
+                let high = node.high_key()?;
+                if ignored && !op.is_rightmost() {
+                    op.next
+                } else if let Some(high) = high.filter(|h| below(h)) {
+                    if high > fence.as_slice() {
+                        fence = high.to_vec();
+                    }
+                    op.next
+                } else {
+                    let end = match &target {
+                        Some(t) => node.lower_bound(t)?,
+                        None => node.slot_count(),
+                    };
+                    let first = node.first_data();
+                    if op.is_leaf() {
+                        let mut out = Vec::new();
+                        let mut finished = fence.is_empty()
+                            || match &self.lower {
+                                Bound::Included(k) | Bound::Excluded(k) => fence <= *k,
+                                Bound::Unbounded => false,
+                            };
+                        for s in (first..end).rev() {
+                            let entry = node.key_at(s)?;
+                            if entry < fence.as_slice() {
+                                break;
+                            }
+                            let (key, tid) = split_entry(entry)?;
+                            if !below_upper(&self.upper, key) {
+                                continue;
+                            }
+                            if !above_lower(&self.lower, key) {
+                                finished = true;
+                                break;
+                            }
+                            out.push(self.entry(key, tid)?);
+                        }
+                        if !finished {
+                            self.state = ScanState::Before(fence);
+                        }
+                        return Ok(out);
+                    }
+                    let slot = end.saturating_sub(1).max(first);
+                    let key = node.key_at(slot)?;
+                    if below(key) && key > fence.as_slice() {
+                        fence = key.to_vec();
+                    }
+                    node.child_at(slot)?
+                }
+            };
+            pin = tree.fetch(to)?;
+        }
+    }
+}
+
+/// A leaf entry's key and TID bytes.
+fn split_entry(entry: &[u8]) -> Result<(&[u8], &[u8])> {
+    entry
+        .len()
+        .checked_sub(TID_LEN)
+        .and_then(|cut| entry.split_at_checked(cut))
+        .ok_or(BTreeError::Corrupt("leaf entry shorter than tid"))
+}
+
+/// Iterator over index entries within bounds: `(key, tid)`.
+#[derive(Debug)]
+pub struct BTreeScan<'a> {
+    tree: &'a BTree,
+    cursor: ScanCursor,
+    buffered: std::vec::IntoIter<(Vec<u8>, Tid)>,
 }
 
 impl Iterator for BTreeScan<'_> {
@@ -1347,12 +1475,10 @@ impl Iterator for BTreeScan<'_> {
             if let Some(e) = self.buffered.next() {
                 return Some(Ok(e));
             }
-            if matches!(self.state, ScanState::Done) {
-                return None;
-            }
-            if let Err(e) = self.load() {
-                self.state = ScanState::Done;
-                return Some(Err(e));
+            match self.cursor.next_leaf(self.tree) {
+                Ok(Some(entries)) => self.buffered = entries.into_iter(),
+                Ok(None) => return None,
+                Err(e) => return Some(Err(e)),
             }
         }
     }
@@ -1413,6 +1539,17 @@ mod tests {
             .unwrap()
             .collect::<Result<_>>()
             .unwrap()
+    }
+
+    /// The entries of a backward scan, put in key order.
+    fn backward(tree: &BTree, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> Result<Entries> {
+        let mut cursor = ScanCursor::new(lower, upper, true, true);
+        let mut out = Vec::new();
+        while let Some(e) = cursor.next_leaf(tree)? {
+            out.extend(e);
+        }
+        out.reverse();
+        Ok(out)
     }
 
     /// Walks every level left to right and checks the structure. Returns the
@@ -1533,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn tid_scans_return_the_same_entries_without_keys() {
+    fn cursors_return_the_same_entries_without_keys() {
         let (_mem, _pool, tree) = setup();
         for i in 0..300 {
             tree.insert(&key(i % 50, 100), tid(i as u32)).unwrap();
@@ -1545,14 +1682,19 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().1)
             .collect();
-        let tids: Vec<(Vec<u8>, Tid)> = tree
-            .scan_tids(lower, upper)
-            .unwrap()
-            .collect::<Result<_>>()
-            .unwrap();
         assert_eq!(full.len(), 60);
-        assert!(tids.iter().all(|(k, _)| k.is_empty()));
-        assert_eq!(tids.into_iter().map(|e| e.1).collect::<Vec<_>>(), full);
+        for back in [false, true] {
+            let mut cursor = ScanCursor::new(lower.clone(), upper.clone(), false, back);
+            let mut got = Vec::new();
+            while let Some(e) = cursor.next_leaf(&tree).unwrap() {
+                got.extend(e);
+            }
+            if back {
+                got.reverse();
+            }
+            assert!(got.iter().all(|(k, _)| k.is_empty()));
+            assert_eq!(got.into_iter().map(|e| e.1).collect::<Vec<_>>(), full);
+        }
     }
 
     #[test]
@@ -1753,9 +1895,13 @@ mod tests {
                 while !done.load(Ordering::SeqCst) || scans < 3 {
                     let before: Vec<usize> =
                         progress.iter().map(|p| p.load(Ordering::SeqCst)).collect();
-                    let got: Vec<(Vec<u8>, Tid)> = fail_on_exhausted(
-                        tree.scan(Bound::Unbounded, Bound::Unbounded)
-                            .and_then(|sc| sc.collect::<Result<_>>()),
+                    let got: Entries = fail_on_exhausted(
+                        if scans % 2 == 0 {
+                            tree.scan(Bound::Unbounded, Bound::Unbounded)
+                                .and_then(|sc| sc.collect::<Result<_>>())
+                        } else {
+                            backward(&tree, Bound::Unbounded, Bound::Unbounded)
+                        },
                         "scan",
                     );
                     assert!(got.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
@@ -2062,8 +2208,6 @@ mod tests {
 
     /// A tree with several leaves whose middle entries (ids 100..300) are
     /// then removed by a bulk delete.
-    type Entries = Vec<(Vec<u8>, Tid)>;
-
     fn tree_with_empty_middle() -> (Arc<MemBackend>, Arc<BufferPool>, BTree, Entries) {
         let (mem, pool, tree) = setup_wal();
         let mut keep = Vec::new();
@@ -2126,6 +2270,25 @@ mod tests {
     }
 
     #[test]
+    fn a_backward_scan_goes_on_across_splits_and_deleted_pages() {
+        let (_mem, _pool, tree, keep) = tree_with_empty_middle();
+        let mut cursor = ScanCursor::new(Bound::Unbounded, Bound::Unbounded, true, true);
+        let mut got = cursor.next_leaf(&tree).unwrap().unwrap();
+        // Between two leaves: the leaves to the left are deleted, and split.
+        assert!(tree.delete_empty_pages().unwrap() > 0);
+        let first = keep[0].0.clone();
+        for i in 0..200u32 {
+            tree.insert(&first, tid(90_000 + i)).unwrap();
+        }
+        while let Some(e) = cursor.next_leaf(&tree).unwrap() {
+            got.extend(e);
+        }
+        got.reverse();
+        assert!(got.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(got, all(&tree));
+    }
+
+    #[test]
     fn half_dead_page_is_finished_later() {
         let (_mem, _pool, tree, keep) = tree_with_empty_middle();
         tree.stop_after_halfdead.store(true, Ordering::SeqCst);
@@ -2142,7 +2305,7 @@ mod tests {
 
     #[test]
     fn page_deletion_with_concurrent_inserts_and_scans() {
-        let (_mem, _pool, tree, _keep) = tree_with_empty_middle();
+        let (_mem, _pool, tree, keep) = tree_with_empty_middle();
         std::thread::scope(|s| {
             s.spawn(|| {
                 for i in 0..300u32 {
@@ -2152,8 +2315,15 @@ mod tests {
             });
             s.spawn(|| {
                 for _ in 0..30 {
-                    let got = all(&tree);
-                    assert!(got.windows(2).all(|w| w[0] < w[1]));
+                    for got in [
+                        all(&tree),
+                        backward(&tree, Bound::Unbounded, Bound::Unbounded).unwrap(),
+                    ] {
+                        assert!(got.windows(2).all(|w| w[0] < w[1]));
+                        // The entries that were there all along.
+                        let kept = got.iter().filter(|e| keep.contains(e)).count();
+                        assert_eq!(kept, keep.len());
+                    }
                 }
             });
             tree.delete_empty_pages().unwrap();
@@ -2323,7 +2493,8 @@ mod tests {
             prop_assert_eq!(all(&tree), model.iter().cloned().collect::<Vec<_>>());
             let got: Vec<_> = tree.scan(lo.clone(), hi.clone()).unwrap().collect::<Result<_>>().unwrap();
             let want: Vec<_> = model.iter().filter(|(k, _)| in_range(k, &lo, &hi)).cloned().collect();
-            prop_assert_eq!(got, want);
+            prop_assert_eq!(&got, &want);
+            prop_assert_eq!(backward(&tree, lo, hi).unwrap(), want);
         }
     }
 }

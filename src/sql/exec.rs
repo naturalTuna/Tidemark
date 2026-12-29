@@ -17,7 +17,7 @@ use super::expr::{
 use super::lock_rows::LockRows;
 use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, SortKey, tid_value};
 use super::window::Window;
-use crate::access::btree::BTree;
+use crate::access::btree::{BTree, ScanCursor};
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{Tid, TupleDesc, deform_tuple};
 use crate::access::visibility::Me;
@@ -207,14 +207,19 @@ impl Operator for SeqScan {
 }
 
 /// Index scan: TIDs in key order from the index ranges, each fetched from
-/// the heap if visible. The TIDs of the ranges are collected when the scan
-/// opens (no long-lived index position).
+/// the heap if visible. The TIDs are read one index leaf at a time, so a
+/// scan that is not run to its end (LIMIT) reads little of the index.
 pub struct IndexScan {
     heap: HeapFile,
     desc: TupleDesc,
     env: Arc<ExecEnv>,
     filter: Option<Expr>,
-    tids: std::vec::IntoIter<Tid>,
+    tree: BTree,
+    /// The ranges after the one `cursor` is in.
+    ranges: std::vec::IntoIter<KeyRange>,
+    cursor: Option<ScanCursor>,
+    /// What is left of the leaf read last.
+    entries: std::vec::IntoIter<(Vec<u8>, Tid)>,
     seen: SeenTids,
 }
 
@@ -245,33 +250,47 @@ impl IndexScan {
     pub fn new(
         heap: HeapFile,
         desc: TupleDesc,
-        tree: &BTree,
-        ranges: &[KeyRange],
+        tree: BTree,
+        ranges: Vec<KeyRange>,
         filter: Option<Expr>,
         env: Arc<ExecEnv>,
-    ) -> Result<Self> {
-        let mut tids = Vec::new();
-        for (lower, upper) in ranges {
-            env.check()?;
-            for e in tree.scan_tids(lower.clone(), upper.clone())? {
-                if tids.len().is_multiple_of(CHECK_EVERY) {
-                    env.check()?;
-                }
-                tids.push(e?.1);
-            }
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             heap,
             desc,
             env,
             filter,
-            tids: tids.into_iter(),
+            tree,
+            ranges: ranges.into_iter(),
+            cursor: None,
+            entries: Vec::new().into_iter(),
             seen: SeenTids::default(),
-        })
+        }
+    }
+
+    /// The next index entry in the ranges.
+    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Tid)>> {
+        loop {
+            if let Some(e) = self.entries.next() {
+                return Ok(Some(e));
+            }
+            self.env.check()?;
+            if let Some(c) = &mut self.cursor
+                && let Some(entries) = c.next_leaf(&self.tree)?
+            {
+                self.entries = entries.into_iter();
+                continue;
+            }
+            let Some((lower, upper)) = self.ranges.next() else {
+                self.cursor = None;
+                return Ok(None);
+            };
+            self.cursor = Some(ScanCursor::new(lower, upper, false, false));
+        }
     }
 
     pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
-        for tid in self.tids.by_ref() {
+        while let Some((_, tid)) = self.next_entry()? {
             let env = &self.env;
             env.check()?;
             let Some((tid, t)) =
@@ -303,7 +322,7 @@ impl Operator for IndexScan {
 /// A scan of one table returning TIDs (UPDATE and DELETE targets).
 pub enum TableScan {
     Seq(SeqScan),
-    Index(IndexScan),
+    Index(Box<IndexScan>),
 }
 
 impl TableScan {
@@ -334,15 +353,14 @@ pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
             filter,
         } => {
             let heap = HeapFile::open(table.rel, env.pool.clone())?;
-            let tree = index.open_tree(&env.pool);
-            Ok(TableScan::Index(IndexScan::new(
+            Ok(TableScan::Index(Box::new(IndexScan::new(
                 heap,
                 table.desc(),
-                &tree,
-                ranges,
+                index.open_tree(&env.pool),
+                ranges.clone(),
                 filter.clone(),
                 env.clone(),
-            )?))
+            ))))
         }
         _ => Err(SqlError::internal("not a table scan")),
     }
@@ -1286,7 +1304,7 @@ fn build_with(
     let op: Box<dyn Operator> = match plan {
         Plan::Scan { .. } | Plan::IndexScan { .. } => match table_scan(plan, env)? {
             TableScan::Seq(s) => Box::new(s),
-            TableScan::Index(s) => Box::new(s),
+            TableScan::Index(s) => s,
         },
         Plan::Values { rows, .. } => Box::new(Values {
             rows: rows.clone().into_iter(),

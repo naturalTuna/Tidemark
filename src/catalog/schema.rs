@@ -26,9 +26,12 @@ pub const SYS_PRIVILEGE: RelFileId = RelFileId(9100);
 pub const SYS_PRIVILEGE_RELID_GRANTEE_INDEX: RelFileId = RelFileId(9101);
 pub const SYS_SEQUENCE: RelFileId = RelFileId(2224);
 pub const SYS_SEQUENCE_SEQRELID_INDEX: RelFileId = RelFileId(5002);
+/// PostgreSQL's pg_rewrite.
+pub const SYS_VIEW: RelFileId = RelFileId(2618);
+pub const SYS_VIEW_VIEWRELID_INDEX: RelFileId = RelFileId(2693);
 
 /// The system tables (their oids equal their relation ids).
-pub const SYSTEM_TABLES: [RelFileId; 7] = [
+pub const SYSTEM_TABLES: [RelFileId; 8] = [
     SYS_CLASS,
     SYS_ATTRIBUTE,
     SYS_INDEX,
@@ -36,6 +39,7 @@ pub const SYSTEM_TABLES: [RelFileId; 7] = [
     SYS_USER,
     SYS_PRIVILEGE,
     SYS_SEQUENCE,
+    SYS_VIEW,
 ];
 
 /// The user initdb creates (PostgreSQL's BOOTSTRAP_SUPERUSERID).
@@ -45,6 +49,7 @@ pub const BOOTSTRAP_USER_OID: u32 = 10;
 pub const RELKIND_TABLE: &str = "r";
 pub const RELKIND_INDEX: &str = "i";
 pub const RELKIND_SEQUENCE: &str = "S";
+pub const RELKIND_VIEW: &str = "v";
 
 /// `contype` values.
 pub const CONTYPE_PRIMARY: &str = "p";
@@ -164,6 +169,14 @@ pub fn sequence_desc() -> TupleDesc {
     }
 }
 
+/// sys_view: viewrelid, viewquery (SQL text), viewuses (the oids of the
+/// relations it names, as in indkey).
+pub fn view_desc() -> TupleDesc {
+    TupleDesc {
+        attrs: vec![DataType::Int8, DataType::Text, DataType::Text],
+    }
+}
+
 /// A system index: its relation, the catalog it indexes, the indexed
 /// columns (1-based), and whether it is unique.
 #[derive(Debug, Clone, Copy)]
@@ -175,7 +188,7 @@ pub struct SysIndex {
     pub unique: bool,
 }
 
-pub const SYS_INDEXES: [SysIndex; 8] = [
+pub const SYS_INDEXES: [SysIndex; 9] = [
     SysIndex {
         rel: SYS_CLASS_OID_INDEX,
         name: "sys_class_oid_index",
@@ -232,13 +245,20 @@ pub const SYS_INDEXES: [SysIndex; 8] = [
         columns: &[1],
         unique: true,
     },
+    SysIndex {
+        rel: SYS_VIEW_VIEWRELID_INDEX,
+        name: "sys_view_viewrelid_index",
+        table: SYS_VIEW,
+        columns: &[1],
+        unique: true,
+    },
 ];
 
 /// A system table: relation id, name, and (column name, type) pairs.
 pub type SysTable = (RelFileId, &'static str, Vec<(&'static str, DataType)>);
 
 /// The system tables with their column names and types.
-pub fn sys_tables() -> [SysTable; 7] {
+pub fn sys_tables() -> [SysTable; 8] {
     [
         (
             SYS_CLASS,
@@ -328,6 +348,15 @@ pub fn sys_tables() -> [SysTable; 7] {
                 ("seqcycle", DataType::Bool),
                 ("seqownerrel", DataType::Int8),
                 ("seqownercol", DataType::Int4),
+            ],
+        ),
+        (
+            SYS_VIEW,
+            "sys_view",
+            vec![
+                ("viewrelid", DataType::Int8),
+                ("viewquery", DataType::Text),
+                ("viewuses", DataType::Text),
             ],
         ),
     ]

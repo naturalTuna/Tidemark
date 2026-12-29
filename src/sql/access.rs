@@ -193,6 +193,13 @@ impl Actor {
         })
     }
 
+    /// The role with oid `oid`, whose view is read.
+    pub fn of(cat: &Catalog, txn: &mut Transaction, oid: u32) -> Result<Self> {
+        Ok(Self {
+            info: cat.users(txn)?.into_iter().find(|u| u.oid == oid),
+        })
+    }
+
     /// Whether the user owns `table` or is a superuser. The system tables
     /// belong to the bootstrap superuser.
     pub fn owns(&self, table: &RelationInfo) -> bool {
@@ -224,12 +231,9 @@ impl Actor {
         if self.holds(cat, txn, table, need)? {
             return Ok(());
         }
-        let kind = match table.kind {
-            RelKind::Sequence => "sequence",
-            _ => "table",
-        };
         Err(denied(format!(
-            "permission denied for {kind} {}",
+            "permission denied for {} {}",
+            table.kind.name(),
             table.name
         )))
     }
@@ -310,7 +314,11 @@ pub fn run_grant(
         (Some(t), _) => t.clone(),
         (None, kind) => match kind {
             RelKind::Sequence => cat.sequence_relations(txn)?,
-            _ => cat.tables(txn)?,
+            _ => {
+                let mut all = cat.tables(txn)?;
+                all.extend(cat.views(txn)?);
+                all
+            }
         }
         .into_iter()
         .filter(|t| t.oid >= FIRST_OID)
@@ -320,7 +328,12 @@ pub fn run_grant(
     let mut tables = Vec::new();
     for name in &names {
         // Keeps the table from being dropped; readers and writers go on.
-        let t = Binder::new(cat, txn).open_relation(name, g.kind, LockMode::AccessShare)?;
+        // A view is granted like a table.
+        let kind = match cat.lookup_relation(txn, name)? {
+            Some(r) if r.kind == RelKind::View && g.kind == RelKind::Table => r.kind,
+            _ => g.kind,
+        };
+        let t = Binder::new(cat, txn).open_relation(name, kind, LockMode::AccessShare)?;
         user_table(&t)?;
         Actor::new(cat, txn, user)?.require_owner(&t, &format!("{what} {name}"))?;
         tables.push(t);

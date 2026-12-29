@@ -5,6 +5,8 @@
 //! have committed while we waited for the lock); under Read Committed the
 //! statement snapshot is retaken after each lock.
 
+use std::collections::{BTreeSet, HashMap};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sqlparser::ast;
@@ -217,6 +219,14 @@ pub enum Utility {
     DropTable {
         names: Vec<String>,
         if_exists: bool,
+        /// Also the views and foreign keys on them.
+        cascade: bool,
+    },
+    CreateView(Box<super::view::CreateView>),
+    DropView {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
     },
     AlterSequence(Box<super::sequence::Alter>),
     CreateSequence {
@@ -903,6 +913,15 @@ pub(super) fn sequence_type(t: DataType) -> Result<SequenceType> {
     }
 }
 
+/// Parses a query stored as SQL text in the catalog.
+pub(super) fn parse_query(text: &str) -> Result<ast::Query> {
+    Ok(
+        *sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+            .try_with_sql(text)?
+            .parse_query()?,
+    )
+}
+
 /// Parses an expression stored as SQL text in the catalog.
 pub fn parse_expr(text: &str) -> Result<ast::Expr> {
     Ok(
@@ -1025,12 +1044,23 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             object_type,
             if_exists,
             names,
+            cascade,
             ..
         } => {
+            let cascade = *cascade;
             let names = names.iter().map(object_name).collect::<Result<Vec<_>>>()?;
             let if_exists = *if_exists;
             match object_type {
-                ast::ObjectType::Table => Utility::DropTable { names, if_exists },
+                ast::ObjectType::Table => Utility::DropTable {
+                    names,
+                    if_exists,
+                    cascade,
+                },
+                ast::ObjectType::View => Utility::DropView {
+                    names,
+                    if_exists,
+                    cascade,
+                },
                 ast::ObjectType::Index => Utility::DropIndex { names, if_exists },
                 ast::ObjectType::Sequence => Utility::DropSequence { names, if_exists },
                 ast::ObjectType::Role | ast::ObjectType::User => {
@@ -1039,6 +1069,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                 _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
             }
         }
+        S::CreateView(v) => Utility::CreateView(Box::new(super::view::CreateView::from_ast(v)?)),
         S::CreateSequence {
             temporary: false,
             if_not_exists,
@@ -1924,6 +1955,58 @@ pub struct Binder<'a> {
     volatile: usize,
     /// Sequence calls need no privilege.
     trusted: bool,
+    /// The views being bound (innermost last). A view's query reads with the
+    /// rights of its owner.
+    views: Vec<(u32, Option<Actor>)>,
+    /// While the query of a new view is bound: what it names.
+    recording: Option<Recording>,
+}
+
+/// What a view's query names.
+#[derive(Default)]
+struct Recording {
+    /// The oids of the relations.
+    uses: BTreeSet<u32>,
+    /// The columns each `*` stands for, by the address of its select item
+    /// in the query being bound.
+    stars: HashMap<usize, Vec<ast::SelectItem>>,
+}
+
+/// An identifier that reads back as the name `n`.
+fn quoted(n: &str) -> ast::Ident {
+    let plain = n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !sqlparser::keywords::ALL_KEYWORDS.contains(&n.to_ascii_uppercase().as_str());
+    if plain {
+        ast::Ident::new(n)
+    } else {
+        ast::Ident::with_quote('"', n)
+    }
+}
+
+/// Replaces each recorded `*` by its columns.
+struct WriteStars(HashMap<usize, Vec<ast::SelectItem>>);
+
+impl ast::VisitorMut for WriteStars {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
+        if s.projection
+            .iter()
+            .any(|p| self.0.contains_key(&(std::ptr::from_ref(p) as usize)))
+        {
+            s.projection = s
+                .projection
+                .iter()
+                .flat_map(|p| match self.0.get(&(std::ptr::from_ref(p) as usize)) {
+                    Some(columns) => columns.clone(),
+                    None => vec![p.clone()],
+                })
+                .collect();
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// A query enclosing a subquery being bound.
@@ -2118,6 +2201,8 @@ impl<'a> Binder<'a> {
             reads_target: false,
             volatile: 0,
             trusted: false,
+            views: Vec::new(),
+            recording: None,
         }
     }
 
@@ -2254,7 +2339,11 @@ impl<'a> Binder<'a> {
                 })
                 .collect(),
             None => {
-                let table = self.open_table(&name, LockMode::AccessShare)?;
+                let kind = match self.cat.lookup_relation(self.txn, &name)? {
+                    Some(r) if r.kind == RelKind::View => r.kind,
+                    _ => RelKind::Table,
+                };
+                let table = self.open_relation(&name, kind, LockMode::AccessShare)?;
                 sysviews::column_rows(&table)
                     .into_iter()
                     .map(|(_, r)| r)
@@ -2277,6 +2366,9 @@ impl<'a> Binder<'a> {
     /// plan needs no check of its own: GRANT, REVOKE and role changes
     /// advance the catalog generation, after which it is bound again.
     fn require(&mut self, t: &RelationInfo, need: Privileges) -> Result<()> {
+        if let Some((_, Some(owner))) = self.views.last() {
+            return owner.require(self.cat, self.txn, t, need);
+        }
         match self.env {
             None => Ok(()),
             Some(env) => {
@@ -2319,6 +2411,7 @@ impl<'a> Binder<'a> {
                     RelKind::Table => "a table",
                     RelKind::Index => "an index",
                     RelKind::Sequence => "a sequence",
+                    RelKind::View => "a view",
                 };
                 return Err(err(
                     code::WRONG_OBJECT_TYPE,
@@ -2328,6 +2421,11 @@ impl<'a> Binder<'a> {
             self.txn.lock_relation(RelFileId(info.oid), mode)?;
             self.txn.statement_snapshot();
             if self.cat.lookup_relation(self.txn, name)?.as_ref() == Some(&info) {
+                if let Some(r) = &mut self.recording
+                    && info.oid >= FIRST_USER_OID
+                {
+                    r.uses.insert(info.oid);
+                }
                 return Ok(Arc::new(info));
             }
         }
@@ -2344,6 +2442,14 @@ impl<'a> Binder<'a> {
         need: Privileges,
     ) -> Result<Arc<RelationInfo>> {
         let name = object_name(name)?;
+        if let Some(v) = self.cat.lookup_relation(self.txn, &name)?
+            && v.kind == RelKind::View
+        {
+            return Err(err(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot change view \"{name}\": views are read-only"),
+            ));
+        }
         let t = self.open_table(&name, LockMode::RowExclusive)?;
         if t.oid < FIRST_USER_OID {
             return Err(err(
@@ -2496,10 +2602,15 @@ impl<'a> Binder<'a> {
                     self.reusable = false;
                     return view_factor(&tname, alias.as_ref(), v);
                 }
-                if let Some(r) = self.cat.lookup_relation(self.txn, &tname)?
-                    && r.kind == RelKind::Sequence
-                {
-                    let r = self.open_relation(&tname, r.kind, LockMode::AccessShare)?;
+                let kind = self.cat.lookup_relation(self.txn, &tname)?.map(|r| r.kind);
+                if kind == Some(RelKind::View) {
+                    let v = self.open_relation(&tname, RelKind::View, LockMode::AccessShare)?;
+                    self.require(&v, Privileges::SELECT)?;
+                    let (plan, columns) = self.bind_view(&v)?;
+                    return derived(&tname, alias.as_ref(), plan, &columns);
+                }
+                if kind == Some(RelKind::Sequence) {
+                    let r = self.open_relation(&tname, RelKind::Sequence, LockMode::AccessShare)?;
                     self.require(&r, Privileges::SELECT)?;
                     self.reusable = false;
                     let v = sysviews::sequence_state(self.cat, &r)?;
@@ -3014,6 +3125,7 @@ impl<'a> Binder<'a> {
                         ));
                     }
                     self.reads_target |= self.outer.is_empty();
+                    self.record_star(p, scope.cols.iter().filter(|c| !c.merged));
                     items.extend(scope.cols.iter().filter(|c| !c.merged).map(col_item));
                 }
                 ast::SelectItem::QualifiedWildcard(
@@ -3029,6 +3141,7 @@ impl<'a> Binder<'a> {
                             items.push(col_item(c));
                         }
                     }
+                    self.record_star(p, scope.cols.iter().filter(|c| c.table == t));
                     if !any {
                         return Err(err(
                             code::UNDEFINED_TABLE,
@@ -3040,6 +3153,93 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(items)
+    }
+
+    fn record_star<'c>(
+        &mut self,
+        item: &ast::SelectItem,
+        columns: impl Iterator<Item = &'c ScopeCol>,
+    ) {
+        if let Some(r) = &mut self.recording {
+            let columns = columns
+                .map(|c| {
+                    ast::SelectItem::UnnamedExpr(if c.table.is_empty() {
+                        ast::Expr::Identifier(quoted(&c.name))
+                    } else {
+                        ast::Expr::CompoundIdentifier(vec![quoted(&c.table), quoted(&c.name)])
+                    })
+                })
+                .collect();
+            r.stars.insert(std::ptr::from_ref(item) as usize, columns);
+        }
+    }
+
+    /// Binds the query of a view to be created. Returns it with every `*`
+    /// written out (columns added to a table later are not the view's), its
+    /// columns, and the oids of the relations it names.
+    pub(super) fn bind_view_query(
+        &mut self,
+        q: &ast::Query,
+    ) -> Result<(ast::Query, Vec<OutCol>, Vec<u32>)> {
+        let mut q = q.clone();
+        self.recording = Some(Recording::default());
+        let r = self.bind_query(&q);
+        let recorded = self.recording.take().unwrap_or_default();
+        let (_, columns) = r?;
+        let _ = ast::VisitMut::visit(&mut q, &mut WriteStars(recorded.stars));
+        Ok((q, columns, recorded.uses.into_iter().collect()))
+    }
+
+    /// Binds the query the view `v` stands for, checking that it still has
+    /// the view's columns.
+    pub(super) fn bind_view(&mut self, v: &RelationInfo) -> Result<(Plan, Vec<OutCol>)> {
+        if self.views.iter().any(|(oid, _)| *oid == v.oid) {
+            return Err(err(
+                code::INVALID_OBJECT_DEFINITION,
+                format!(
+                    "infinite recursion detected in rules for relation \"{}\"",
+                    v.name
+                ),
+            ));
+        }
+        let owner = match self.env {
+            Some(_) => Some(Actor::of(self.cat, self.txn, v.owner)?),
+            None => None,
+        };
+        let q = super::view::stored_query(v)?;
+        self.views.push((v.oid, owner));
+        // Nothing around the view is visible in it.
+        let ctes = std::mem::take(&mut self.ctes);
+        let outer = std::mem::take(&mut self.outer);
+        let aggs = std::mem::take(&mut self.aggs);
+        let windows = std::mem::take(&mut self.windows);
+        let in_agg = std::mem::take(&mut self.in_agg);
+        let top = std::mem::take(&mut self.top);
+        let recording = self.recording.take();
+        let reads_target = self.reads_target;
+        let r = self.bind_query(&q);
+        self.reads_target = reads_target;
+        self.recording = recording;
+        self.top = top;
+        self.in_agg = in_agg;
+        self.windows = windows;
+        self.aggs = aggs;
+        self.outer = outer;
+        self.ctes = ctes;
+        self.views.pop();
+        let (plan, mut columns) = r?;
+        if columns.len() != v.columns.len()
+            || columns.iter().zip(&v.columns).any(|(a, b)| a.ty != b.ty)
+        {
+            return Err(err(
+                code::DATATYPE_MISMATCH,
+                format!("the columns of view \"{}\" would change", v.name),
+            ));
+        }
+        for (c, stored) in columns.iter_mut().zip(&v.columns) {
+            c.name.clone_from(&stored.name);
+        }
+        Ok((plan, columns))
     }
 
     /// The argument of a signalling function, as bigint.

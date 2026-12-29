@@ -39,6 +39,7 @@ use super::planner;
 use super::sequence::{self, SessionSequences};
 use super::settings::{self, LocalSettings, ServerSetting, Settings};
 use super::sysviews;
+use super::view;
 use super::writer::{TableWriter, Writer};
 use crate::access::btree::BTree;
 use crate::access::heap::{HeapError, HeapFile, TmResult};
@@ -131,6 +132,8 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             | Utility::Reset(_) => return None,
             Utility::CreateTable { .. } => "CREATE TABLE",
             Utility::DropTable { .. } => "DROP TABLE",
+            Utility::CreateView(_) => "CREATE VIEW",
+            Utility::DropView { .. } => "DROP VIEW",
             Utility::Truncate { .. } => "TRUNCATE TABLE",
             Utility::CreateIndex { .. } => "CREATE INDEX",
             Utility::DropIndex { .. } => "DROP INDEX",
@@ -806,7 +809,7 @@ impl Session {
         &self.settings
     }
 
-    fn env_for_binder(&self) -> BindEnv<'_> {
+    pub(super) fn env_for_binder(&self) -> BindEnv<'_> {
         BindEnv {
             stats: &self.db.stats,
             activity: &self.db.activity,
@@ -2052,7 +2055,17 @@ impl Session {
                 }
                 Ok(QueryResult::tag("CREATE TABLE"))
             }
-            Utility::DropTable { names, if_exists } => {
+            Utility::CreateView(v) => view::create(self, txn, v),
+            Utility::DropView {
+                names,
+                if_exists,
+                cascade,
+            } => view::drop(self, txn, names, *if_exists, *cascade),
+            Utility::DropTable {
+                names,
+                if_exists,
+                cascade,
+            } => {
                 let mut r = QueryResult::tag("DROP TABLE");
                 for name in names {
                     match cat.lookup_relation(txn, name)? {
@@ -2084,6 +2097,15 @@ impl Session {
                                 LockMode::AccessExclusive,
                             )?;
                             sequence::require_unused(cat, txn, &info, None)?;
+                            let what = format!("table {name}");
+                            let mut dropped =
+                                view::drop_using(cat, txn, info.oid, &what, *cascade, &[])?;
+                            if *cascade {
+                                dropped.extend(super::alter::drop_referencing(cat, txn, &info)?);
+                            }
+                            if let Some(n) = view::cascade_notice(&dropped) {
+                                r = r.with_notice(n);
+                            }
                             cat.drop_table(txn, name)?;
                         }
                     }
@@ -2123,6 +2145,11 @@ impl Session {
                             &format!("table {table}"),
                             LockMode::Share,
                         )?;
+                    } else {
+                        return Err(SqlError::new(
+                            code::WRONG_OBJECT_TYPE,
+                            format!("cannot create index on relation \"{table}\""),
+                        ));
                     }
                 }
                 let name = match name {
@@ -3280,6 +3307,8 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
             u,
             Utility::CreateTable { .. }
                 | Utility::DropTable { .. }
+                | Utility::CreateView(_)
+                | Utility::DropView { .. }
                 | Utility::Truncate { .. }
                 | Utility::CreateIndex { .. }
                 | Utility::DropIndex { .. }

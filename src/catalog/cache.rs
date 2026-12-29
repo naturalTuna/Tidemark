@@ -147,6 +147,7 @@ mod tests {
             rel: crate::storage::backend::RelFileId(1),
             columns: Vec::new(),
             owner: 10,
+            view: None,
         }))
     }
 

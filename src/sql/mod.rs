@@ -24,6 +24,7 @@ pub mod sequence;
 pub mod session;
 pub mod settings;
 pub mod sysviews;
+pub mod view;
 mod window;
 pub mod writer;
 
@@ -57,6 +58,8 @@ mod subquery_tests;
 mod tests;
 #[cfg(test)]
 mod type_tests;
+#[cfg(test)]
+mod view_tests;
 #[cfg(test)]
 mod window_tests;
 

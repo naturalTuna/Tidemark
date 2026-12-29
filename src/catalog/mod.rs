@@ -13,10 +13,12 @@ mod cache;
 mod privilege;
 pub mod schema;
 mod sequence;
+mod view;
 
 pub use cache::CacheStats;
 pub use privilege::{Grant, PUBLIC_OID, Privileges};
 pub use sequence::{SequenceDef, SequenceInfo, SequenceType};
+pub use view::ViewDef;
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -151,6 +153,19 @@ pub enum RelKind {
     Table,
     Index,
     Sequence,
+    View,
+}
+
+impl RelKind {
+    /// The word for it in messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            RelKind::Table => "table",
+            RelKind::Index => "index",
+            RelKind::Sequence => "sequence",
+            RelKind::View => "view",
+        }
+    }
 }
 
 /// A column of a table.
@@ -283,10 +298,12 @@ pub struct RelationInfo {
     pub name: String,
     pub kind: RelKind,
     pub rel: RelFileId,
-    /// Columns in order (of a table).
+    /// Columns in order (of a table or view).
     pub columns: Vec<Column>,
     /// The owning role's oid (0 for an index: its table's owner owns it).
     pub owner: u32,
+    /// What a view stands for.
+    pub view: Option<Arc<ViewDef>>,
 }
 
 impl RelationInfo {
@@ -605,6 +622,7 @@ fn desc_of(table: RelFileId) -> Result<TupleDesc> {
         SYS_USER => user_desc(),
         SYS_PRIVILEGE => privilege_desc(),
         SYS_SEQUENCE => sequence_desc(),
+        SYS_VIEW => view_desc(),
         _ => return Err(CatalogError::Corrupt("not a system table")),
     })
 }
@@ -623,6 +641,7 @@ pub struct Catalog {
     user: HeapFile,
     privilege: HeapFile,
     sequence: HeapFile,
+    view: HeapFile,
     indexes: Vec<(SysIndex, BTree)>,
     /// `None` on a reader node: replayed catalog changes do not advance a
     /// generation there.
@@ -678,6 +697,7 @@ impl Catalog {
             user: HeapFile::open(SYS_USER, pool.clone())?,
             privilege: HeapFile::open(SYS_PRIVILEGE, pool.clone())?,
             sequence: HeapFile::open(SYS_SEQUENCE, pool.clone())?,
+            view: HeapFile::open(SYS_VIEW, pool.clone())?,
             indexes,
             cache: engine.as_ref().map(|_| CatalogCache::default()),
             pool,
@@ -711,6 +731,7 @@ impl Catalog {
             SYS_USER => &self.user,
             SYS_PRIVILEGE => &self.privilege,
             SYS_SEQUENCE => &self.sequence,
+            SYS_VIEW => &self.view,
             _ => return Err(CatalogError::Corrupt("not a system table")),
         })
     }
@@ -908,6 +929,7 @@ impl Catalog {
             rel,
             columns: columns.to_vec(),
             owner,
+            view: None,
         };
         for c in constraints {
             self.add_constraint(txn, &info, c)?;
@@ -1718,6 +1740,13 @@ impl Catalog {
         }
     }
 
+    /// The relation with OID `oid`, committed since the transaction's
+    /// snapshot or not.
+    pub fn latest_relation(&self, txn: &mut Transaction, oid: u32) -> Result<Option<RelationInfo>> {
+        let v = self.latest(txn);
+        self.load_oid(&v, oid)
+    }
+
     fn load_oid(&self, v: &View, oid: u32) -> Result<Option<RelationInfo>> {
         let rows = self.lookup_in(
             v,
@@ -1787,10 +1816,11 @@ impl Catalog {
             RELKIND_TABLE => RelKind::Table,
             RELKIND_INDEX => RelKind::Index,
             RELKIND_SEQUENCE => RelKind::Sequence,
+            RELKIND_VIEW => RelKind::View,
             _ => return Err(CatalogError::Corrupt("unknown relkind")),
         };
         let mut columns = Vec::new();
-        if kind == RelKind::Table {
+        if matches!(kind, RelKind::Table | RelKind::View) {
             let mut attrs = self.lookup_in(
                 v,
                 SYS_ATTRIBUTE_RELID_ATTNUM_INDEX,
@@ -1820,6 +1850,10 @@ impl Catalog {
             rel: RelFileId(int(row, 3)? as u32),
             columns,
             owner: int(row, 5)? as u32,
+            view: match kind {
+                RelKind::View => Some(Arc::new(self.load_view(v, oid)?)),
+                _ => None,
+            },
         })
     }
 
@@ -1987,6 +2021,7 @@ impl Catalog {
             if int(&r, 5)? == i64::from(oid) {
                 let kind = match text(&r, 2)?.as_str() {
                     RELKIND_SEQUENCE => "sequence",
+                    RELKIND_VIEW => "view",
                     _ => "table",
                 };
                 out.push(format!("owner of {kind} {}", text(&r, 1)?));
@@ -2001,10 +2036,7 @@ impl Catalog {
         }
         for t in tables {
             if let Some(t) = self.load_oid(&v, t)? {
-                let kind = match t.kind {
-                    RelKind::Sequence => "sequence",
-                    _ => "table",
-                };
+                let kind = t.kind.name();
                 out.push(format!("privileges for {kind} {}", t.name));
             }
         }

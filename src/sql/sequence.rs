@@ -764,6 +764,7 @@ pub fn drop(
         if used_by_default(cat, txn, name, &|_, _| false)? {
             return Err(CatalogError::DependentObjects { what }.into());
         }
+        super::view::drop_using(cat, txn, r.oid, &what, false, &[])?;
         cat.drop_sequence(txn, &info)?;
     }
     Ok(done)

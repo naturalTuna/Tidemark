@@ -54,6 +54,7 @@ pub fn view(
         "tm_users" => tm_users(cat, txn)?,
         "tm_privileges" => tm_privileges(cat, txn)?,
         "tm_sequences" => tm_sequences(cat, txn)?,
+        "tm_views" => tm_views(cat, txn)?,
         _ => return Ok(None),
     };
     if env.is_none() {
@@ -63,7 +64,7 @@ pub fn view(
 }
 
 /// Names of the system views, which no table or index may take.
-pub const VIEW_NAMES: [&str; 14] = [
+pub const VIEW_NAMES: [&str; 15] = [
     "pg_stat_user_tables",
     "pg_stat_activity",
     "pg_stat_ssl",
@@ -76,6 +77,7 @@ pub const VIEW_NAMES: [&str; 14] = [
     "tm_users",
     "tm_privileges",
     "tm_sequences",
+    "tm_views",
     "tm_wait_events",
     "tm_settings",
 ];
@@ -413,6 +415,31 @@ fn tm_tables(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
     Ok(ViewRows { columns, rows })
 }
 
+/// tm_views: every view with its query.
+fn tm_views(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
+    use DataType::{Int8, Text};
+    let columns = vec![
+        ("view_oid", Int8),
+        ("view_name", Text),
+        ("owner", Text),
+        ("definition", Text),
+    ];
+    let names = RoleNames::read(cat, txn)?;
+    let rows = cat
+        .views(txn)?
+        .into_iter()
+        .map(|v| {
+            vec![
+                Value::Int8(i64::from(v.oid)),
+                text(&v.name),
+                names.name(v.owner),
+                v.view.as_ref().map_or(Value::Null, |d| text(&d.query)),
+            ]
+        })
+        .collect();
+    Ok(ViewRows { columns, rows })
+}
+
 /// The names of all roles, by oid.
 struct RoleNames(HashMap<u32, String>);
 
@@ -443,6 +470,7 @@ fn tm_privileges(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
     let names = RoleNames::read(cat, txn)?;
     let mut rows = Vec::new();
     let mut relations = cat.tables(txn)?;
+    relations.extend(cat.views(txn)?);
     relations.extend(cat.sequence_relations(txn)?);
     for t in relations {
         for g in cat.grants_on(txn, t.oid)? {
@@ -540,7 +568,9 @@ fn tm_columns(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
         ("default_value", Text),
     ];
     let mut rows = Vec::new();
-    for t in cat.tables(txn)? {
+    let mut relations = cat.tables(txn)?;
+    relations.extend(cat.views(txn)?);
+    for t in relations {
         rows.extend(column_rows(&t).into_iter().map(|(pos, mut r)| {
             r.insert(0, Value::Int4(pos));
             r.insert(0, text(&t.name));

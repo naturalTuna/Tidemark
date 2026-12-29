@@ -13,7 +13,7 @@ use super::binder::{
 use super::error::{Result, SqlError, code};
 use super::expr::Expr;
 use super::session::{QueryResult, Session, check_not_view};
-use super::{ri, sequence};
+use super::{ri, sequence, view};
 use crate::catalog::{
     Catalog, CatalogError, Column, ConstraintInfo, ConstraintKind, Identity, RelationInfo,
     SequenceDef, compatible_key_types,
@@ -241,8 +241,45 @@ pub fn alter_table(
         for n in run(s, txn, &t, op)? {
             result = result.with_notice(n);
         }
+        if let Some(n) = keep_views(cat, txn, &t, op)? {
+            result = result.with_notice(n);
+        }
     }
     Ok(result)
+}
+
+/// Views reading `t` must still work after `op`, with the columns they had;
+/// DROP COLUMN ... CASCADE drops those that do not. PostgreSQL's views name
+/// columns by number, so there renaming never breaks one, and a column's type
+/// can never change under one.
+fn keep_views(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+    op: &AlterOp,
+) -> Result<Option<String>> {
+    let broken = view::broken(cat, txn, t.oid)?;
+    let Some((v, why)) = broken.first() else {
+        return Ok(None);
+    };
+    match op {
+        AlterOp::DropColumn {
+            column, cascade, ..
+        } => {
+            let what = format!("column {column} of table {}", t.name);
+            let views = broken.into_iter().map(|(v, _)| v).collect();
+            let dropped = view::drop_all(cat, txn, views, &what, *cascade, &[])?;
+            Ok(view::cascade_notice(&dropped))
+        }
+        AlterOp::SetType { .. } => Err(SqlError::new(
+            code::FEATURE_NOT_SUPPORTED,
+            "cannot alter type of a column used by a view or rule",
+        )),
+        _ => Err(SqlError::unsupported(format!(
+            "a change of table \"{}\" that breaks view \"{}\" ({why})",
+            t.name, v.name
+        ))),
+    }
 }
 
 /// See [`Catalog::snapshot_is_current`].
@@ -480,6 +517,31 @@ fn add_column(cat: &Catalog, txn: &mut Transaction, t: &RelationInfo, c: &Column
     }
 }
 
+/// Before table `t` is dropped with CASCADE: drops the foreign keys of
+/// other tables that reference it.
+pub fn drop_referencing(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+) -> Result<Vec<String>> {
+    let mut dropped = Vec::new();
+    for c in lock_referencing(cat, txn, t)? {
+        if c.table != t.oid {
+            dropped.push(drop_named(cat, txn, &c)?);
+        }
+    }
+    Ok(dropped)
+}
+
+/// Drops constraint `c`; returns what it was.
+fn drop_named(cat: &Catalog, txn: &mut Transaction, c: &ConstraintInfo) -> Result<String> {
+    let table = cat
+        .lookup_oid(txn, c.table)?
+        .map_or_else(String::new, |t| t.name);
+    cat.drop_constraint(txn, c)?;
+    Ok(format!("constraint {} on table {table}", c.name))
+}
+
 /// Foreign keys referencing `t`, with the tables they are on locked
 /// AccessExclusive so that they can be changed.
 fn lock_referencing(
@@ -524,16 +586,9 @@ fn drop_dependent(
     }
     let mut dropped = Vec::new();
     for c in dependent {
-        let table = cat
-            .lookup_oid(txn, c.table)?
-            .map_or_else(String::new, |t| t.name);
-        dropped.push(format!("constraint {} on table {table}", c.name));
-        cat.drop_constraint(txn, c)?;
+        dropped.push(drop_named(cat, txn, c)?);
     }
-    Ok(vec![match dropped.as_slice() {
-        [one] => format!("NOTICE: drop cascades to {one}"),
-        many => format!("NOTICE: drop cascades to {} other objects", many.len()),
-    }])
+    Ok(view::cascade_notice(&dropped).into_iter().collect())
 }
 
 fn drop_constraint(

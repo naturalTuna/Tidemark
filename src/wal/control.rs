@@ -31,7 +31,7 @@ use crate::txn::Xid;
 const MAGIC: u32 = 0x4D59_4442; // "TIDEMARK"
 /// The format of the data directory: this block and the system catalogs.
 /// 3: table owners and sys_privilege (DESIGN r42). 4: sys_sequence, attidentity.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const CRC_OFF: usize = IO_ALIGN - 4;
 const PATH_OFF: usize = 76;
 /// Longest archive path the control file holds.

@@ -292,7 +292,9 @@ impl From<CatalogError> for SqlError {
             CatalogError::Interrupted(i) => i.into(),
             CatalogError::DuplicateRelation(_) => Self::new(code::DUPLICATE_TABLE, msg),
             CatalogError::UndefinedRelation(_) => Self::new(code::UNDEFINED_TABLE, msg),
-            CatalogError::UniqueViolation(_) => Self::new(code::UNIQUE_VIOLATION, msg),
+            CatalogError::UniqueViolation(_) | CatalogError::DuplicateRows(_) => {
+                Self::new(code::UNIQUE_VIOLATION, msg)
+            }
             CatalogError::UndefinedColumn(_) => Self::new(code::UNDEFINED_COLUMN, msg),
             CatalogError::DuplicateConstraint { .. } => Self::new(code::DUPLICATE_OBJECT, msg),
             CatalogError::MultiplePrimaryKeys(_) => Self::new(code::INVALID_TABLE_DEFINITION, msg),

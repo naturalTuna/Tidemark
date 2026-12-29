@@ -254,6 +254,55 @@ fn serialization_failure() -> SqlError {
     )
 }
 
+/// The error for a child row without its parent.
+fn no_parent(child: &RelationInfo, fk: &FkOut) -> SqlError {
+    SqlError::new(
+        code::FOREIGN_KEY_VIOLATION,
+        format!(
+            "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
+            child.name, fk.name
+        ),
+    )
+}
+
+/// Checks the rows already in `child` against a new foreign key. Nobody
+/// can change either table meanwhile (both are locked), so unlike
+/// [`check_reference`] this takes no key locks.
+pub fn check_existing(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    child: &RelationInfo,
+    fk: &FkOut,
+) -> Result<()> {
+    let (snap, me) = cat.latest_view(txn);
+    let heap = HeapFile::open(fk.parent.rel, cat.pool().clone())?;
+    let tree = fk.index.open_tree(cat.pool());
+    let pdesc = fk.parent.desc();
+    cat.for_each_live(txn, child, &mut |txn, row| {
+        let vals: Vec<Value> = fk.cols.iter().map(|&c| row[c].clone()).collect();
+        if vals.iter().any(Value::is_null) {
+            return Ok(());
+        }
+        let key_vals = convert(&vals, &fk.key_types).ok_or_else(|| no_parent(child, fk))?;
+        let key = encode(&key_vals, &fk.key_types)?;
+        for e in tree.scan(Bound::Included(key.clone()), Bound::Included(key.clone()))? {
+            if let Some((_, t)) = heap.fetch_visible(e?.1, &snap, &me, txn.tm())? {
+                let row = deform_tuple(&pdesc, &t)?;
+                let vals: Vec<Value> = fk
+                    .index
+                    .columns
+                    .iter()
+                    .map(|&c| row[usize::from(c) - 1].clone())
+                    .collect();
+                if encode(&vals, &fk.key_types)? == key {
+                    return Ok(());
+                }
+            }
+        }
+        Err(no_parent(child, fk))
+    })
+}
+
 /// Child side: the parent key referenced by `row` must exist.
 pub fn check_reference(
     pool: &Arc<BufferPool>,
@@ -266,15 +315,7 @@ pub fn check_reference(
     if vals.iter().any(Value::is_null) {
         return Ok(()); // MATCH SIMPLE: a NULL column means no reference
     }
-    let violation = || {
-        SqlError::new(
-            code::FOREIGN_KEY_VIOLATION,
-            format!(
-                "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
-                child.name, fk.name
-            ),
-        )
-    };
+    let violation = || no_parent(child, fk);
     let Some(key_vals) = convert(&vals, &fk.key_types) else {
         return Err(violation());
     };

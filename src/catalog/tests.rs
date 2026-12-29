@@ -391,7 +391,7 @@ fn unique_indexes_reject_duplicates() {
     let mut t = e.begin();
     assert!(matches!(
         e.cat.create_index(&mut t, "people_email_key", "people", &["email"], true),
-        Err(CatalogError::UniqueViolation(n)) if n == "people_email_key"
+        Err(CatalogError::DuplicateRows(n)) if n == "people_email_key"
     ));
     t.abort().unwrap();
     let mut r = e.begin();

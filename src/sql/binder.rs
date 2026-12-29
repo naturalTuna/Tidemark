@@ -718,6 +718,17 @@ fn check_def(c: &ast::CheckConstraint, name: Option<String>) -> Result<Constrain
     })
 }
 
+/// A constraint written as an element of its own.
+pub(super) fn table_constraint(c: &ast::TableConstraint) -> Result<ConstraintDef> {
+    Ok(match c {
+        ast::TableConstraint::PrimaryKey(p) => pk_def(p, None, key_columns(&p.columns)?)?,
+        ast::TableConstraint::Unique(u) => unique_def(u, None, key_columns(&u.columns)?)?,
+        ast::TableConstraint::Check(c) => check_def(c, None)?,
+        ast::TableConstraint::ForeignKey(f) => fk_def(f, None, None)?,
+        other => return Err(SqlError::unsupported(format!("constraint {other}"))),
+    })
+}
+
 /// A column definition and the constraints written on it.
 pub(super) fn column_def(
     c: &ast::ColumnDef,
@@ -863,17 +874,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                 .map(|c| column_def(c, &table, &mut constraints))
                 .collect::<Result<Vec<_>>>()?;
             for tc in &ct.constraints {
-                constraints.push(match tc {
-                    ast::TableConstraint::PrimaryKey(p) => {
-                        pk_def(p, None, key_columns(&p.columns)?)?
-                    }
-                    ast::TableConstraint::Unique(u) => {
-                        unique_def(u, None, key_columns(&u.columns)?)?
-                    }
-                    ast::TableConstraint::Check(c) => check_def(c, None)?,
-                    ast::TableConstraint::ForeignKey(f) => fk_def(f, None, None)?,
-                    other => return Err(SqlError::unsupported(format!("constraint {other}"))),
-                });
+                constraints.push(table_constraint(tc)?);
             }
             for (i, c) in columns.iter().enumerate() {
                 if columns[..i].iter().any(|d| d.name == c.name) {

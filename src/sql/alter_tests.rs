@@ -1,7 +1,8 @@
 //! ALTER TABLE against PostgreSQL 18's answers (each expected value was
 //! printed by `psql -At` for the same statement), and between sessions.
 
-use super::func_tests::check;
+use super::func_tests::{answer, check};
+use super::tests::db;
 
 #[test]
 fn renames_and_column_changes_answer_as_postgres() {
@@ -339,5 +340,233 @@ fn dropped_columns_answer_as_postgres() {
                 "!23502: null value in column \"b\" of relation \"two\" violates not-null constraint",
             ),
         ],
+    );
+}
+
+#[test]
+fn added_and_dropped_constraints_answer_as_postgres() {
+    check(
+        "create table p (a int, b int, c text); insert into p values (1,10,'x'),(2,20,null),(3,20,'z'); create table k (id int, pa int, v int); insert into k values (1,1,5),(2,2,6),(3,null,7);",
+        &[
+            (
+                "alter table p add constraint pos check (a > 1)",
+                "!23514: check constraint \"pos\" of relation \"p\" is violated by some row",
+            ),
+            ("alter table p add constraint pos check (a > 0)", ""),
+            ("alter table p add check (b > 0), add check (c <> 'q')", ""),
+            (
+                "insert into p values (4,-1,'x')",
+                "!23514: new row for relation \"p\" violates check constraint \"p_b_check\"",
+            ),
+            (
+                "insert into p values (4,1,'q')",
+                "!23514: new row for relation \"p\" violates check constraint \"p_c_check\"",
+            ),
+            (
+                "alter table p add constraint pos check (b > 0)",
+                "!42710: constraint \"pos\" for relation \"p\" already exists",
+            ),
+            (
+                "alter table p add unique (b)",
+                "!23505: could not create unique index \"p_b_key\"",
+            ),
+            (
+                "alter table p add primary key (c)",
+                "!23502: column \"c\" of relation \"p\" contains null values",
+            ),
+            (
+                "alter table p add primary key (nope)",
+                "!42703: column \"nope\" of relation \"p\" does not exist",
+            ),
+            ("alter table p add primary key (a)", ""),
+            (
+                "alter table p add primary key (b)",
+                "!42P16: multiple primary keys for table \"p\" are not allowed",
+            ),
+            (
+                "insert into p values (1,1,'d')",
+                "!23505: duplicate key value violates unique constraint \"p_pkey\"",
+            ),
+            (
+                "insert into p values (null,1,'d')",
+                "!23502: null value in column \"a\" of relation \"p\" violates not-null constraint",
+            ),
+            (
+                "alter table k add constraint fk foreign key (pa) references p on delete set null",
+                "",
+            ),
+            (
+                "alter table k add constraint fk foreign key (v) references p",
+                "!42710: constraint \"fk\" for relation \"k\" already exists",
+            ),
+            (
+                "alter table k add foreign key (v) references p (a)",
+                "!23503: insert or update on table \"k\" violates foreign key constraint \"k_v_fkey\"",
+            ),
+            (
+                "alter table k add foreign key (v) references p (b)",
+                "!42830: there is no unique constraint matching given keys for referenced table \"p\"",
+            ),
+            (
+                "insert into k values (4, 77, 1)",
+                "!23503: insert or update on table \"k\" violates foreign key constraint \"fk\"",
+            ),
+            ("delete from p where a = 2", ""),
+            ("select * from k order by id", "1|1|5\n2|NULL|6\n3|NULL|7"),
+            (
+                "alter table p drop constraint p_pkey",
+                "!2BP01: cannot drop constraint p_pkey on table p because other objects depend on it",
+            ),
+            ("alter table p drop constraint p_pkey cascade", ""),
+            ("insert into k values (4, 77, 1)", ""),
+            ("insert into p values (1,1,'dup')", ""),
+            (
+                "insert into p values (null,1,'d')",
+                "!23502: null value in column \"a\" of relation \"p\" violates not-null constraint",
+            ),
+            (
+                "alter table p drop constraint nope",
+                "!42704: constraint \"nope\" of relation \"p\" does not exist",
+            ),
+            ("alter table p drop constraint if exists nope", ""),
+            ("alter table p drop constraint pos", ""),
+            ("insert into p values (-1,1,'neg')", ""),
+            ("delete from p where a = 1 and b = 1", ""),
+            (
+                "alter table p add column u int unique, add column ck int default 3 check (ck > 2)",
+                "",
+            ),
+            ("insert into p (a, b, u) values (50, 50, 7)", ""),
+            (
+                "insert into p (a, b, u) values (51, 50, 7)",
+                "!23505: duplicate key value violates unique constraint \"p_u_key\"",
+            ),
+            (
+                "insert into p (a, b, ck) values (51, 50, 1)",
+                "!23514: new row for relation \"p\" violates check constraint \"p_ck_check\"",
+            ),
+            (
+                "alter table p add column bad int default 1 unique",
+                "!23505: could not create unique index \"p_bad_key\"",
+            ),
+            (
+                "alter table p add column bad int default 1 check (bad > 1)",
+                "!23514: check constraint \"p_bad_check\" of relation \"p\" is violated by some row",
+            ),
+            (
+                "alter table p add column ref int default 9 references p (u)",
+                "!23503: insert or update on table \"p\" violates foreign key constraint \"p_ref_fkey\"",
+            ),
+            (
+                "alter table p add column ref int default 7 references p (u)",
+                "",
+            ),
+            (
+                "alter table p add column id int primary key",
+                "!23502: column \"id\" of relation \"p\" contains null values",
+            ),
+            (
+                "select a, u, ck, ref from p order by a, b",
+                "-1|NULL|3|7\n1|NULL|3|7\n3|NULL|3|7\n50|7|3|7",
+            ),
+            (
+                "alter table p drop constraint p_u_key",
+                "!2BP01: cannot drop constraint p_u_key on table p because other objects depend on it",
+            ),
+            ("alter table p drop constraint p_u_key cascade", ""),
+            ("begin", ""),
+            ("alter table p add constraint uab unique (a, b)", ""),
+            (
+                "insert into p (a, b) values (50, 50)",
+                "!23505: duplicate key value violates unique constraint \"uab\"",
+            ),
+            ("rollback", ""),
+            ("insert into p (a, b) values (50, 50)", ""),
+            ("select count(*) from p", "5"),
+            ("create table m (x int, y int)", ""),
+            ("insert into m values (1,1),(2,1),(3,9)", ""),
+            (
+                "alter table m add primary key (x), add foreign key (y) references m",
+                "!23503: insert or update on table \"m\" violates foreign key constraint \"m_y_fkey\"",
+            ),
+            ("alter table m add primary key (x)", ""),
+            ("delete from m where x = 3", ""),
+            ("alter table m add foreign key (y) references m", ""),
+            (
+                "delete from m where x = 1",
+                "!23503: update or delete on table \"m\" violates foreign key constraint \"m_y_fkey\" on table \"m\"",
+            ),
+            (
+                "insert into m values (5, 5), (6, 7)",
+                "!23503: insert or update on table \"m\" violates foreign key constraint \"m_y_fkey\"",
+            ),
+        ],
+    );
+}
+
+/// A foreign key added to many rows takes no lock per row.
+#[test]
+fn a_foreign_key_over_many_rows_needs_no_key_locks() {
+    let db = db();
+    let mut s = db.session();
+    s.execute(
+        "create table p (a int primary key); create table k (pa int); \
+         create table ten (n int); insert into ten values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9); \
+         insert into p select a.n * 100 + b.n * 10 + c.n from ten a, ten b, ten c; \
+         insert into k select a from p; begin; alter table k add foreign key (pa) references p",
+    )
+    .unwrap();
+    assert_eq!(
+        answer(
+            &mut s,
+            "select count(*) from pg_locks where locktype = 'key'"
+        ),
+        "0"
+    );
+    s.execute("commit").unwrap();
+    assert!(answer(&mut s, "insert into k values (1000)").starts_with("!23503"));
+}
+
+/// An ALTER waits for a transaction using the table; one waiting for the
+/// ALTER goes on with the new definition.
+#[test]
+fn altering_waits_and_is_waited_for() {
+    let db = db();
+    let mut a = db.session();
+    a.execute("create table t (a int primary key, b int); insert into t values (1, 1)")
+        .unwrap();
+    a.execute("begin; alter table t drop column b, add column c int default 7")
+        .unwrap();
+    let other = db.clone();
+    let waiting = std::thread::spawn(move || {
+        let mut s = other.session();
+        answer(&mut s, "insert into t values (2, 2) returning *")
+            + ";"
+            + &answer(&mut s, "select * from t order by a")
+    });
+    while answer(&mut a, "select count(*) from pg_locks where not granted") == "0" {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    a.execute("commit").unwrap();
+    assert_eq!(waiting.join().unwrap(), "2|2;1|7\n2|2");
+}
+
+/// A Snapshot Isolation transaction cannot change a table that was altered
+/// after its snapshot.
+#[test]
+fn altering_from_an_older_snapshot_fails() {
+    let db = db();
+    let (mut a, mut b) = (db.session(), db.session());
+    a.execute("create table t (a int); create table o (x int)")
+        .unwrap();
+    a.execute("begin isolation level repeatable read; select * from o")
+        .unwrap();
+    b.execute("alter table t add column b int").unwrap();
+    assert!(answer(&mut a, "alter table t add column c int").starts_with("!40001"));
+    a.execute("rollback; alter table t add column c int")
+        .unwrap();
+    assert_eq!(
+        answer(&mut a, "insert into t values (1, 2, 3) returning *"),
+        "1|2|3"
     );
 }

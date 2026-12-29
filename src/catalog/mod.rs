@@ -72,6 +72,10 @@ pub enum CatalogError {
     #[error("duplicate key value violates unique constraint \"{0}\"")]
     UniqueViolation(String),
 
+    /// Rows already in the table are duplicates.
+    #[error("could not create unique index \"{0}\"")]
+    DuplicateRows(String),
+
     #[error("column \"{0}\" does not exist")]
     UndefinedColumn(String),
 
@@ -537,6 +541,19 @@ fn compatible_key_types(a: DataType, b: DataType) -> bool {
     a == b || (text(a) && text(b)) || (num(a) && num(b))
 }
 
+/// The numbers of the columns named in a key.
+fn attnums(cols: &[String], columns: &[Column]) -> Result<Vec<u16>> {
+    cols.iter()
+        .map(|c| {
+            columns
+                .iter()
+                .position(|col| col.name == *c)
+                .map(|i| (i + 1) as u16)
+                .ok_or_else(|| CatalogError::KeyColumnMissing(c.clone()))
+        })
+        .collect()
+}
+
 /// The foreign key part of a sys_constraint row.
 fn foreign_of(r: &[Value]) -> Result<Option<ForeignInfo>> {
     if text(r, 2)? != CONTYPE_FOREIGN {
@@ -807,17 +824,6 @@ impl Catalog {
     ) -> Result<RelationInfo> {
         self.lock_user(txn, owner, LockMode::AccessShare)?;
         let mut columns = columns.to_vec();
-        let attnums = |cols: &[String], columns: &[Column]| -> Result<Vec<u16>> {
-            cols.iter()
-                .map(|c| {
-                    columns
-                        .iter()
-                        .position(|col| col.name == *c)
-                        .map(|i| (i + 1) as u16)
-                        .ok_or_else(|| CatalogError::KeyColumnMissing(c.clone()))
-                })
-                .collect()
-        };
         let mut primary = false;
         for (i, c) in constraints.iter().enumerate() {
             if constraints[..i].iter().any(|d| d.name == c.name) {
@@ -871,62 +877,71 @@ impl Catalog {
             owner,
         };
         for c in constraints {
-            let mut con = ConstraintInfo {
-                oid: 0,
-                name: c.name.clone(),
-                table: oid,
-                index: None,
-                columns: Vec::new(),
-                primary: false,
-                check: None,
-                foreign: None,
-            };
-            match &c.kind {
-                ConstraintKind::PrimaryKey(cols) | ConstraintKind::Unique(cols) => {
-                    con.columns = attnums(cols, columns)?;
-                    con.primary = matches!(c.kind, ConstraintKind::PrimaryKey(_));
-                    let idx = self.build_index(
-                        txn,
-                        &c.name,
-                        &info,
-                        con.columns.clone(),
-                        true,
-                        con.primary,
-                    )?;
-                    con.index = Some(idx.oid);
-                }
-                ConstraintKind::Check(expr) => con.check = Some(expr.clone()),
-                ConstraintKind::ForeignKey {
-                    columns: cols,
-                    parent,
-                    parent_columns,
-                    on_delete,
-                    on_update,
-                } => {
-                    let (child_cols, index, foreign) = self.resolve_foreign_key(
-                        txn,
-                        &info,
-                        &c.name,
-                        &attnums(cols, columns)?,
-                        parent,
-                        parent_columns.as_deref(),
-                    )?;
-                    con.columns = child_cols;
-                    con.index = Some(index);
-                    con.foreign = Some(ForeignInfo {
-                        on_delete: *on_delete,
-                        on_update: *on_update,
-                        ..foreign
-                    });
-                }
-            }
-            let coid = self.engine()?.allocate_oid()?;
-            self.insert_row_checked(txn, SYS_CONSTRAINT, &constraint_row(coid, &con), &c.name)?;
-            // Later constraints (a self-referencing foreign key) see it.
-            txn.next_command();
+            self.add_constraint(txn, &info, c)?;
         }
         txn.next_command();
         Ok(info)
+    }
+
+    /// Adds a constraint to `info`, which the caller has locked
+    /// AccessExclusive: PRIMARY KEY (whose columns must be NOT NULL already)
+    /// and UNIQUE build their index over the rows there are; the others do
+    /// not look at the rows.
+    pub fn add_constraint(
+        &self,
+        txn: &mut Transaction,
+        info: &RelationInfo,
+        c: &NewConstraint,
+    ) -> Result<ConstraintInfo> {
+        let mut con = ConstraintInfo {
+            oid: 0,
+            name: c.name.clone(),
+            table: info.oid,
+            index: None,
+            columns: Vec::new(),
+            primary: false,
+            check: None,
+            foreign: None,
+        };
+        match &c.kind {
+            ConstraintKind::PrimaryKey(cols) | ConstraintKind::Unique(cols) => {
+                con.columns = attnums(cols, &info.columns)?;
+                con.primary = matches!(c.kind, ConstraintKind::PrimaryKey(_));
+                let idx =
+                    self.build_index(txn, &c.name, info, con.columns.clone(), true, con.primary)?;
+                con.index = Some(idx.oid);
+            }
+            ConstraintKind::Check(expr) => con.check = Some(expr.clone()),
+            ConstraintKind::ForeignKey {
+                columns: cols,
+                parent,
+                parent_columns,
+                on_delete,
+                on_update,
+            } => {
+                let (child_cols, index, foreign) = self.resolve_foreign_key(
+                    txn,
+                    info,
+                    &c.name,
+                    &attnums(cols, &info.columns)?,
+                    parent,
+                    parent_columns.as_deref(),
+                )?;
+                con.columns = child_cols;
+                con.index = Some(index);
+                con.foreign = Some(ForeignInfo {
+                    on_delete: *on_delete,
+                    on_update: *on_update,
+                    ..foreign
+                });
+            }
+        }
+        let coid = self.engine()?.allocate_oid()?;
+        self.insert_row_checked(txn, SYS_CONSTRAINT, &constraint_row(coid, &con), &c.name)?;
+        // Later constraints (a self-referencing foreign key) see it.
+        txn.next_command();
+        con.oid = coid;
+        Ok(con)
     }
 
     /// Constraints of the table with OID `table`, by OID.
@@ -1312,7 +1327,11 @@ impl Catalog {
                 }
                 let row = deform_tuple(&desc, &tuple)?;
                 if done.insert((root, Self::index_key(t, &info, &row)?)) {
-                    self.insert_entry(txn, t, &info, &tree, &heap, &row, root)?;
+                    self.insert_entry(txn, t, &info, &tree, &heap, &row, root)
+                        .map_err(|e| match e {
+                            CatalogError::UniqueViolation(n) => CatalogError::DuplicateRows(n),
+                            e => e,
+                        })?;
                 }
             }
         }

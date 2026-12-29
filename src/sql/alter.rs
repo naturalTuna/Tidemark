@@ -6,11 +6,14 @@ use std::ops::ControlFlow;
 use sqlparser::ast;
 
 use super::access;
-use super::binder::{Binder, ConstraintDef, column_def, ident, object_name, parse_expr};
+use super::binder::{
+    Binder, ConstraintDef, column_def, ident, object_name, parse_expr, table_constraint,
+};
 use super::error::{Result, SqlError, code};
 use super::expr::Expr;
+use super::ri;
 use super::session::{QueryResult, Session, check_not_view};
-use crate::catalog::{Catalog, CatalogError, Column, ConstraintInfo, RelationInfo};
+use crate::catalog::{Catalog, CatalogError, Column, ConstraintInfo, ConstraintKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
 use crate::txn::Transaction;
@@ -35,6 +38,12 @@ pub enum AlterOp {
         column: Column,
         constraints: Vec<ConstraintDef>,
         if_not_exists: bool,
+    },
+    AddConstraint(ConstraintDef),
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
     },
     DropColumn {
         column: String,
@@ -102,6 +111,19 @@ fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
                 _ => return Err(SqlError::unsupported(format!("ALTER TABLE {op}"))),
             }
         }
+        A::AddConstraint {
+            constraint,
+            not_valid: false,
+        } => AlterOp::AddConstraint(table_constraint(constraint)?),
+        A::DropConstraint {
+            if_exists,
+            name,
+            drop_behavior,
+        } => AlterOp::DropConstraint {
+            name: ident(name),
+            if_exists: *if_exists,
+            cascade: cascades(drop_behavior),
+        },
         A::AddColumn {
             if_not_exists,
             column_def: def,
@@ -110,9 +132,6 @@ fn action(op: &ast::AlterTableOperation, table: &str) -> Result<AlterOp> {
         } => {
             let mut constraints = Vec::new();
             let column = column_def(def, table, &mut constraints)?;
-            if !constraints.is_empty() {
-                return Err(SqlError::unsupported(format!("ALTER TABLE {op}")));
-            }
             AlterOp::AddColumn {
                 column,
                 constraints,
@@ -182,7 +201,7 @@ pub fn alter_table(
         let t = cat
             .lookup_oid(txn, t.oid)?
             .ok_or_else(|| SqlError::internal("altered table is gone"))?;
-        for n in run(cat, txn, &t, op)? {
+        for n in run(s, txn, &t, op)? {
             result = result.with_notice(n);
         }
     }
@@ -201,18 +220,14 @@ fn require_current(cat: &Catalog, txn: &mut Transaction, oid: u32) -> Result<()>
 }
 
 /// Runs one action; returns the notices to send.
-fn run(
-    cat: &Catalog,
-    txn: &mut Transaction,
-    t: &RelationInfo,
-    op: &AlterOp,
-) -> Result<Vec<String>> {
+fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Result<Vec<String>> {
+    let cat = s.catalog();
     let mut notices = Vec::new();
     match op {
         AlterOp::AddColumn {
             column,
+            constraints,
             if_not_exists,
-            ..
         } => {
             if t.columns.iter().any(|c| c.name == column.name) {
                 let e = column_exists(t, &column.name);
@@ -223,6 +238,33 @@ fn run(
                 return Ok(notices);
             }
             add_column(cat, txn, t, column)?;
+            add_constraints(s, txn, t.oid, constraints)?;
+        }
+        AlterOp::AddConstraint(def) => {
+            add_constraints(s, txn, t.oid, std::slice::from_ref(def))?;
+        }
+        AlterOp::DropConstraint {
+            name,
+            if_exists,
+            cascade,
+        } => {
+            let found = cat
+                .constraints_of(txn, t.oid)?
+                .into_iter()
+                .find(|c| c.name == *name);
+            match found {
+                Some(c) => notices.extend(drop_constraint(cat, txn, t, &c, *cascade)?),
+                None => {
+                    let m = format!(
+                        "constraint \"{name}\" of relation \"{}\" does not exist",
+                        t.name
+                    );
+                    if !if_exists {
+                        return Err(SqlError::new(code::UNDEFINED_OBJECT, m));
+                    }
+                    notices.push(format!("NOTICE: {m}, skipping"));
+                }
+            }
         }
         AlterOp::DropColumn {
             column: name,
@@ -387,6 +429,96 @@ fn drop_dependent(
         [one] => format!("NOTICE: drop cascades to {one}"),
         many => format!("NOTICE: drop cascades to {} other objects", many.len()),
     }])
+}
+
+fn drop_constraint(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    t: &RelationInfo,
+    c: &ConstraintInfo,
+    cascade: bool,
+) -> Result<Vec<String>> {
+    let mut notices = Vec::new();
+    if c.foreign.is_none() && c.index.is_some() {
+        let dependent: Vec<ConstraintInfo> = lock_referencing(cat, txn, t)?
+            .into_iter()
+            .filter(|f| f.index == c.index)
+            .collect();
+        let what = format!("constraint {} on table {}", c.name, t.name);
+        notices = drop_dependent(cat, txn, &dependent, what, cascade)?;
+    }
+    cat.drop_constraint(txn, c)?;
+    Ok(notices)
+}
+
+/// Adds constraints to the table `oid` after checking its rows.
+fn add_constraints(
+    s: &Session,
+    txn: &mut Transaction,
+    oid: u32,
+    defs: &[ConstraintDef],
+) -> Result<()> {
+    if defs.is_empty() {
+        return Ok(());
+    }
+    let cat = s.catalog();
+    let table = |txn: &mut Transaction| -> Result<RelationInfo> {
+        cat.lookup_oid(txn, oid)?
+            .ok_or_else(|| SqlError::internal("altered table is gone"))
+    };
+    let mut t = table(txn)?;
+    let existing = cat.constraints_of(txn, oid)?;
+    let names: Vec<String> = existing.iter().map(|c| c.name.clone()).collect();
+    let mut primary = existing.iter().any(|c| c.primary);
+    for c in s.name_constraints(txn, &t.name, &t.columns, defs, &names)? {
+        match &c.kind {
+            ConstraintKind::PrimaryKey(columns) => {
+                if primary {
+                    return Err(CatalogError::MultiplePrimaryKeys(t.name).into());
+                }
+                primary = true;
+                for name in columns {
+                    let i = column(&t, name)?;
+                    set_not_null(cat, txn, &t, i)?;
+                    t = table(txn)?;
+                }
+                cat.add_constraint(txn, &t, &c)?;
+            }
+            ConstraintKind::Unique(_) => {
+                cat.add_constraint(txn, &t, &c)?;
+            }
+            ConstraintKind::Check(text) => {
+                let e =
+                    Binder::new(cat, txn).bind_check(&t.name, &t.columns, &parse_expr(text)?)?;
+                cat.for_each_live(txn, &t, &mut |_, row| match e.eval(&row)? {
+                    Value::Bool(false) => Err(SqlError::new(
+                        code::CHECK_VIOLATION,
+                        format!(
+                            "check constraint \"{}\" of relation \"{}\" is violated by some row",
+                            c.name, t.name
+                        ),
+                    )),
+                    _ => Ok(()),
+                })?;
+                cat.add_constraint(txn, &t, &c)?;
+            }
+            ConstraintKind::ForeignKey { parent, .. } => {
+                // The parent is locked before its definition is used.
+                if *parent != t.name {
+                    let p =
+                        Binder::new(cat, txn).open_table(parent, LockMode::ShareRowExclusive)?;
+                    require_current(cat, txn, p.oid)?;
+                }
+                cat.add_constraint(txn, &t, &c)?;
+                s.may_reference(txn, &c)?;
+                let (out, _) = ri::foreign_keys(cat, txn, &t)?;
+                if let Some(fk) = out.iter().find(|f| f.name == c.name) {
+                    ri::check_existing(cat, txn, &t, fk)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Drops column `i` with the indexes and constraints of the table it is

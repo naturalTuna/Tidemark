@@ -1870,22 +1870,13 @@ impl Session {
                     )));
                 }
                 check_not_view(name)?;
-                let constraints = self.name_constraints(txn, name, columns, constraints)?;
+                let constraints = self.name_constraints(txn, name, columns, constraints, &[])?;
                 let owner = access::user_oid(cat, txn, &self.user)?;
                 cat.create_table_with(txn, name, columns, &constraints, owner)?;
                 // After the fact, when the referenced tables are locked;
                 // an error undoes the statement.
                 for c in &constraints {
-                    if let ConstraintKind::ForeignKey { parent, .. } = &c.kind
-                        && let Some(p) = cat.lookup_relation(txn, parent)?
-                    {
-                        Actor::new(cat, txn, &self.user)?.require(
-                            cat,
-                            txn,
-                            &p,
-                            Privileges::REFERENCES,
-                        )?;
-                    }
+                    self.may_reference(txn, c)?;
                 }
                 Ok(QueryResult::tag("CREATE TABLE"))
             }
@@ -2169,15 +2160,28 @@ impl Session {
         }
     }
 
+    /// A foreign key takes the REFERENCES privilege on its parent.
+    pub(super) fn may_reference(&self, txn: &mut Transaction, c: &NewConstraint) -> Result<()> {
+        let cat = &self.db.catalog;
+        if let ConstraintKind::ForeignKey { parent, .. } = &c.kind
+            && let Some(p) = cat.lookup_relation(txn, parent)?
+        {
+            Actor::new(cat, txn, &self.user)?.require(cat, txn, &p, Privileges::REFERENCES)?;
+        }
+        Ok(())
+    }
+
     /// Validates DEFAULT and CHECK expressions and names the constraints
     /// the way PostgreSQL does: t_pkey, t_a_b_key, t_a_check (one
     /// referenced column) or t_check, with numbers appended on collisions.
-    fn name_constraints(
+    /// `existing`: the constraints the table has.
+    pub(super) fn name_constraints(
         &self,
         txn: &mut Transaction,
         table: &str,
         columns: &[Column],
         defs: &[ConstraintDef],
+        existing: &[String],
     ) -> Result<Vec<NewConstraint>> {
         let cat = &self.db.catalog;
         for c in columns {
@@ -2203,6 +2207,16 @@ impl Session {
                 ));
             }
         }
+        for n in &taken {
+            if existing.contains(n) {
+                return Err(CatalogError::DuplicateConstraint {
+                    name: n.clone(),
+                    table: table.to_owned(),
+                }
+                .into());
+            }
+        }
+        taken.extend_from_slice(existing);
         let mut out = Vec::new();
         for d in defs {
             let (name, kind) = match d {

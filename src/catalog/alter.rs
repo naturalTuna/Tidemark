@@ -8,8 +8,9 @@ use super::{
 };
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{MAX_ATTRS, Tid, TupleError, deform_tuple, form_tuple};
+use crate::access::visibility::Me;
 use crate::storage::backend::RelFileId;
-use crate::txn::Transaction;
+use crate::txn::{Snapshot, Transaction};
 use crate::types::{DataType, Value};
 
 /// Called with each row of a table.
@@ -26,6 +27,13 @@ impl Catalog {
             && self.load_indexes(&own, oid)? == self.load_indexes(&latest, oid)?
             && self.load_constraints(&own, oid)? == self.load_constraints(&latest, oid)?
             && self.load_referencing(&own, oid)? == self.load_referencing(&latest, oid)?)
+    }
+
+    /// A fresh snapshot, and `txn` as a reader with it: the latest committed
+    /// rows and its own.
+    pub fn latest_view(&self, txn: &mut Transaction) -> (Snapshot, Me) {
+        let v = self.latest(txn);
+        (v.snap, v.me)
     }
 
     /// Calls `f` on every live row of a table's file `rel`, which nobody

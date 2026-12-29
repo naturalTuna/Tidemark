@@ -3,7 +3,6 @@
 //! functions to each row.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::error::{Result, SqlError, code};
@@ -185,7 +184,7 @@ impl Window {
     fn aggregate(&self, call: &AggCall, frame: &Bounds, p: &Partition) -> Result<Vec<Value>> {
         let mut out: Vec<Value> = Vec::with_capacity(p.rows.len());
         let mut acc = acc_init(call);
-        let mut seen = HashSet::new();
+        let mut seen = None;
         let (mut lo, mut hi) = (0, 0);
         let mut added = 0;
         for i in 0..p.rows.len() {

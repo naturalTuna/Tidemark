@@ -2,6 +2,7 @@
 //! from its inputs. Hash tables, sorts, and the inner side of nested loops
 //! are kept in memory (DESIGN r11: no spill).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -11,7 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::error::{Result, SqlError};
-use super::expr::{BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, in_set};
+use super::expr::{
+    BinOp, Expr, SubKind, SubPlan, SubResult, arith, compare, compare_nulls_last, in_set,
+};
+use super::keys::KeySet;
 use super::lock_rows::LockRows;
 use super::plan::{
     AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey, WindowCall, tid_value,
@@ -125,7 +129,11 @@ pub(super) const CHECK_EVERY: usize = 1024;
 /// equality, with NULLs equal to each other as in GROUP BY and DISTINCT)
 /// have equal bytes.
 pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
-    for v in vals {
+    vals.iter().for_each(|v| group_key_value(v, out));
+}
+
+fn group_key_value(v: &Value, out: &mut Vec<u8>) {
+    {
         match v {
             Value::Null => out.push(0),
             Value::Int2(x) => {
@@ -191,6 +199,19 @@ pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
             }
         }
     }
+}
+
+/// Puts the [`group_key`] of the values of `exprs` over `row` in `out`, in
+/// place of what it held. False if one is NULL.
+fn key_into(exprs: &[Expr], row: &[Value], out: &mut Vec<u8>) -> Result<bool> {
+    out.clear();
+    let mut no_null = true;
+    for e in exprs {
+        let v = e.eval_ref(row)?;
+        no_null &= !v.is_null();
+        group_key_value(&v, out);
+    }
+    Ok(no_null)
 }
 
 pub(super) fn eval_all(exprs: &[Expr], row: &[Value]) -> Result<Row> {
@@ -624,11 +645,18 @@ fn collect(op: &mut dyn Operator) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn joined(left: &[Value], right: &[Value]) -> Row {
-    let mut r = Vec::with_capacity(left.len() + right.len());
-    r.extend_from_slice(left);
-    r.extend_from_slice(right);
-    r
+/// Puts the values of `left` and then of `right` in `out`.
+fn join_into(left: &[Value], right: &[Value], out: &mut Row) {
+    out.clear();
+    out.reserve(left.len() + right.len());
+    out.extend_from_slice(left);
+    out.extend_from_slice(right);
+}
+
+/// Puts the values of `left` and then `width` NULLs in `out`.
+fn join_nulls(left: &[Value], width: usize, out: &mut Row) {
+    join_into(left, &[], out);
+    out.resize(left.len() + width, Value::Null);
 }
 
 /// The right input of a join, with which of its rows have matched (kept
@@ -658,16 +686,17 @@ impl Inner {
         }
     }
 
-    /// The next row nothing matched, with NULLs on the left.
-    fn next_unmatched(&mut self) -> Option<Row> {
+    /// Puts the next row nothing matched in `out`, with NULLs on the left.
+    fn next_unmatched(&mut self, out: &mut Row) -> bool {
         while let Some(&m) = self.matched.get(self.pos) {
             self.pos += 1;
             if !m {
-                let nulls = vec![Value::Null; self.left_width];
-                return Some(joined(&nulls, &self.rows[self.pos - 1]));
+                join_nulls(&[], self.left_width, out);
+                out.extend_from_slice(&self.rows[self.pos - 1]);
+                return true;
             }
         }
-        None
+        false
     }
 }
 
@@ -678,7 +707,9 @@ struct NestedLoop {
     right_width: usize,
     kind: JoinKind,
     on: Option<Expr>,
-    current: Option<Row>,
+    /// The left row being joined, if `active`.
+    current: Row,
+    active: bool,
     pos: usize,
     matched: bool,
     env: Arc<ExecEnv>,
@@ -686,33 +717,38 @@ struct NestedLoop {
 
 impl Operator for NestedLoop {
     fn next(&mut self) -> Result<Option<Row>> {
+        let mut row = Row::new();
+        Ok(self.next_into(&mut row)?.then_some(row))
+    }
+
+    fn next_into(&mut self, out: &mut Row) -> Result<bool> {
         loop {
-            let Some(l) = &self.current else {
-                match self.left.next()? {
-                    Some(r) => {
-                        self.current = Some(r);
-                        self.pos = 0;
-                        self.matched = false;
-                        continue;
-                    }
-                    None => return Ok(self.right.next_unmatched()),
+            if !self.active {
+                if !self.left.next_into(&mut self.current)? {
+                    return Ok(self.right.next_unmatched(out));
                 }
-            };
-            while self.pos < self.right.rows.len() {
+                self.active = true;
+                self.pos = 0;
+                self.matched = false;
+            }
+            join_into(&self.current, &[], out);
+            while let Some(right) = self.right.rows.get(self.pos) {
                 if self.pos.is_multiple_of(CHECK_EVERY) {
                     self.env.check()?;
                 }
-                let row = joined(l, &self.right.rows[self.pos]);
+                out.truncate(self.current.len());
+                out.extend_from_slice(right);
                 self.pos += 1;
-                if passes(&self.on, &row)? {
+                if passes(&self.on, out)? {
                     self.matched = true;
                     self.right.mark(self.pos - 1);
-                    return Ok(Some(row));
+                    return Ok(true);
                 }
             }
-            let l = self.current.take().unwrap_or_default();
+            self.active = false;
             if self.kind.keeps_left() && !self.matched {
-                return Ok(Some(joined(&l, &vec![Value::Null; self.right_width])));
+                join_nulls(&self.current, self.right_width, out);
+                return Ok(true);
             }
         }
     }
@@ -722,14 +758,27 @@ impl Operator for NestedLoop {
 struct HashJoin {
     left: Box<dyn Operator>,
     right: Inner,
-    /// The positions in `right` of the rows with each key.
-    table: HashMap<Vec<u8>, Vec<usize>>,
+    /// The keys of the right rows; at each one's number, the first row in
+    /// `right` with it.
+    keys: KeySet,
+    first: Vec<usize>,
+    /// For each right row, the next one with the same key ([`NO_ROW`]:
+    /// none).
+    next: Vec<usize>,
     right_width: usize,
     kind: JoinKind,
     left_keys: Vec<Expr>,
     residual: Option<Expr>,
-    pending: std::vec::IntoIter<Row>,
+    /// The left row being joined, if `active`; the next right row with its
+    /// key; and whether one before was joined to it.
+    current: Row,
+    active: bool,
+    at: usize,
+    matched: bool,
+    key: Vec<u8>,
 }
+
+const NO_ROW: usize = usize::MAX;
 
 impl HashJoin {
     fn new(
@@ -742,59 +791,78 @@ impl HashJoin {
         residual: Option<Expr>,
     ) -> Result<Self> {
         let mut rows = Vec::new();
-        let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut keys = KeySet::default();
+        let (mut first, mut last, mut next) = (Vec::new(), Vec::new(), Vec::new());
+        let mut key = Vec::new();
         while let Some(r) = right.next()? {
-            let k = eval_all(right_keys, &r)?;
             // NULL never equals anything.
-            let null = k.iter().any(Value::is_null);
-            if !null {
-                let mut key = Vec::new();
-                group_key(&k, &mut key);
-                table.entry(key).or_default().push(rows.len());
+            let can_match = key_into(right_keys, &r, &mut key)?;
+            if can_match {
+                let (number, new) = keys.insert(&key);
+                if new {
+                    first.push(rows.len());
+                    last.push(rows.len());
+                } else {
+                    next[last[number]] = rows.len();
+                    last[number] = rows.len();
+                }
             }
-            if !null || kind.keeps_right() {
+            if can_match || kind.keeps_right() {
                 rows.push(r);
+                next.push(NO_ROW);
             }
         }
         Ok(Self {
             left,
             right: Inner::new(rows, kind, left_width),
-            table,
+            keys,
+            first,
+            next,
             right_width,
             kind,
             left_keys,
             residual,
-            pending: Vec::new().into_iter(),
+            current: Row::new(),
+            active: false,
+            at: NO_ROW,
+            matched: false,
+            key,
         })
     }
 }
 
 impl Operator for HashJoin {
     fn next(&mut self) -> Result<Option<Row>> {
+        let mut row = Row::new();
+        Ok(self.next_into(&mut row)?.then_some(row))
+    }
+
+    fn next_into(&mut self, out: &mut Row) -> Result<bool> {
         loop {
-            if let Some(r) = self.pending.next() {
-                return Ok(Some(r));
-            }
-            let Some(l) = self.left.next()? else {
-                return Ok(self.right.next_unmatched());
-            };
-            let k = eval_all(&self.left_keys, &l)?;
-            let mut out = Vec::new();
-            if !k.iter().any(Value::is_null) {
-                let mut key = Vec::new();
-                group_key(&k, &mut key);
-                for &i in self.table.get(&key).into_iter().flatten() {
-                    let row = joined(&l, &self.right.rows[i]);
-                    if passes(&self.residual, &row)? {
-                        self.right.mark(i);
-                        out.push(row);
-                    }
+            while self.at != NO_ROW {
+                let i = self.at;
+                self.at = self.next[i];
+                join_into(&self.current, &self.right.rows[i], out);
+                if passes(&self.residual, out)? {
+                    self.matched = true;
+                    self.right.mark(i);
+                    return Ok(true);
                 }
             }
-            if out.is_empty() && self.kind.keeps_left() {
-                out.push(joined(&l, &vec![Value::Null; self.right_width]));
+            if std::mem::take(&mut self.active) && self.kind.keeps_left() && !self.matched {
+                join_nulls(&self.current, self.right_width, out);
+                return Ok(true);
             }
-            self.pending = out.into_iter();
+            if !self.left.next_into(&mut self.current)? {
+                return Ok(self.right.next_unmatched(out));
+            }
+            self.active = true;
+            self.matched = false;
+            if key_into(&self.left_keys, &self.current, &mut self.key)?
+                && let Some(number) = self.keys.get(&self.key)
+            {
+                self.at = self.first[number];
+            }
         }
     }
 }
@@ -809,17 +877,59 @@ pub(super) enum Acc {
         sum: f64,
         n: i64,
     },
-    /// sum(int8) and sum(numeric), accumulated exactly.
-    SumNumeric(Option<Numeric>),
+    /// sum(int8) and sum(numeric).
+    SumNumeric(Exact),
     /// avg of integers and numerics: exact sum over the count.
-    AvgNumeric {
-        sum: Numeric,
-        n: i64,
-    },
+    AvgNumeric(Exact),
     MinMax(Option<Value>),
     Bool(Option<bool>),
     /// Value, separator and sort keys of each row.
     Strings(Vec<Piece>),
+}
+
+/// An exact sum of integers and numerics. The integers are added up as
+/// such: no number of rows overflows 128 bits.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Exact {
+    ints: i128,
+    numerics: Option<Numeric>,
+    /// How many values were added.
+    n: i64,
+}
+
+impl Exact {
+    fn add(&mut self, v: &Value) -> Result<()> {
+        match v {
+            Value::Int2(x) => self.ints += i128::from(*x),
+            Value::Int4(x) => self.ints += i128::from(*x),
+            Value::Int8(x) => self.ints += i128::from(*x),
+            Value::Numeric(x) => {
+                self.numerics = Some(match &self.numerics {
+                    None => x.clone(),
+                    Some(sum) => sum.add(x)?,
+                });
+            }
+            _ => return Err(SqlError::internal("numeric aggregate of a non-number")),
+        }
+        self.n += 1;
+        Ok(())
+    }
+
+    /// `None` if nothing was added.
+    fn sum(self) -> Result<Option<Numeric>> {
+        if self.n == 0 {
+            return Ok(None);
+        }
+        let ints = || match i64::try_from(self.ints) {
+            Ok(x) => Ok(Numeric::from_i64(x)),
+            Err(_) => Numeric::parse(&self.ints.to_string()),
+        };
+        Ok(Some(match self.numerics {
+            None => ints()?,
+            Some(sum) if self.ints == 0 => sum,
+            Some(sum) => sum.add(&ints()?)?,
+        }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -834,14 +944,11 @@ pub(super) fn acc_init(call: &AggCall) -> Acc {
         AggFunc::CountStar | AggFunc::Count => Acc::Count(0),
         AggFunc::Sum => match call.ty {
             DataType::Float8 => Acc::SumFloat(None),
-            DataType::Numeric(_) => Acc::SumNumeric(None),
+            DataType::Numeric(_) => Acc::SumNumeric(Exact::default()),
             _ => Acc::SumInt(None),
         },
         AggFunc::Avg => match call.ty {
-            DataType::Numeric(_) => Acc::AvgNumeric {
-                sum: Numeric::zero(),
-                n: 0,
-            },
+            DataType::Numeric(_) => Acc::AvgNumeric(Exact::default()),
             _ => Acc::Avg { sum: 0.0, n: 0 },
         },
         AggFunc::Min | AggFunc::Max => Acc::MinMax(None),
@@ -851,28 +958,13 @@ pub(super) fn acc_init(call: &AggCall) -> Acc {
 }
 
 fn float_add(a: f64, b: f64) -> Result<f64> {
-    let sum = Expr::Binary {
-        op: BinOp::Add,
-        l: Box::new(Expr::Const(Value::Float8(a))),
-        r: Box::new(Expr::Const(Value::Float8(b))),
-    };
-    match sum.eval(&[])? {
+    match arith(BinOp::Add, &Value::Float8(a), &Value::Float8(b))? {
         Value::Float8(x) => Ok(x),
         _ => Err(SqlError::internal("float addition")),
     }
 }
 
-fn as_numeric(v: Value) -> Result<Numeric> {
-    match v {
-        Value::Int2(x) => Ok(Numeric::from_i64(i64::from(x))),
-        Value::Int4(x) => Ok(Numeric::from_i64(i64::from(x))),
-        Value::Int8(x) => Ok(Numeric::from_i64(x)),
-        Value::Numeric(n) => Ok(n),
-        _ => Err(SqlError::internal("numeric aggregate of a non-number")),
-    }
-}
-
-fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
+fn acc_add(acc: &mut Acc, func: AggFunc, v: &Value) -> Result<()> {
     if func != AggFunc::CountStar && v.is_null() {
         return Ok(()); // aggregates skip NULL inputs
     }
@@ -880,9 +972,9 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
         Acc::Count(n) => *n += 1,
         Acc::SumInt(s) => {
             let x = match v {
-                Value::Int2(x) => i64::from(x),
-                Value::Int4(x) => i64::from(x),
-                Value::Int8(x) => x,
+                Value::Int2(x) => i64::from(*x),
+                Value::Int4(x) => i64::from(*x),
+                Value::Int8(x) => *x,
                 _ => return Err(SqlError::internal("sum of a non-integer")),
             };
             let cur = s.unwrap_or(0);
@@ -897,34 +989,24 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
             let Value::Float8(x) = v else {
                 return Err(SqlError::internal("sum of a non-float"));
             };
-            *s = Some(float_add(s.unwrap_or(0.0), x)?);
+            *s = Some(float_add(s.unwrap_or(0.0), *x)?);
         }
         Acc::Avg { sum, n } => {
             let Value::Float8(x) = v else {
                 return Err(SqlError::internal("avg of a non-float"));
             };
-            *sum = float_add(*sum, x)?;
+            *sum = float_add(*sum, *x)?;
             *n += 1;
         }
-        Acc::SumNumeric(s) => {
-            let x = as_numeric(v)?;
-            *s = Some(match s.take() {
-                None => x,
-                Some(cur) => cur.add(&x)?,
-            });
-        }
-        Acc::AvgNumeric { sum, n } => {
-            *sum = sum.add(&as_numeric(v)?)?;
-            *n += 1;
-        }
+        Acc::SumNumeric(sum) | Acc::AvgNumeric(sum) => sum.add(v)?,
         Acc::Bool(cur) => {
             let Value::Bool(b) = v else {
                 return Err(SqlError::internal("bool_and of a non-boolean"));
             };
             *cur = Some(match (*cur, func) {
-                (None, _) => b,
-                (Some(c), AggFunc::BoolAnd) => c && b,
-                (Some(c), _) => c || b,
+                (None, _) => *b,
+                (Some(c), AggFunc::BoolAnd) => c && *b,
+                (Some(c), _) => c || *b,
             });
         }
         Acc::Strings(_) => return Err(SqlError::internal("string_agg without a separator")),
@@ -932,7 +1014,7 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
             let replace = match cur {
                 None => true,
                 Some(c) => {
-                    let o = compare(&v, c).unwrap_or(Ordering::Equal);
+                    let o = compare(v, c).unwrap_or(Ordering::Equal);
                     if func == AggFunc::Min {
                         o == Ordering::Less
                     } else {
@@ -941,7 +1023,7 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
                 }
             };
             if replace {
-                *cur = Some(v);
+                *cur = Some(v.clone());
             }
         }
     }
@@ -982,9 +1064,14 @@ pub(super) fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
         Acc::SumFloat(s) => s.map_or(Value::Null, Value::Float8),
         Acc::Avg { n: 0, .. } => Value::Null,
         Acc::Avg { sum, n } => Value::Float8(sum / n as f64),
-        Acc::SumNumeric(s) => s.map_or(Value::Null, Value::Numeric),
-        Acc::AvgNumeric { n: 0, .. } => Value::Null,
-        Acc::AvgNumeric { sum, n } => Value::Numeric(sum.div(&Numeric::from_i64(n))?),
+        Acc::SumNumeric(s) => s.sum()?.map_or(Value::Null, Value::Numeric),
+        Acc::AvgNumeric(s) => {
+            let n = Numeric::from_i64(s.n);
+            match s.sum()? {
+                Some(sum) => Value::Numeric(sum.div(&n)?),
+                None => Value::Null,
+            }
+        }
         Acc::MinMax(v) => v.unwrap_or(Value::Null),
     })
 }
@@ -993,7 +1080,7 @@ pub(super) fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
 /// aggregate has had.
 pub(super) fn acc_row(
     acc: &mut Acc,
-    seen: &mut HashSet<Vec<u8>>,
+    seen: &mut Option<KeySet>,
     call: &AggCall,
     row: &[Value],
 ) -> Result<()> {
@@ -1001,51 +1088,53 @@ pub(super) fn acc_row(
         return Ok(());
     }
     let v = match &call.arg {
-        Some(a) => a.eval(row)?,
-        None => Value::Null,
+        Some(a) => a.eval_ref(row)?,
+        None => Cow::Owned(Value::Null),
     };
-    let separator = match &call.separator {
-        Some(s) => s.eval(row)?,
-        None => Value::Null,
-    };
-    if call.distinct {
-        if v.is_null() {
-            return Ok(());
+    if call.distinct || call.separator.is_some() {
+        let separator = match &call.separator {
+            Some(s) => s.eval(row)?,
+            None => Value::Null,
+        };
+        if call.distinct {
+            if v.is_null() {
+                return Ok(());
+            }
+            let mut dk = Vec::new();
+            group_key_value(&v, &mut dk);
+            if call.separator.is_some() {
+                group_key_value(&separator, &mut dk);
+            }
+            if !seen.get_or_insert_default().insert(&dk).1 {
+                return Ok(());
+            }
         }
-        let mut dk = Vec::new();
-        group_key(std::slice::from_ref(&v), &mut dk);
-        if call.separator.is_some() {
-            group_key(std::slice::from_ref(&separator), &mut dk);
-        }
-        if !seen.insert(dk) {
+        if let Acc::Strings(pieces) = acc {
+            if let Value::Text(text) = v.into_owned() {
+                pieces.push(Piece {
+                    text,
+                    separator: match separator {
+                        Value::Text(s) => s,
+                        _ => String::new(),
+                    },
+                    keys: call
+                        .order
+                        .iter()
+                        .map(|k| k.expr.eval(row))
+                        .collect::<Result<_>>()?,
+                });
+            }
             return Ok(());
         }
     }
-    if let Acc::Strings(pieces) = acc {
-        if let Value::Text(text) = v {
-            pieces.push(Piece {
-                text,
-                separator: match separator {
-                    Value::Text(s) => s,
-                    _ => String::new(),
-                },
-                keys: call
-                    .order
-                    .iter()
-                    .map(|k| k.expr.eval(row))
-                    .collect::<Result<_>>()?,
-            });
-        }
-        return Ok(());
-    }
-    acc_add(acc, call.func, v)
+    acc_add(acc, call.func, &v)
 }
 
 struct Group {
     keys: Row,
     accs: Vec<Acc>,
     /// Seen argument values of DISTINCT aggregates.
-    seen: Vec<HashSet<Vec<u8>>>,
+    seen: Vec<Option<KeySet>>,
 }
 
 /// Hash aggregation, computed fully when first pulled.
@@ -1058,33 +1147,34 @@ struct Aggregate {
 
 impl Aggregate {
     fn compute(&mut self, mut input: Box<dyn Operator>) -> Result<Vec<Row>> {
-        let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut groups: Vec<Group> = Vec::new();
         let new_group = |keys: Row, aggs: &[AggCall]| Group {
             keys,
             accs: aggs.iter().map(acc_init).collect(),
-            seen: vec![HashSet::new(); aggs.len()],
+            seen: vec![None; aggs.len()],
         };
-        if self.group_by.is_empty() {
+        // Each group at the number of its key.
+        let mut keys = KeySet::default();
+        let mut groups: Vec<Group> = Vec::new();
+        let one = self.group_by.is_empty();
+        if one {
             groups.push(new_group(Vec::new(), &self.aggs));
-            index.insert(Vec::new(), 0);
         }
         let mut row = Row::new();
+        let mut key = Vec::new();
         while input.next_into(&mut row)? {
-            let keys = eval_all(&self.group_by, &row)?;
-            let mut k = Vec::new();
-            group_key(&keys, &mut k);
-            let gi = match index.get(&k) {
-                Some(&i) => i,
-                None => {
-                    groups.push(new_group(keys, &self.aggs));
-                    index.insert(k, groups.len() - 1);
-                    groups.len() - 1
+            let number = if one {
+                0
+            } else {
+                key_into(&self.group_by, &row, &mut key)?;
+                let (number, new) = keys.insert(&key);
+                if new {
+                    groups.push(new_group(eval_all(&self.group_by, &row)?, &self.aggs));
                 }
+                number
             };
-            let g = &mut groups[gi];
-            for (i, call) in self.aggs.iter().enumerate() {
-                acc_row(&mut g.accs[i], &mut g.seen[i], call, &row)?;
+            let g = &mut groups[number];
+            for ((acc, seen), call) in g.accs.iter_mut().zip(&mut g.seen).zip(&self.aggs) {
+                acc_row(acc, seen, call, &row)?;
             }
         }
         groups
@@ -1114,38 +1204,43 @@ struct Sort {
     input: Option<Box<dyn Operator>>,
     keys: Vec<SortKey>,
     top: Option<u64>,
-    out: std::vec::IntoIter<Row>,
+    rows: Vec<Row>,
+    /// The places in `rows` of those not returned yet, in order.
+    order: std::vec::IntoIter<usize>,
+}
+
+/// Orders two values of one sort key.
+fn compare_key(x: &Value, y: &Value, k: &SortKey) -> Ordering {
+    match (x.is_null(), y.is_null()) {
+        (true, true) => Ordering::Equal,
+        (false, false) => {
+            let o = compare_nulls_last(x, y);
+            if k.desc { o.reverse() } else { o }
+        }
+        (x_null, _) if x_null == k.nulls_first => Ordering::Less,
+        _ => Ordering::Greater,
+    }
 }
 
 /// Orders two rows' sort key values.
 pub(super) fn compare_keys(a: &[Value], b: &[Value], keys: &[SortKey]) -> Ordering {
-    for (k, (x, y)) in keys.iter().zip(a.iter().zip(b)) {
-        let o = match (x.is_null(), y.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if k.nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (false, true) => {
-                if k.nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (false, false) => {
-                let o = compare_nulls_last(x, y);
-                if k.desc { o.reverse() } else { o }
-            }
-        };
-        if o != Ordering::Equal {
-            return o;
-        }
+    keys.iter()
+        .zip(a.iter().zip(b))
+        .map(|(k, (x, y))| compare_key(x, y, k))
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+/// Orders `row` against the sort key values `b`.
+fn compare_row(row: &[Value], b: &[Value], keys: &[SortKey]) -> Result<Ordering> {
+    let mut o = Ordering::Equal;
+    // Every key is evaluated, so that an error in one does not depend on
+    // the other rows.
+    for (k, y) in keys.iter().zip(b) {
+        let x = k.expr.eval_ref(row)?;
+        o = o.then_with(|| compare_key(&x, y, k));
     }
-    Ordering::Equal
+    Ok(o)
 }
 
 /// The values of the sort keys for a row.
@@ -1171,11 +1266,10 @@ fn top_rows(input: &mut dyn Operator, keys: &[SortKey], n: usize) -> Result<Vec<
     };
     let mut row = Row::new();
     while input.next_into(&mut row)? {
-        let key = sort_key(&row, keys)?;
-        if cut && compare_keys(&key, &kept[n - 1].0, keys) != Ordering::Less {
+        if cut && compare_row(&row, &kept[n - 1].0, keys)? != Ordering::Less {
             continue;
         }
-        kept.push((key, std::mem::take(&mut row)));
+        kept.push((sort_key(&row, keys)?, std::mem::take(&mut row)));
         if kept.len() >= most {
             shrink(&mut kept);
             cut = true;
@@ -1185,43 +1279,149 @@ fn top_rows(input: &mut dyn Operator, keys: &[SortKey], n: usize) -> Result<Vec<
     Ok(kept.into_iter().map(|(_, r)| r).collect())
 }
 
-fn sort_rows(rows: Vec<Row>, keys: &[SortKey]) -> Result<Vec<Row>> {
-    let mut keyed = rows
-        .into_iter()
-        .map(|r| Ok((sort_key(&r, keys)?, r)))
-        .collect::<Result<Vec<_>>>()?;
-    keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, keys));
-    Ok(keyed.into_iter().map(|(_, r)| r).collect())
+/// The start of a sort key's value, for [`sort_order`]: where two rows
+/// differ in it, that is their order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Lead {
+    /// NULLs before (0) or after (2) the other values (1).
+    class: u8,
+    bits: u64,
+}
+
+impl Lead {
+    /// Also returns whether equal leads mean equal values.
+    fn new(v: &Value, key: &SortKey) -> (Self, bool) {
+        const SIGN: u64 = 1 << 63;
+        let int = |x: i64| (x as u64 ^ SIGN, true);
+        let bytes = |b: &[u8]| {
+            let mut w = [0; 8];
+            let n = b.len().min(8);
+            w[..n].copy_from_slice(&b[..n]);
+            (u64::from_be_bytes(w), false)
+        };
+        let (bits, exact) = match v {
+            Value::Null => {
+                let class = if key.nulls_first { 0 } else { 2 };
+                return (Self { class, bits: 0 }, true);
+            }
+            Value::Int2(x) => int(i64::from(*x)),
+            Value::Int4(x) | Value::Date(x) => int(i64::from(*x)),
+            Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => int(*x),
+            Value::Bool(b) => int(i64::from(*b)),
+            // Above all others, and -0 equals 0.
+            Value::Float8(x) if x.is_nan() => (u64::MAX, true),
+            Value::Float8(x) => {
+                let b = if *x == 0.0 { 0 } else { x.to_bits() };
+                (if b & SIGN != 0 { !b } else { b | SIGN }, true)
+            }
+            Value::Text(s) => bytes(s.as_bytes()),
+            Value::Bpchar(s) => bytes(crate::types::unpadded(s).as_bytes()),
+            Value::Bytea(b) => bytes(b),
+            Value::Uuid(u) => bytes(u),
+            Value::Numeric(_) => (0, false),
+        };
+        let bits = if key.desc { !bits } else { bits };
+        (Self { class: 1, bits }, exact)
+    }
+}
+
+/// The order of `rows` by `keys`, equal rows as they came. Sorts numbers
+/// with the start of the first key beside them, so most comparisons look at
+/// no row.
+fn sort_order(rows: &[Row], keys: &[SortKey]) -> Result<Vec<usize>> {
+    // The values of the keys that are not columns, row by row.
+    let computed: Vec<&SortKey> = (keys.iter())
+        .filter(|k| !matches!(k.expr, Expr::Column(_)))
+        .collect();
+    let mut values = Vec::with_capacity(rows.len() * computed.len());
+    for r in rows {
+        for k in &computed {
+            values.push(k.expr.eval(r)?);
+        }
+    }
+    let mut n = 0;
+    let places: Vec<(&SortKey, Option<usize>)> = keys
+        .iter()
+        .map(|k| match k.expr {
+            Expr::Column(_) => (k, None),
+            _ => {
+                n += 1;
+                (k, Some(n - 1))
+            }
+        })
+        .collect();
+    let value = |row: usize, (k, place): (&SortKey, Option<usize>)| match (place, &k.expr) {
+        (Some(p), _) => values.get(row * computed.len() + p),
+        (None, Expr::Column(c)) => rows[row].get(*c),
+        _ => None,
+    };
+    let mut exact = keys.len() == 1;
+    let mut order = Vec::with_capacity(rows.len());
+    for row in 0..rows.len() {
+        let mut lead = Lead { class: 0, bits: 0 };
+        if let Some(&p) = places.first() {
+            let v = value(row, p).ok_or_else(|| SqlError::internal("column index out of range"))?;
+            let (l, e) = Lead::new(v, p.0);
+            lead = l;
+            exact &= e;
+        }
+        order.push((lead, row));
+    }
+    order.sort_unstable_by(|(a, i), (b, j)| {
+        let mut o = a.cmp(b);
+        if o.is_eq() && !exact {
+            o = (places.iter())
+                .map(|&p| match (value(*i, p), value(*j, p)) {
+                    (Some(x), Some(y)) => compare_key(x, y, p.0),
+                    _ => Ordering::Equal,
+                })
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal);
+        }
+        o.then(i.cmp(j))
+    });
+    Ok(order.into_iter().map(|(_, row)| row).collect())
 }
 
 impl Operator for Sort {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(mut input) = self.input.take() {
-            let rows = match self.top.and_then(|n| usize::try_from(n).ok()) {
-                Some(n) => top_rows(input.as_mut(), &self.keys, n)?,
-                None => sort_rows(collect(input.as_mut())?, &self.keys)?,
-            };
-            self.out = rows.into_iter();
+            match self.top.and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => {
+                    self.rows = top_rows(input.as_mut(), &self.keys, n)?;
+                    self.order = (0..self.rows.len()).collect::<Vec<_>>().into_iter();
+                }
+                None => {
+                    self.rows = collect(input.as_mut())?;
+                    self.order = sort_order(&self.rows, &self.keys)?.into_iter();
+                }
+            }
         }
-        Ok(self.out.next())
+        Ok(self.order.next().map(|i| std::mem::take(&mut self.rows[i])))
     }
 }
 
 struct Distinct {
     input: Box<dyn Operator>,
-    seen: HashSet<Vec<u8>>,
+    seen: KeySet,
+    key: Vec<u8>,
 }
 
 impl Operator for Distinct {
     fn next(&mut self) -> Result<Option<Row>> {
-        while let Some(row) = self.input.next()? {
-            let mut k = Vec::new();
-            group_key(&row, &mut k);
-            if self.seen.insert(k) {
-                return Ok(Some(row));
+        let mut row = Row::new();
+        Ok(self.next_into(&mut row)?.then_some(row))
+    }
+
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        while self.input.next_into(row)? {
+            self.key.clear();
+            group_key(row, &mut self.key);
+            if self.seen.insert(&self.key).1 {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -1280,36 +1480,46 @@ impl Operator for Append {
 struct SetOp {
     left: Box<dyn Operator>,
     right: Option<Box<dyn Operator>>,
-    counts: HashMap<Vec<u8>, u64>,
+    /// The right input's rows, and at each one's number how often it came
+    /// (with ALL, less those matched so far).
+    keys: KeySet,
+    counts: Vec<u64>,
     /// Left rows already returned or decided (without ALL).
-    seen: HashSet<Vec<u8>>,
+    seen: KeySet,
     except: bool,
     all: bool,
 }
 
 impl Operator for SetOp {
     fn next(&mut self) -> Result<Option<Row>> {
+        let mut k = Vec::new();
         if let Some(mut right) = self.right.take() {
-            while let Some(row) = right.next()? {
-                let mut k = Vec::new();
+            let mut row = Row::new();
+            while right.next_into(&mut row)? {
+                k.clear();
                 group_key(&row, &mut k);
-                *self.counts.entry(k).or_default() += 1;
+                let (number, new) = self.keys.insert(&k);
+                if new {
+                    self.counts.push(0);
+                }
+                self.counts[number] += 1;
             }
         }
-        while let Some(row) = self.left.next()? {
-            let mut k = Vec::new();
+        let mut row = Row::new();
+        while self.left.next_into(&mut row)? {
+            k.clear();
             group_key(&row, &mut k);
-            let on_right = match self.counts.get_mut(&k) {
-                Some(n) if *n > 0 => {
+            let on_right = match self.keys.get(&k) {
+                Some(number) if self.counts[number] > 0 => {
                     // With ALL each right row matches one left row.
                     if self.all {
-                        *n -= 1;
+                        self.counts[number] -= 1;
                     }
                     true
                 }
                 _ => false,
             };
-            if on_right != self.except && (self.all || self.seen.insert(k)) {
+            if on_right != self.except && (self.all || self.seen.insert(&k).1) {
                 return Ok(Some(row));
             }
         }
@@ -1347,7 +1557,7 @@ struct RecursiveUnion {
     id: usize,
     distinct: bool,
     /// UNION: the rows produced so far.
-    seen: HashSet<Vec<u8>>,
+    seen: KeySet,
     /// The rows of the round being produced: the next round reads them.
     produced: Vec<Row>,
     round: Option<Round>,
@@ -1375,7 +1585,7 @@ impl RecursiveUnion {
         if self.distinct {
             let mut k = Vec::new();
             group_key(row, &mut k);
-            if !self.seen.insert(k) {
+            if !self.seen.insert(&k).1 {
                 return false;
             }
         }
@@ -1586,7 +1796,8 @@ fn build_for(
                 right_width: right.width(),
                 kind: *kind,
                 on: on.clone(),
-                current: None,
+                current: Row::new(),
+                active: false,
                 pos: 0,
                 matched: false,
                 env: env.clone(),
@@ -1653,11 +1864,13 @@ fn build_for(
                 need.and(keys.iter().map(|k| &k.expr)),
             )?),
             keys: keys.clone(),
-            out: Vec::new().into_iter(),
+            rows: Vec::new(),
+            order: Vec::new().into_iter(),
         }),
         Plan::Distinct { input } => Box::new(Distinct {
             input: build_with(input, env, ins.as_deref_mut())?,
-            seen: HashSet::new(),
+            seen: KeySet::default(),
+            key: Vec::new(),
         }),
         Plan::Limit {
             input,
@@ -1689,8 +1902,9 @@ fn build_for(
         } => Box::new(SetOp {
             left: build_with(left, env, ins.as_deref_mut())?,
             right: Some(build_with(right, env, ins.as_deref_mut())?),
-            counts: HashMap::new(),
-            seen: HashSet::new(),
+            keys: KeySet::default(),
+            counts: Vec::new(),
+            seen: KeySet::default(),
             except: *except,
             all: *all,
         }),
@@ -1711,7 +1925,7 @@ fn build_for(
                 step: (**step).clone(),
                 id: *id,
                 distinct: *distinct,
-                seen: HashSet::new(),
+                seen: KeySet::default(),
                 produced: Vec::new(),
                 round: None,
                 env: env.clone(),
@@ -1941,5 +2155,99 @@ mod seen_tests {
         assert!(!s.insert(tid(1, 2)));
         assert!(!s.insert(tid(1, 1)));
         assert!(!s.insert(tid(2, 1)));
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Values of one type, close enough together to repeat and to share
+    /// their beginnings.
+    fn column(kind: u8) -> BoxedStrategy<Value> {
+        let v = match kind {
+            0 => (-3i32..3).prop_map(Value::Int4).boxed(),
+            1 => prop_oneof![Just(i64::MIN), Just(i64::MAX), -2i64..2]
+                .prop_map(Value::Int8)
+                .boxed(),
+            2 => prop_oneof![
+                Just(f64::NAN),
+                Just(-f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                Just(-0.0),
+                Just(0.0),
+                -2.0..2.0f64
+            ]
+            .prop_map(Value::Float8)
+            .boxed(),
+            3 => "(abcdefg)?[a-b\u{0}\u{ff}]{0,3}"
+                .prop_map(Value::Text)
+                .boxed(),
+            4 => "[ab ]{0,3}".prop_map(Value::Bpchar).boxed(),
+            5 => prop::collection::vec(0u8..2, 0..10)
+                .prop_map(Value::Bytea)
+                .boxed(),
+            6 => any::<bool>().prop_map(Value::Bool).boxed(),
+            _ => (-300i64..300)
+                .prop_map(|x| Value::Numeric(Numeric::from_i64(x)))
+                .boxed(),
+        };
+        prop_oneof![1 => Just(Value::Null), 6 => v].boxed()
+    }
+
+    fn rows() -> impl Strategy<Value = Vec<Row>> {
+        (0u8..8, 0u8..8).prop_flat_map(|(a, b)| {
+            let row = (column(a), column(b)).prop_map(|(a, b)| vec![a, b]);
+            prop::collection::vec(row, 0..60)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #[test]
+        fn sorting_by_leads_is_a_stable_sort(
+            rows in rows(),
+            flags in any::<[bool; 4]>(),
+            two in any::<bool>(),
+            computed in any::<bool>(),
+        ) {
+            let key = |i: usize, desc, nulls_first| SortKey {
+                // Coalesce of one argument: a key that is not a column.
+                expr: match computed && i == 0 {
+                    true => Expr::Coalesce(vec![Expr::Column(i)]),
+                    false => Expr::Column(i),
+                },
+                desc,
+                nulls_first,
+            };
+            let mut keys = vec![key(0, flags[0], flags[1])];
+            if two {
+                keys.push(key(1, flags[2], flags[3]));
+            }
+            let mut expected: Vec<usize> = (0..rows.len()).collect();
+            expected.sort_by(|&a, &b| compare_keys(&rows[a], &rows[b], &keys));
+            prop_assert_eq!(sort_order(&rows, &keys).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn integers_add_up_beyond_64_bits() {
+        let mut s = Exact::default();
+        for _ in 0..3 {
+            s.add(&Value::Int8(i64::MAX)).unwrap();
+        }
+        assert_eq!(
+            s.clone().sum().unwrap().unwrap().to_string(),
+            "27670116110564327421"
+        );
+        s.add(&Value::Numeric(Numeric::parse("0.50").unwrap()))
+            .unwrap();
+        assert_eq!(
+            s.sum().unwrap().unwrap().to_string(),
+            "27670116110564327421.50"
+        );
+        assert!(Exact::default().sum().unwrap().is_none());
     }
 }

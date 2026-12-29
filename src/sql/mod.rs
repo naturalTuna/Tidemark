@@ -15,6 +15,7 @@ pub mod copy;
 pub mod exec;
 pub mod explain;
 pub mod funcs;
+mod keys;
 mod lock_rows;
 pub mod params;
 pub mod plan;

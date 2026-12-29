@@ -935,3 +935,82 @@ fn char_answers_as_postgres() {
         ],
     );
 }
+#[test]
+fn now_answers_as_postgres() {
+    check(
+        "create table d (id int, ts timestamp, tz timestamptz default now(), dt date); insert into d values (1, '2020-01-01', '2020-01-01', '2020-01-01'), (2, '2100-01-01', '2100-01-01', '2100-01-01');",
+        &[
+            ("select id from d where ts < now()", "1"),
+            ("select id from d where tz > now()", "2"),
+            ("select id from d where dt < now()", "1"),
+            ("select id from d where dt < current_date", "1"),
+            (
+                "select id from d where ts < localtimestamp and tz < localtimestamp",
+                "1",
+            ),
+            (
+                "select now() = current_timestamp, now() = localtimestamp, now()::date = current_date, now()::timestamp = localtimestamp",
+                "t|t|t|t",
+            ),
+            (
+                "select date_trunc('day', now()) = current_date, date_trunc('day', localtimestamp) = current_date",
+                "t|t",
+            ),
+            (
+                "select extract(year from now()) = extract(year from current_date)",
+                "t",
+            ),
+            (
+                "insert into d (id, ts, dt) values (3, now(), now()) returning tz = now(), ts = now(), dt = current_date",
+                "t|t|t",
+            ),
+            (
+                "update d set ts = now() where id = 3 returning ts = localtimestamp",
+                "t",
+            ),
+            ("select coalesce(ts, now()) = ts from d where id = 1", "t"),
+            (
+                "select case when id = 1 then ts else now() end = ts from d where id = 1",
+                "t",
+            ),
+            (
+                "select count(*) from (select ts from d union select now()) x",
+                "4",
+            ),
+            ("select greatest(now(), '2000-01-01') = now()", "t"),
+            (
+                "select right(now()::text, 3), length(localtimestamp::text) >= 19",
+                "+00|t",
+            ),
+        ],
+    );
+}
+
+/// An index on either timestamp type serves a comparison with now() and
+/// with localtimestamp.
+#[test]
+fn now_bounds_an_index_scan() {
+    let db = super::tests::db();
+    let mut s = db.session();
+    s.execute(
+        "CREATE TABLE t (id int, a timestamp, b timestamptz); \
+         CREATE INDEX ta ON t (a); CREATE INDEX tb ON t (b DESC); \
+         INSERT INTO t VALUES (1, '2020-01-01', '2020-01-01'), (2, '2100-01-01', '2100-01-01')",
+    )
+    .unwrap();
+    for (cond, index) in [
+        ("a < now()", "ta"),
+        ("a < localtimestamp", "ta"),
+        ("b < now()", "tb"),
+        ("b < localtimestamp", "tb"),
+        ("a = timestamptz '2020-01-01'", "ta"),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {cond}");
+        let plan = super::func_tests::answer(&mut s, &format!("EXPLAIN {sql}"));
+        assert!(
+            plan.contains(&format!("Index Scan using {index} on t")) && plan.contains("Index Cond"),
+            "{cond}: {plan}"
+        );
+        assert_eq!(super::func_tests::answer(&mut s, &sql), "1", "{cond}");
+    }
+}

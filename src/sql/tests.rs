@@ -2036,10 +2036,12 @@ fn now_is_the_transaction_start() {
         &mut s,
         "SELECT now(), CURRENT_TIMESTAMP, transaction_timestamp(), LOCALTIMESTAMP",
     );
-    assert!(a[0].iter().all(|v| *v == a[0][0]), "{a:?}");
+    let (now, local) = (a[0][0].clone(), a[0][3].clone());
+    assert_eq!(now, format!("{local}+00"));
+    assert!(a[0][..3].iter().all(|v| *v == now), "{a:?}");
     std::thread::sleep(Duration::from_millis(5));
     ok(&mut s, "INSERT INTO h VALUES (CURRENT_TIMESTAMP)");
-    assert_eq!(q(&mut s, "SELECT t FROM h"), vec![vec![a[0][0].clone()]]);
+    assert_eq!(q(&mut s, "SELECT t FROM h"), vec![vec![local]]);
     ok(&mut s, "COMMIT");
     std::thread::sleep(Duration::from_millis(5));
     let b = q(&mut s, "SELECT now() > t FROM h");

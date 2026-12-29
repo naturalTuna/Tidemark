@@ -262,9 +262,9 @@ fn cast_param(values: &[Value], i: usize, to: DataType, mode: CastMode) -> Resul
 pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Result<Expr> {
     match e {
         Expr::Param(i) => Ok(Expr::Const(value(values, *i)?)),
-        Expr::TxnStart => Ok(Expr::Const(Value::Timestamp(now))),
+        Expr::TxnStart => Ok(Expr::Const(Value::TimestampTz(now))),
         Expr::Cast { arg, to, mode } if matches!(**arg, Expr::TxnStart) => {
-            Ok(Expr::Const(cast(Value::Timestamp(now), *to, *mode)?))
+            Ok(Expr::Const(cast(Value::TimestampTz(now), *to, *mode)?))
         }
         Expr::Cast { arg, to, mode } if matches!(**arg, Expr::Param(_)) => {
             let Expr::Param(i) = **arg else {
@@ -292,9 +292,9 @@ pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Res
 fn instantiate_mut(e: &mut Expr, values: &[Value], now: TimestampMicros) -> Result<()> {
     match e {
         Expr::Param(i) => *e = Expr::Const(value(values, *i)?),
-        Expr::TxnStart => *e = Expr::Const(Value::Timestamp(now)),
+        Expr::TxnStart => *e = Expr::Const(Value::TimestampTz(now)),
         Expr::Cast { arg, to, mode } if matches!(**arg, Expr::TxnStart) => {
-            *e = Expr::Const(cast(Value::Timestamp(now), *to, *mode)?);
+            *e = Expr::Const(cast(Value::TimestampTz(now), *to, *mode)?);
         }
         Expr::Cast { arg, to, mode } if matches!(**arg, Expr::Param(_)) => {
             let Expr::Param(i) = **arg else {

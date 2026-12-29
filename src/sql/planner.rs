@@ -608,7 +608,8 @@ fn equi_key(p: &Expr, lw: usize) -> Option<(Expr, Expr)> {
 /// run ([`bind_index_bounds`]) if a value is known only then.
 struct Cond<'a> {
     col: usize,
-    /// The condition is on the column converted to this wider integer type.
+    /// The condition is on the column converted to this type: a wider
+    /// integer, or a timestamp with or without time zone to the other.
     widened: Option<DataType>,
     /// `Eq` for IN.
     op: BinOp,
@@ -631,7 +632,9 @@ impl Cond<'_> {
         match self.widened {
             None => true,
             Some(DataType::Int8) => matches!(ty, DataType::Int2 | DataType::Int4),
-            Some(_) => ty == DataType::Int2,
+            Some(DataType::Int4) => ty == DataType::Int2,
+            // TimeZone is always UTC: the same number and order.
+            Some(_) => matches!(ty, DataType::Timestamp | DataType::TimestampTz),
         }
     }
 
@@ -661,14 +664,15 @@ fn run_time_value(e: &Expr) -> bool {
 }
 
 /// A column, or an integer column converted to compare it with a value of a
-/// wider type (`smallint_col = 5`). Whether the column is an integer is for
-/// the caller to check ([`Cond::fits`]).
+/// wider type (`smallint_col = 5`), or a timestamp converted to compare it
+/// with now(). Whether the column has such a type is for the caller to check
+/// ([`Cond::fits`]).
 fn index_column(e: &Expr) -> Option<(usize, Option<DataType>)> {
     match e {
         Expr::Column(c) => Some((*c, None)),
         Expr::Cast {
             arg,
-            to: to @ (DataType::Int4 | DataType::Int8),
+            to: to @ (DataType::Int4 | DataType::Int8 | DataType::Timestamp | DataType::TimestampTz),
             ..
         } => match **arg {
             Expr::Column(c) => Some((c, Some(*to))),
@@ -684,6 +688,13 @@ fn as_column_type(ty: DataType, v: &Value) -> Option<Value> {
     let int = match v {
         Value::Int4(x) => i64::from(*x),
         Value::Int8(x) => *x,
+        Value::Timestamp(t) | Value::TimestampTz(t) => {
+            return Some(match ty {
+                DataType::Timestamp => Value::Timestamp(*t),
+                DataType::TimestampTz => Value::TimestampTz(*t),
+                _ => v.clone(),
+            });
+        }
         _ => return Some(v.clone()),
     };
     match ty {

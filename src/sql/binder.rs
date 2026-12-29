@@ -4931,13 +4931,18 @@ impl<'a> Binder<'a> {
             // The transaction's start and the WAL position change between
             // executions; the session's user, database and pid do not. A
             // prepared statement takes the start at each execution.
-            if let Value::Timestamp(_) = v
-                && self.params.is_some()
-            {
+            if matches!(v, Value::TimestampTz(_) | Value::Timestamp(_)) && self.params.is_some() {
                 // Filled in for each execution (params::instantiate).
-                return Ok(BExpr::known(Expr::TxnStart, DataType::Timestamp));
+                let now = BExpr::known(Expr::TxnStart, DataType::TimestampTz);
+                return match v {
+                    Value::Timestamp(_) => {
+                        let e = coerce(now, DataType::Timestamp, Coercion::Assignment)?;
+                        Ok(BExpr::known(e, DataType::Timestamp))
+                    }
+                    _ => Ok(now),
+                };
             }
-            if matches!(v, Value::Timestamp(_))
+            if matches!(v, Value::TimestampTz(_) | Value::Timestamp(_))
                 || name == "pg_current_wal_lsn"
                 || clause == Clause::IndexPredicate
             {
@@ -4946,6 +4951,7 @@ impl<'a> Binder<'a> {
             let ty = match v {
                 Value::Int4(_) => DataType::Int4,
                 Value::Timestamp(_) => DataType::Timestamp,
+                Value::TimestampTz(_) => DataType::TimestampTz,
                 _ => DataType::Text,
             };
             return Ok(BExpr::known(Expr::Const(v), ty));
@@ -5248,14 +5254,13 @@ impl<'a> Binder<'a> {
                     .to_string(),
             )),
             // The transaction's start, as PostgreSQL (the same value for
-            // every statement of the transaction). Type timestamp, not
-            // timestamptz: there is no time zone type and TimeZone is UTC.
+            // every statement of the transaction).
             "now" | "transaction_timestamp" if empty => {
-                Some(Value::Timestamp(self.txn.start_time()))
+                Some(Value::TimestampTz(self.txn.start_time()))
             }
-            "current_timestamp" | "localtimestamp" if no_parens => {
-                Some(Value::Timestamp(self.txn.start_time()))
-            }
+            "current_timestamp" if no_parens => Some(Value::TimestampTz(self.txn.start_time())),
+            // TimeZone is always UTC.
+            "localtimestamp" if no_parens => Some(Value::Timestamp(self.txn.start_time())),
             "pg_backend_pid" if empty => Some(Value::Int4(
                 self.env
                     .map_or(0, |e| i32::try_from(e.pid).unwrap_or(i32::MAX)),

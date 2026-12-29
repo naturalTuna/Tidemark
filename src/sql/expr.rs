@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::datum::{format_value, parse_value};
+use super::datum::{DATE_RANGE, TIMESTAMP_END, USECS_PER_DAY, format_value, parse_value};
 use super::error::{Result, SqlError, code};
 use super::plan::Plan;
 use super::sequence::SeqCall;
@@ -286,7 +286,10 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     Some(match (a, b) {
         (Value::Int2(x), Value::Int2(y)) => x.cmp(y),
         (Value::Int4(x), Value::Int4(y)) => x.cmp(y),
-        (Value::Int8(x), Value::Int8(y)) | (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
+        (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Int8(x), Value::Int8(y))
+        | (Value::Timestamp(x), Value::Timestamp(y))
+        | (Value::TimestampTz(x), Value::TimestampTz(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
@@ -388,6 +391,16 @@ pub(super) fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
             BinOp::Mod => x.rem(y)?,
             _ => return Err(SqlError::internal("bad numeric operator")),
         }),
+        (Value::Date(d), Value::Int4(n)) | (Value::Int4(n), Value::Date(d)) => Value::Date(
+            match op {
+                BinOp::Add => d.checked_add(*n),
+                BinOp::Sub => d.checked_sub(*n),
+                _ => None,
+            }
+            .filter(|d| DATE_RANGE.contains(d))
+            .ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))?,
+        ),
+        (Value::Date(x), Value::Date(y)) if op == BinOp::Sub => Value::Int4(x - y),
         _ => return Err(SqlError::internal("arithmetic on mismatched types")),
     })
 }
@@ -501,7 +514,17 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
         (Value::Numeric(n), DataType::Float8) => Value::Float8(numeric_to_float8(&n)?),
         (Value::Bool(b), DataType::Bool) => Value::Bool(b),
         (Value::Bool(b), DataType::Int4) => Value::Int4(i32::from(b)),
-        (Value::Timestamp(t), DataType::Timestamp) => Value::Timestamp(t),
+        (Value::Date(d), DataType::Date) => Value::Date(d),
+        (Value::Date(d), DataType::Timestamp) => Value::Timestamp(midnight(d)?),
+        (Value::Date(d), DataType::TimestampTz) => Value::TimestampTz(midnight(d)?),
+        // TimeZone is always UTC, so both types hold the same number.
+        (Value::Timestamp(t) | Value::TimestampTz(t), DataType::Timestamp) => Value::Timestamp(t),
+        (Value::Timestamp(t) | Value::TimestampTz(t), DataType::TimestampTz) => {
+            Value::TimestampTz(t)
+        }
+        (Value::Timestamp(t) | Value::TimestampTz(t), DataType::Date) => {
+            Value::Date(t.div_euclid(USECS_PER_DAY) as i32)
+        }
         (v, to) => {
             return Err(SqlError::new(
                 code::CANNOT_COERCE,
@@ -509,6 +532,19 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
             ));
         }
     })
+}
+
+/// The start of day `d` as a timestamp.
+fn midnight(d: i32) -> Result<i64> {
+    i64::from(d)
+        .checked_mul(USECS_PER_DAY)
+        .filter(|t| *t < TIMESTAMP_END)
+        .ok_or_else(|| {
+            SqlError::new(
+                code::DATETIME_FIELD_OVERFLOW,
+                "date out of range for timestamp",
+            )
+        })
 }
 
 fn with_typmod(n: Numeric, typmod: Option<(i32, i32)>) -> Result<Value> {

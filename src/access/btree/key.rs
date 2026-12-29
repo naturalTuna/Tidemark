@@ -6,7 +6,8 @@
 //!
 //! | type                 | encoding                                          |
 //! |----------------------|---------------------------------------------------|
-//! | INT2/4/8, TIMESTAMP  | big-endian with the sign bit flipped              |
+//! | INT2/4/8, DATE,       |                                                   |
+//! | TIMESTAMP[TZ]        | big-endian with the sign bit flipped              |
 //! | BOOL                 | `0x00` / `0x01`                                   |
 //! | FLOAT8               | -0 → 0 and NaN → one NaN, then: positive → flip   |
 //! |                      | sign bit, negative → flip all bits (NaN greatest) |
@@ -90,8 +91,10 @@ pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Re
         match v {
             Value::Null => {}
             Value::Int2(x) => out.extend_from_slice(&((*x as u16) ^ SIGN16).to_be_bytes()),
-            Value::Int4(x) => out.extend_from_slice(&((*x as u32) ^ SIGN32).to_be_bytes()),
-            Value::Int8(x) | Value::Timestamp(x) => {
+            Value::Int4(x) | Value::Date(x) => {
+                out.extend_from_slice(&((*x as u32) ^ SIGN32).to_be_bytes());
+            }
+            Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => {
                 out.extend_from_slice(&((*x as u64) ^ SIGN64).to_be_bytes());
             }
             Value::Bool(b) => out.push(u8::from(*b)),
@@ -129,13 +132,18 @@ pub fn decode_key(attrs: &[DataType], buf: &[u8]) -> Result<(Vec<Value>, usize)>
                 let u = u16::from_be_bytes([b[0], b[1]]) ^ SIGN16;
                 (Value::Int2(u as i16), 2)
             }
-            DataType::Int4 => {
+            DataType::Int4 | DataType::Date => {
                 let b = rest.get(..4).ok_or(KeyError::Truncated)?;
-                let u = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) ^ SIGN32;
-                (Value::Int4(u as i32), 4)
+                let x = (u32::from_be_bytes([b[0], b[1], b[2], b[3]]) ^ SIGN32) as i32;
+                let v = match ty {
+                    DataType::Date => Value::Date(x),
+                    _ => Value::Int4(x),
+                };
+                (v, 4)
             }
             DataType::Int8 => (Value::Int8((be_u64(rest)? ^ SIGN64) as i64), 8),
             DataType::Timestamp => (Value::Timestamp((be_u64(rest)? ^ SIGN64) as i64), 8),
+            DataType::TimestampTz => (Value::TimestampTz((be_u64(rest)? ^ SIGN64) as i64), 8),
             DataType::Bool => match rest.first() {
                 Some(0) => (Value::Bool(false), 1),
                 Some(1) => (Value::Bool(true), 1),
@@ -288,10 +296,10 @@ mod tests {
             (Value::Null, _) => Ordering::Greater,
             (_, Value::Null) => Ordering::Less,
             (Value::Int2(x), Value::Int2(y)) => x.cmp(y),
-            (Value::Int4(x), Value::Int4(y)) => x.cmp(y),
-            (Value::Int8(x), Value::Int8(y)) | (Value::Timestamp(x), Value::Timestamp(y)) => {
-                x.cmp(y)
-            }
+            (Value::Int4(x), Value::Int4(y)) | (Value::Date(x), Value::Date(y)) => x.cmp(y),
+            (Value::Int8(x), Value::Int8(y))
+            | (Value::Timestamp(x), Value::Timestamp(y))
+            | (Value::TimestampTz(x), Value::TimestampTz(y)) => x.cmp(y),
             (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
             (Value::Float8(x), Value::Float8(y)) => match (x.is_nan(), y.is_nan()) {
                 (true, true) => Ordering::Equal,
@@ -450,7 +458,9 @@ mod tests {
             DataType::Int2 => any::<i16>().prop_map(Value::Int2).boxed(),
             DataType::Int4 => any::<i32>().prop_map(Value::Int4).boxed(),
             DataType::Int8 => any::<i64>().prop_map(Value::Int8).boxed(),
+            DataType::Date => any::<i32>().prop_map(Value::Date).boxed(),
             DataType::Timestamp => any::<i64>().prop_map(Value::Timestamp).boxed(),
+            DataType::TimestampTz => any::<i64>().prop_map(Value::TimestampTz).boxed(),
             DataType::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
             DataType::Float8 => prop_oneof![
                 any::<f64>(),
@@ -484,7 +494,9 @@ mod tests {
                 Just(DataType::Int2),
                 Just(DataType::Int4),
                 Just(DataType::Int8),
+                Just(DataType::Date),
                 Just(DataType::Timestamp),
+                Just(DataType::TimestampTz),
                 Just(DataType::Bool),
                 Just(DataType::Float8),
                 Just(DataType::Text),

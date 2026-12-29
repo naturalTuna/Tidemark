@@ -600,12 +600,14 @@ impl Cond<'_> {
 }
 
 /// Whether `e` is a value known only when the plan runs: an outer
-/// parameter, or a parameter of a prepared statement (whose plan is kept
+/// parameter, the start of the transaction, or a parameter of a prepared statement (whose plan is kept
 /// and reused with other values), or a cast of one.
 fn run_time_value(e: &Expr) -> bool {
     match e {
-        Expr::OuterParam(_) | Expr::Param(_) => true,
-        Expr::Cast { arg, .. } => matches!(**arg, Expr::OuterParam(_) | Expr::Param(_)),
+        Expr::OuterParam(_) | Expr::Param(_) | Expr::TxnStart => true,
+        Expr::Cast { arg, .. } => {
+            matches!(**arg, Expr::OuterParam(_) | Expr::Param(_) | Expr::TxnStart)
+        }
         _ => false,
     }
 }

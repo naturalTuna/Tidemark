@@ -24,7 +24,9 @@ const I4: DataType = DataType::Int4;
 const I8: DataType = DataType::Int8;
 const F8: DataType = DataType::Float8;
 const NUM: DataType = DataType::Numeric(None);
+const D: DataType = DataType::Date;
 const TS: DataType = DataType::Timestamp;
+const TZ: DataType = DataType::TimestampTz;
 
 const fn sig(name: &'static str, args: &'static [DataType], ret: DataType, func: Func) -> Sig {
     Sig {
@@ -85,9 +87,14 @@ const SIGS: &[Sig] = &[
     sig("exp", &[F8], F8, Func::Exp),
     sig("ln", &[F8], F8, Func::Ln),
     sig("log", &[F8], F8, Func::Log10),
+    // timestamptz is the preferred type of the others.
+    sig("date_trunc", &[T, TZ], TZ, Func::DateTrunc),
     sig("date_trunc", &[T, TS], TS, Func::DateTrunc),
     sig("date_part", &[T, TS], F8, Func::DatePart),
+    sig("date_part", &[T, TZ], F8, Func::DatePart),
     sig("extract", &[T, TS], NUM, Func::Extract),
+    sig("extract", &[T, TZ], NUM, Func::Extract),
+    sig("extract", &[T, D], NUM, Func::Extract),
 ];
 
 fn same(a: DataType, b: DataType) -> bool {
@@ -104,7 +111,14 @@ fn widens(from: DataType, to: DataType) -> bool {
         DataType::Float8 => Some(4),
         _ => None,
     };
+    let date = |t| match t {
+        DataType::Date => Some(1),
+        DataType::Timestamp => Some(2),
+        DataType::TimestampTz => Some(3),
+        _ => None,
+    };
     matches!((rank(from), rank(to)), (Some(a), Some(b)) if a < b)
+        || matches!((date(from), date(to)), (Some(a), Some(b)) if a < b)
 }
 
 /// The overload of `name` for arguments of types `args` (`None`: an
@@ -445,14 +459,17 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         (Func::Ln, [Float8(x)]) => logarithm(*x, f64::ln),
         (Func::Log10, [Float8(x)]) => logarithm(*x, f64::log10),
         (Func::DateTrunc, [Text(unit), Value::Timestamp(t)]) => {
-            Ok(Value::Timestamp(date_trunc(unit, *t)?))
+            Ok(Value::Timestamp(date_trunc(unit, *t, TS)?))
         }
-        (Func::DatePart, [Text(field), Value::Timestamp(t)]) => {
-            let (v, scale) = date_field(field, *t)?;
+        (Func::DateTrunc, [Text(unit), Value::TimestampTz(t)]) => {
+            Ok(Value::TimestampTz(date_trunc(unit, *t, TZ)?))
+        }
+        (Func::DatePart, [Text(field), t]) => {
+            let (v, scale) = date_field(field, t)?;
             Ok(Float8(v as f64 / 10f64.powi(scale)))
         }
-        (Func::Extract, [Text(field), Value::Timestamp(t)]) => {
-            let (v, scale) = date_field(field, *t)?;
+        (Func::Extract, [Text(field), t]) => {
+            let (v, scale) = date_field(field, t)?;
             let scale = scale as usize;
             let digits = format!("{:0width$}", v.unsigned_abs(), width = scale + 1);
             let (int, frac) = digits.split_at(digits.len() - scale);
@@ -492,20 +509,46 @@ fn period(y: i64, n: i64) -> i64 {
     }
 }
 
-fn unknown_unit(unit: &str) -> SqlError {
+fn unknown_unit(unit: &str, ty: DataType) -> SqlError {
     error(
         code::INVALID_PARAMETER_VALUE,
-        format!("unit \"{unit}\" not recognized for type timestamp without time zone"),
+        format!("unit \"{unit}\" not recognized for type {ty}"),
     )
 }
 
 /// A date field as `value / 10^scale`, with the scale extract() shows.
-fn date_field(field: &str, t: TimestampMicros) -> Result<(i64, i32)> {
+fn date_field(field: &str, v: &Value) -> Result<(i64, i32)> {
+    let (t, ty) = match v {
+        Value::Date(d) => (i64::from(*d).saturating_mul(USECS_PER_DAY), D),
+        Value::Timestamp(t) => (*t, TS),
+        Value::TimestampTz(t) => (*t, TZ),
+        _ => return Err(SqlError::internal("field of a value without a date")),
+    };
+    let field = field.to_ascii_lowercase();
+    let time_only = matches!(
+        field.trim_end_matches('s'),
+        "microsecond" | "millisecond" | "second" | "minute" | "hour"
+    );
+    let zone = matches!(
+        field.as_str(),
+        "timezone" | "timezone_hour" | "timezone_minute"
+    );
+    if (ty == D && time_only) || (ty != TZ && zone) {
+        return Err(error(
+            code::FEATURE_NOT_SUPPORTED,
+            format!("unit \"{field}\" not supported for type {ty}"),
+        ));
+    }
+    if let (Value::Date(d), "epoch") = (v, field.as_str()) {
+        return Ok(((i64::from(*d) + EPOCH_2000_DAYS) * 86_400, 0));
+    }
     let d = t.div_euclid(USECS_PER_DAY) + EPOCH_2000_DAYS;
     let us = t.rem_euclid(USECS_PER_DAY);
     let (y, m, day) = civil_from_days(d);
     let whole = |v: i64| Ok((v, 0));
-    match field.to_ascii_lowercase().as_str() {
+    match field.as_str() {
+        // TimeZone is always UTC.
+        "timezone" | "timezone_hour" | "timezone_minute" => whole(0),
         "microsecond" | "microseconds" => whole(us % 60_000_000),
         "millisecond" | "milliseconds" => Ok((us % 60_000_000, 3)),
         "second" | "seconds" => Ok((us % 60_000_000, 6)),
@@ -529,11 +572,11 @@ fn date_field(field: &str, t: TimestampMicros) -> Result<(i64, i32)> {
                 .ok_or_else(|| error(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"))?;
             Ok((us, 6))
         }
-        _ => Err(unknown_unit(field)),
+        _ => Err(unknown_unit(&field, ty)),
     }
 }
 
-fn date_trunc(unit: &str, t: TimestampMicros) -> Result<TimestampMicros> {
+fn date_trunc(unit: &str, t: TimestampMicros, ty: DataType) -> Result<TimestampMicros> {
     let floor_to = |n: i64| t - t.rem_euclid(n);
     let d = t.div_euclid(USECS_PER_DAY) + EPOCH_2000_DAYS;
     let (y, m, _) = civil_from_days(d);
@@ -558,6 +601,6 @@ fn date_trunc(unit: &str, t: TimestampMicros) -> Result<TimestampMicros> {
         "decade" | "decades" => day(days_from_civil(y.div_euclid(10) * 10, 1, 1)),
         "century" | "centuries" => day(days_from_civil(first(100), 1, 1)),
         "millennium" | "millennia" => day(days_from_civil(first(1000), 1, 1)),
-        _ => Err(unknown_unit(unit)),
+        _ => Err(unknown_unit(unit, ty)),
     }
 }

@@ -94,8 +94,16 @@ pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
                 };
                 out.extend_from_slice(&bits.to_le_bytes());
             }
+            Value::Date(x) => {
+                out.push(9);
+                out.extend_from_slice(&x.to_le_bytes());
+            }
             Value::Timestamp(x) => {
                 out.push(5);
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            Value::TimestampTz(x) => {
+                out.push(10);
                 out.extend_from_slice(&x.to_le_bytes());
             }
             Value::Text(s) => {

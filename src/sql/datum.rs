@@ -3,7 +3,7 @@
 //! timestamp_in/timestamp_out, textin/textout, numeric_in/numeric_out).
 
 use super::error::{Result, SqlError, code};
-use crate::types::{DataType, Numeric, TimestampMicros, Value};
+use crate::types::{DataType, DateDays, Numeric, TimestampMicros, Value};
 
 /// The text form of a value as PostgreSQL sends it; `None` for NULL.
 pub fn format_value(v: &Value) -> Option<String> {
@@ -14,7 +14,9 @@ pub fn format_value(v: &Value) -> Option<String> {
         Value::Int8(x) => x.to_string(),
         Value::Bool(b) => if *b { "t" } else { "f" }.to_owned(),
         Value::Float8(f) => format_float8(*f),
+        Value::Date(d) => format_date(*d),
         Value::Timestamp(t) => format_timestamp(*t),
+        Value::TimestampTz(t) => format_timestamptz(*t),
         Value::Text(s) => s.clone(),
         Value::Numeric(n) => n.to_string(),
     })
@@ -101,6 +103,22 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 /// timestamp_out in ISO style: `YYYY-MM-DD HH:MM:SS[.ffffff]` with
 /// trailing zeros of the fraction removed (` BC` for years before 1).
 pub fn format_timestamp(t: TimestampMicros) -> String {
+    timestamp_text(t, "")
+}
+
+/// timestamptz_out: TimeZone is always UTC.
+pub fn format_timestamptz(t: TimestampMicros) -> String {
+    timestamp_text(t, "+00")
+}
+
+/// date_out in ISO style.
+pub fn format_date(d: DateDays) -> String {
+    let (y, m, d) = civil_from_days(i64::from(d) + EPOCH_2000_DAYS);
+    let (year, bc) = if y <= 0 { (1 - y, " BC") } else { (y, "") };
+    format!("{year:04}-{m:02}-{d:02}{bc}")
+}
+
+fn timestamp_text(t: TimestampMicros, zone: &str) -> String {
     let days = t.div_euclid(USECS_PER_DAY);
     let us = t.rem_euclid(USECS_PER_DAY);
     let (y, m, d) = civil_from_days(days + EPOCH_2000_DAYS);
@@ -121,6 +139,7 @@ pub fn format_timestamp(t: TimestampMicros) -> String {
         s.push('.');
         s.push_str(f.trim_end_matches('0'));
     }
+    s.push_str(zone);
     s.push_str(bc);
     s
 }
@@ -216,19 +235,40 @@ fn parse_float8(s: &str) -> Result<f64> {
     Ok(f)
 }
 
-/// Parses `YYYY-MM-DD[( |T)HH:MM[:SS[.fraction]]]`.
-pub fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
-    let bad = || invalid("timestamp", s);
+/// The days a date may be: 4714-11-24 BC to 5874897-12-31, as in PostgreSQL.
+pub(super) const DATE_RANGE: std::ops::Range<i32> = -2_451_545..2_145_031_949;
+/// The first timestamp out of range: 294277-01-01 00:00:00.
+pub(super) const TIMESTAMP_END: i64 = 9_223_371_331_200_000_000;
+
+/// A date and time as written.
+struct DateTime {
+    /// Days since 2000-01-01.
+    days: i64,
+    /// Microseconds of the day.
+    time: i64,
+    /// Seconds east of UTC.
+    offset: Option<i64>,
+}
+
+/// Parses `YYYY-MM-DD[( |T)HH:MM[:SS[.fraction]]][zone][ BC]`, a zone being
+/// `Z`, `UTC`, `GMT` or an offset `+HH[[:]MM[:SS]]`. There is no time zone
+/// database, so no other names.
+fn parse_datetime(ty: DataType, s: &str) -> Result<DateTime> {
+    let bad = || {
+        let name = match ty {
+            DataType::Timestamp => "timestamp".to_owned(),
+            t => t.to_string(),
+        };
+        SqlError::new(
+            code::INVALID_DATETIME_FORMAT,
+            format!("invalid input syntax for type {name}: \"{s}\""),
+        )
+    };
     let range = || {
         SqlError::new(
             code::DATETIME_FIELD_OVERFLOW,
             format!("date/time field value out of range: \"{s}\""),
         )
-    };
-    let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
-    let (date, time) = match t.find([' ', 'T', 't']) {
-        Some(i) => (&t[..i], Some(t[i + 1..].trim_start())),
-        None => (t, None),
     };
     let num = |p: &str, max_len: usize| -> Result<i64> {
         if p.is_empty() || p.len() > max_len || !p.bytes().all(|b| b.is_ascii_digit()) {
@@ -236,21 +276,47 @@ pub fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
         }
         p.parse().map_err(|_| bad())
     };
+    let space = |c: char| c.is_ascii_whitespace();
+    let mut t = s.trim_matches(space);
+    let mut bc = false;
+    if let Some(i) = t.len().checked_sub(3)
+        && t.is_char_boundary(i)
+        && t[i..].eq_ignore_ascii_case(" bc")
+    {
+        bc = true;
+        t = t[..i].trim_end_matches(space);
+    }
+    let (date, rest) = match t.find([' ', 'T', 't', '+']) {
+        Some(i) if t.as_bytes()[i] == b'+' => (&t[..i], &t[i..]),
+        Some(i) if i + 1 == t.len() => return Err(bad()),
+        Some(i) => (&t[..i], t[i + 1..].trim_start_matches(space)),
+        None => (t, ""),
+    };
     let mut dp = date.split('-');
     let (Some(ys), Some(ms), Some(ds), None) = (dp.next(), dp.next(), dp.next(), dp.next()) else {
         return Err(bad());
     };
-    let y = num(ys, 6)?;
+    let mut y = num(ys, 7)?;
     let m = num(ms, 2)?;
     let d = num(ds, 2)?;
-    if y < 1 || !(1..=12).contains(&m) || d < 1 || d > i64::from(days_in_month(y, m as u32)) {
+    if y < 1 {
         return Err(range());
     }
-    let mut us = 0i64;
-    if let Some(time) = time {
-        let (hms, frac) = match time.split_once('.') {
+    if bc {
+        y = 1 - y;
+    }
+    if !(1..=12).contains(&m) || d < 1 || d > i64::from(days_in_month(y, m as u32)) {
+        return Err(range());
+    }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.'))
+        .unwrap_or(rest.len());
+    let (clock, zone) = (&rest[..end], rest[end..].trim_start_matches(space));
+    let mut time = 0i64;
+    if !clock.is_empty() {
+        let (hms, frac) = match clock.split_once('.') {
             Some((a, b)) => (a, Some(b)),
-            None => (time, None),
+            None => (clock, None),
         };
         let mut tp = hms.split(':');
         let h = num(tp.next().ok_or_else(bad)?, 2)?;
@@ -282,12 +348,89 @@ pub fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
         if !(h < 24 || midnight) || mi > 59 || se > 60 {
             return Err(range());
         }
-        us = ((h * 60 + mi) * 60 + se) * 1_000_000 + f;
+        time = ((h * 60 + mi) * 60 + se) * 1_000_000 + f;
     }
-    let days = days_from_civil(y, m as u32, d as u32) - EPOCH_2000_DAYS;
-    days.checked_mul(USECS_PER_DAY)
-        .and_then(|x| x.checked_add(us))
-        .ok_or_else(range)
+    let offset = match zone.to_ascii_lowercase().as_str() {
+        "" => None,
+        "z" | "utc" | "gmt" => Some(0),
+        name if name.contains('/') => {
+            return Err(SqlError::new(
+                code::INVALID_PARAMETER_VALUE,
+                format!("time zone \"{name}\" not recognized"),
+            ));
+        }
+        o => {
+            let (sign, digits) = match o.as_bytes()[0] {
+                b'+' => (1, &o[1..]),
+                b'-' => (-1, &o[1..]),
+                _ => return Err(bad()),
+            };
+            let parts: Vec<&str> = match digits.len() {
+                4 if digits.is_ascii() && !digits.contains(':') => {
+                    vec![&digits[..2], &digits[2..]]
+                }
+                _ => digits.split(':').collect(),
+            };
+            if parts.len() > 3 {
+                return Err(bad());
+            }
+            let n = parts
+                .iter()
+                .map(|p| num(p, 2))
+                .collect::<Result<Vec<_>>>()?;
+            let at = |i: usize| n.get(i).copied().unwrap_or(0);
+            if at(0) > 15 || at(1) > 59 || at(2) > 59 {
+                return Err(SqlError::new(
+                    code::INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
+                    format!("time zone displacement out of range: \"{s}\""),
+                ));
+            }
+            Some(sign * ((at(0) * 60 + at(1)) * 60 + at(2)))
+        }
+    };
+    Ok(DateTime {
+        days: days_from_civil(y, m as u32, d as u32) - EPOCH_2000_DAYS,
+        time,
+        offset,
+    })
+}
+
+/// timestamp_in; a zone is ignored, as in PostgreSQL.
+pub fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
+    timestamp(DataType::Timestamp, s, |_| 0)
+}
+
+/// timestamptz_in: UTC unless a zone is given.
+fn parse_timestamptz(s: &str) -> Result<TimestampMicros> {
+    timestamp(DataType::TimestampTz, s, |t| t.offset.unwrap_or(0))
+}
+
+fn timestamp(ty: DataType, s: &str, offset: impl Fn(&DateTime) -> i64) -> Result<TimestampMicros> {
+    let t = parse_datetime(ty, s)?;
+    t.days
+        .checked_mul(USECS_PER_DAY)
+        .and_then(|x| x.checked_add(t.time - offset(&t) * 1_000_000))
+        .filter(|x| *x < TIMESTAMP_END && *x >= i64::from(DATE_RANGE.start) * USECS_PER_DAY)
+        .ok_or_else(|| {
+            SqlError::new(
+                code::DATETIME_FIELD_OVERFLOW,
+                format!("timestamp out of range: \"{s}\""),
+            )
+        })
+}
+
+/// date_in; a time and zone are ignored.
+fn parse_date(s: &str) -> Result<DateDays> {
+    let t = parse_datetime(DataType::Date, s)?;
+    i32::try_from(t.days)
+        .ok()
+        .filter(|d| DATE_RANGE.contains(d))
+        .ok_or_else(|| {
+            SqlError::new(
+                code::DATETIME_FIELD_OVERFLOW,
+                format!("date out of range: \"{s}\""),
+            )
+        })
 }
 
 /// Converts text to a value of `ty` (the type's input function; also used
@@ -313,7 +456,9 @@ pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
         },
         DataType::Bool => Value::Bool(parse_bool(s).ok_or_else(|| invalid("boolean", s))?),
         DataType::Float8 => Value::Float8(parse_float8(s)?),
+        DataType::Date => Value::Date(parse_date(s)?),
         DataType::Timestamp => Value::Timestamp(parse_timestamp(s)?),
+        DataType::TimestampTz => Value::TimestampTz(parse_timestamptz(s)?),
         DataType::Text | DataType::Varchar(_) => {
             if s.contains('\0') {
                 return Err(SqlError::new(
@@ -411,11 +556,11 @@ mod tests {
         );
         assert_eq!(
             p("yesterday-ish").unwrap_err().code,
-            code::INVALID_TEXT_REPRESENTATION
+            code::INVALID_DATETIME_FORMAT
         );
         assert_eq!(
             p("2023-1-1x").unwrap_err().code,
-            code::INVALID_TEXT_REPRESENTATION
+            code::INVALID_DATETIME_FORMAT
         );
     }
 

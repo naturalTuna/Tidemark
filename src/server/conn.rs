@@ -1287,8 +1287,8 @@ fn binary(v: &Value) -> Option<Vec<u8>> {
     Some(match v {
         Value::Null => return None,
         Value::Int2(x) => x.to_be_bytes().to_vec(),
-        Value::Int4(x) => x.to_be_bytes().to_vec(),
-        Value::Int8(x) | Value::Timestamp(x) => x.to_be_bytes().to_vec(),
+        Value::Int4(x) | Value::Date(x) => x.to_be_bytes().to_vec(),
+        Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => x.to_be_bytes().to_vec(),
         Value::Bool(b) => vec![u8::from(*b)],
         Value::Float8(f) => f.to_be_bytes().to_vec(),
         Value::Text(s) => s.as_bytes().to_vec(),

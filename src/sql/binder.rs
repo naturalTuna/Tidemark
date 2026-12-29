@@ -601,6 +601,10 @@ pub fn data_type(t: &ast::DataType) -> Result<DataType> {
         T::DoublePrecision | T::Float8 | T::Double(ast::ExactNumberInfo::None) => DataType::Float8,
         T::Float(ast::ExactNumberInfo::None) => DataType::Float8,
         T::Float(ast::ExactNumberInfo::Precision(p)) if (25..=53).contains(p) => DataType::Float8,
+        T::Date => DataType::Date,
+        T::Timestamp(None, ast::TimezoneInfo::WithTimeZone | ast::TimezoneInfo::Tz) => {
+            DataType::TimestampTz
+        }
         T::Timestamp(None, ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone) => {
             DataType::Timestamp
         }
@@ -1610,6 +1614,24 @@ fn numeric_rank(t: DataType) -> Option<u8> {
     }
 }
 
+/// The same for dates and times: a date is its midnight.
+fn datetime_rank(t: DataType) -> Option<u8> {
+    match t {
+        DataType::Date => Some(0),
+        DataType::Timestamp => Some(1),
+        DataType::TimestampTz => Some(2),
+        _ => None,
+    }
+}
+
+/// The type of two that the other converts to implicitly.
+fn wider(a: DataType, b: DataType) -> Option<DataType> {
+    [numeric_rank, datetime_rank].iter().find_map(|rank| {
+        let (x, y) = (rank(a)?, rank(b)?);
+        Some(if x >= y { a } else { b })
+    })
+}
+
 fn is_text(t: DataType) -> bool {
     matches!(t, DataType::Text | DataType::Varchar(_))
 }
@@ -1684,11 +1706,9 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
                     }
                     return Ok(b.expr);
                 }
-                (f, t) => matches!((numeric_rank(f), numeric_rank(t)), (Some(x), Some(y)) if x < y),
+                (f, t) => wider(f, t) == Some(t),
             };
-            let assignment = implicit
-                || matches!((numeric_rank(from), numeric_rank(to)), (Some(_), Some(_)))
-                || is_text(to);
+            let assignment = implicit || wider(from, to).is_some() || is_text(to);
             let explicit = assignment
                 || is_text(from)
                 || matches!(
@@ -1736,15 +1756,9 @@ fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
                     Some(r) if r == *k => r,
                     Some(DataType::Numeric(_)) if matches!(k, DataType::Numeric(_)) => NUMERIC,
                     Some(r) if is_text(r) && is_text(*k) => DataType::Text,
-                    Some(r) => match (numeric_rank(r), numeric_rank(*k)) {
-                        (Some(a), Some(b)) => {
-                            if a >= b {
-                                r
-                            } else {
-                                *k
-                            }
-                        }
-                        _ => {
+                    Some(r) => match wider(r, *k) {
+                        Some(t) => t,
+                        None => {
                             return Err(err(
                                 code::DATATYPE_MISMATCH,
                                 format!("{what} types {r} and {k} cannot be matched"),
@@ -4482,6 +4496,13 @@ impl<'a> Binder<'a> {
 
     fn bind_function(&mut self, f: &ast::Function, scope: &Scope, clause: Clause) -> Result<BExpr> {
         let name = object_name(&f.name)?;
+        if name == "current_date" && matches!(f.args, ast::FunctionArguments::None) {
+            let mut now = f.clone();
+            now.name = ast::ObjectName::from(vec![ast::Ident::new("current_timestamp")]);
+            let b = self.bind_function(&now, scope, clause)?;
+            let e = coerce(b, DataType::Date, Coercion::Explicit)?;
+            return Ok(BExpr::known(e, DataType::Date));
+        }
         if let Some(v) = self.session_function(&name, &f.args) {
             // The transaction's start and the WAL position change between
             // executions; the session's user, database and pid do not. A
@@ -5324,7 +5345,9 @@ fn data_type_name(t: &ast::DataType) -> Option<&'static str> {
         DataType::Int8 => "int8",
         DataType::Bool => "bool",
         DataType::Float8 => "float8",
+        DataType::Date => "date",
         DataType::Timestamp => "timestamp",
+        DataType::TimestampTz => "timestamptz",
         DataType::Text => "text",
         DataType::Varchar(_) => "varchar",
         DataType::Numeric(_) => "numeric",
@@ -5396,6 +5419,53 @@ fn comparison_type(t: Ty) -> Result<DataType> {
     }
 }
 
+/// `date + integer`, `integer + date`, `date - integer` (dates) and
+/// `date - date` (a number of days); None for other operands.
+fn date_arithmetic(op: BinOp, l: &BExpr, r: &BExpr) -> Result<Option<BExpr>> {
+    const DATE: Ty = Ty::Known(DataType::Date);
+    let int = |t: &Ty| matches!(t, Ty::Known(DataType::Int2 | DataType::Int4));
+    let (lt, rt, ty) = match op {
+        BinOp::Add if l.ty == DATE && int(&r.ty) => {
+            (DataType::Date, DataType::Int4, DataType::Date)
+        }
+        BinOp::Add if int(&l.ty) && r.ty == DATE => {
+            (DataType::Int4, DataType::Date, DataType::Date)
+        }
+        BinOp::Sub if l.ty == DATE && int(&r.ty) => {
+            (DataType::Date, DataType::Int4, DataType::Date)
+        }
+        BinOp::Sub
+            if (l.ty == DATE || r.ty == DATE)
+                && [&l.ty, &r.ty]
+                    .iter()
+                    .all(|t| matches!(t, Ty::Unknown) || **t == DATE) =>
+        {
+            (DataType::Date, DataType::Date, DataType::Int4)
+        }
+        _ => return Ok(None),
+    };
+    let l = coerce(l.clone(), lt, Coercion::Implicit)?;
+    let r = coerce(r.clone(), rt, Coercion::Implicit)?;
+    if let (Expr::Const(a), Expr::Const(b)) = (&l, &r)
+        && !a.is_null()
+        && !b.is_null()
+    {
+        // Folded, so that an index serves `d >= current_date - 7`.
+        return Ok(Some(BExpr::known(
+            Expr::Const(super::expr::arith(op, a, b)?),
+            ty,
+        )));
+    }
+    Ok(Some(BExpr::known(
+        Expr::Binary {
+            op,
+            l: Box::new(l),
+            r: Box::new(r),
+        },
+        ty,
+    )))
+}
+
 fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
     use ast::BinaryOperator as B;
     let bop = match op {
@@ -5450,6 +5520,9 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         let rt = coerce(r, DataType::Text, Coercion::Explicit)?;
         return Ok(BExpr::known(mk(lt, rt), DataType::Text));
     }
+    if let Some(e) = date_arithmetic(bop, &l, &r)? {
+        return Ok(e);
+    }
     // Operand type: an unknown side takes the other side's type.
     let ty = match (&l.ty, &r.ty) {
         (Ty::Unknown, Ty::Unknown) => {
@@ -5467,8 +5540,8 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
             let (a, b) = (*a, *b);
             if is_text(a) && is_text(b) {
                 Ty::Known(DataType::Text)
-            } else if let (Some(x), Some(y)) = (numeric_rank(a), numeric_rank(b)) {
-                Ty::Known(if x >= y { a } else { b })
+            } else if let Some(t) = wider(a, b) {
+                Ty::Known(t)
             } else if a == b {
                 Ty::Known(a)
             } else {

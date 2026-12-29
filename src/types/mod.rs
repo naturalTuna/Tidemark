@@ -48,6 +48,9 @@ pub enum TypeError {
 /// Result alias for this module.
 pub type Result<T> = std::result::Result<T, TypeError>;
 
+/// Days since 2000-01-01 (PostgreSQL's date epoch).
+pub type DateDays = i32;
+
 /// Microseconds since 2000-01-01 00:00:00 (PostgreSQL's timestamp epoch).
 pub type TimestampMicros = i64;
 
@@ -59,7 +62,10 @@ pub enum DataType {
     Int8,
     Bool,
     Float8,
+    Date,
     Timestamp,
+    /// A moment, kept as its UTC time.
+    TimestampTz,
     Text,
     /// `VARCHAR(n)` limits the length in characters; `None` is unlimited.
     Varchar(Option<u32>),
@@ -75,7 +81,9 @@ impl fmt::Display for DataType {
             DataType::Int8 => f.write_str("bigint"),
             DataType::Bool => f.write_str("boolean"),
             DataType::Float8 => f.write_str("double precision"),
+            DataType::Date => f.write_str("date"),
             DataType::Timestamp => f.write_str("timestamp without time zone"),
+            DataType::TimestampTz => f.write_str("timestamp with time zone"),
             DataType::Text => f.write_str("text"),
             DataType::Varchar(None) => f.write_str("character varying"),
             DataType::Varchar(Some(n)) => write!(f, "character varying({n})"),
@@ -94,7 +102,9 @@ pub enum Value {
     Int8(i64),
     Bool(bool),
     Float8(f64),
+    Date(DateDays),
     Timestamp(TimestampMicros),
+    TimestampTz(TimestampMicros),
     Text(String),
     Numeric(Numeric),
 }
@@ -112,7 +122,9 @@ impl Value {
             Value::Int8(_) => "int8",
             Value::Bool(_) => "bool",
             Value::Float8(_) => "float8",
+            Value::Date(_) => "date",
             Value::Timestamp(_) => "timestamp",
+            Value::TimestampTz(_) => "timestamptz",
             Value::Text(_) => "text",
             Value::Numeric(_) => "numeric",
         }
@@ -130,7 +142,9 @@ impl DataType {
             DataType::Text => 25,
             DataType::Float8 => 701,
             DataType::Varchar(_) => 1043,
+            DataType::Date => 1082,
             DataType::Timestamp => 1114,
+            DataType::TimestampTz => 1184,
             DataType::Numeric(_) => 1700,
         }
     }
@@ -140,8 +154,10 @@ impl DataType {
         match self {
             DataType::Bool => Some(1),
             DataType::Int2 => Some(2),
-            DataType::Int4 => Some(4),
-            DataType::Int8 | DataType::Float8 | DataType::Timestamp => Some(8),
+            DataType::Int4 | DataType::Date => Some(4),
+            DataType::Int8 | DataType::Float8 | DataType::Timestamp | DataType::TimestampTz => {
+                Some(8)
+            }
             DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) => None,
         }
     }
@@ -156,7 +172,9 @@ impl DataType {
             | (DataType::Int8, Value::Int8(_))
             | (DataType::Bool, Value::Bool(_))
             | (DataType::Float8, Value::Float8(_))
-            | (DataType::Timestamp, Value::Timestamp(_)) => Ok(()),
+            | (DataType::Date, Value::Date(_))
+            | (DataType::Timestamp, Value::Timestamp(_))
+            | (DataType::TimestampTz, Value::TimestampTz(_)) => Ok(()),
             (DataType::Text | DataType::Varchar(_), Value::Text(s)) => {
                 if s.contains('\0') {
                     return Err(TypeError::NulInText);
@@ -210,8 +228,10 @@ impl DataType {
                 });
             }
             Value::Int2(x) => out.extend_from_slice(&x.to_le_bytes()),
-            Value::Int4(x) => out.extend_from_slice(&x.to_le_bytes()),
-            Value::Int8(x) | Value::Timestamp(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Value::Int4(x) | Value::Date(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => {
+                out.extend_from_slice(&x.to_le_bytes())
+            }
             Value::Bool(b) => out.push(u8::from(*b)),
             Value::Float8(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
             Value::Text(s) => varlena::encode(s.as_bytes(), out)?,
@@ -239,7 +259,9 @@ impl DataType {
                 DataType::Int4 => Value::Int4(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
                 DataType::Int8 => Value::Int8(i64::from_le_bytes(arr8(b))),
                 DataType::Float8 => Value::Float8(f64::from_bits(u64::from_le_bytes(arr8(b)))),
+                DataType::Date => Value::Date(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
                 DataType::Timestamp => Value::Timestamp(i64::from_le_bytes(arr8(b))),
+                DataType::TimestampTz => Value::TimestampTz(i64::from_le_bytes(arr8(b))),
                 DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) => {
                     return Err(TypeError::Corrupt("varlena type with fixed length"));
                 }
@@ -273,7 +295,9 @@ mod tests {
         assert_eq!(DataType::Text.oid(), 25);
         assert_eq!(DataType::Float8.oid(), 701);
         assert_eq!(DataType::Varchar(Some(3)).oid(), 1043);
+        assert_eq!(DataType::Date.oid(), 1082);
         assert_eq!(DataType::Timestamp.oid(), 1114);
+        assert_eq!(DataType::TimestampTz.oid(), 1184);
         assert_eq!(DataType::Numeric(None).oid(), 1700);
     }
 
@@ -350,7 +374,9 @@ mod tests {
             any::<i64>().prop_map(|x| (DataType::Int8, Value::Int8(x))),
             any::<bool>().prop_map(|x| (DataType::Bool, Value::Bool(x))),
             any::<f64>().prop_map(|x| (DataType::Float8, Value::Float8(x))),
+            any::<i32>().prop_map(|x| (DataType::Date, Value::Date(x))),
             any::<i64>().prop_map(|x| (DataType::Timestamp, Value::Timestamp(x))),
+            any::<i64>().prop_map(|x| (DataType::TimestampTz, Value::TimestampTz(x))),
             "[^\u{0}]{0,300}".prop_map(|s| (DataType::Text, Value::Text(s))),
             "[^\u{0}]{0,20}".prop_map(|s| (DataType::Varchar(Some(20)), Value::Text(s))),
             (any::<bool>(), "[0-9]{1,40}", "[0-9]{0,40}").prop_map(|(neg, i, f)| {

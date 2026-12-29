@@ -18,7 +18,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast;
 
 use super::binder::{Bound, parse_expr};
-use super::datum::{format_float8, format_timestamp, parse_value};
+use super::datum::{format_date, format_float8, format_timestamp, format_timestamptz, parse_value};
 use super::error::{Result, SqlError, code};
 use super::expr::{CastMode, Expr, cast};
 use super::plan::OutCol;
@@ -49,7 +49,9 @@ impl ParamType {
             700 => ParamType::Float4,
             701 => ParamType::Known(DataType::Float8),
             1043 => ParamType::Known(DataType::Varchar(None)),
+            1082 => ParamType::Known(DataType::Date),
             1114 => ParamType::Known(DataType::Timestamp),
+            1184 => ParamType::Known(DataType::TimestampTz),
             1700 => ParamType::Known(DataType::Numeric(None)),
             _ => ParamType::Unknown,
         }
@@ -133,8 +135,14 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
             0 => "f".to_owned(),
             _ => "t".to_owned(),
         },
+        ParamType::Known(DataType::Date) => {
+            format_date(i32::from_be_bytes(fixed(4)?.try_into().map_err(|_| bad())?))
+        }
         ParamType::Known(DataType::Timestamp) => {
             format_timestamp(i64::from_be_bytes(fixed(8)?.try_into().map_err(|_| bad())?))
+        }
+        ParamType::Known(DataType::TimestampTz) => {
+            format_timestamptz(i64::from_be_bytes(fixed(8)?.try_into().map_err(|_| bad())?))
         }
         ParamType::Known(DataType::Numeric(_)) => {
             Numeric::from_binary(b).ok_or_else(bad)?.to_string()
@@ -241,6 +249,9 @@ pub fn instantiate_expr(e: &Expr, values: &[Value], now: TimestampMicros) -> Res
     match e {
         Expr::Param(i) => Ok(Expr::Const(value(values, *i)?)),
         Expr::TxnStart => Ok(Expr::Const(Value::Timestamp(now))),
+        Expr::Cast { arg, to, mode } if matches!(**arg, Expr::TxnStart) => {
+            Ok(Expr::Const(cast(Value::Timestamp(now), *to, *mode)?))
+        }
         Expr::Cast { arg, to, mode } if matches!(**arg, Expr::Param(_)) => {
             let Expr::Param(i) = **arg else {
                 return Err(SqlError::internal("parameter cast"));
@@ -268,6 +279,9 @@ fn instantiate_mut(e: &mut Expr, values: &[Value], now: TimestampMicros) -> Resu
     match e {
         Expr::Param(i) => *e = Expr::Const(value(values, *i)?),
         Expr::TxnStart => *e = Expr::Const(Value::Timestamp(now)),
+        Expr::Cast { arg, to, mode } if matches!(**arg, Expr::TxnStart) => {
+            *e = Expr::Const(cast(Value::Timestamp(now), *to, *mode)?);
+        }
         Expr::Cast { arg, to, mode } if matches!(**arg, Expr::Param(_)) => {
             let Expr::Param(i) = **arg else {
                 return Err(SqlError::internal("parameter cast"));

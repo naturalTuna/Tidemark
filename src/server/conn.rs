@@ -1286,25 +1286,57 @@ fn row_description(cols: &[OutCol], formats: &[i16]) -> RowDescription {
 }
 
 fn data_row(row: &[Value], formats: &[i16]) -> Result<DataRow> {
-    let mut data = BytesMut::new();
+    let mut data = BytesMut::with_capacity(row.len() * 16);
     for (i, v) in row.iter().enumerate() {
-        let bytes: Option<Vec<u8>> = if format_of(formats, i) == 1 {
-            binary(v)
+        // The length goes in front, once the value is there.
+        let start = data.len();
+        data.put_i32(-1);
+        let null = if format_of(formats, i) == 1 {
+            let bytes = binary(v);
+            data.extend_from_slice(bytes.as_deref().unwrap_or_default());
+            bytes.is_none()
         } else {
-            format_value(v).map(String::into_bytes)
+            put_text(v, &mut data);
+            v.is_null()
         };
-        match bytes {
-            None => data.put_i32(-1),
-            Some(b) => {
-                let len = i32::try_from(b.len())
-                    .map_err(|_| ConnError::Protocol("value too large".into()))?;
-                data.put_i32(len);
-                data.extend_from_slice(&b);
-            }
+        if !null {
+            let len = i32::try_from(data.len() - start - 4)
+                .map_err(|_| ConnError::Protocol("value too large".into()))?;
+            data[start..start + 4].copy_from_slice(&len.to_be_bytes());
         }
     }
     let n = i16::try_from(row.len()).map_err(|_| ConnError::Protocol("too many columns".into()))?;
     Ok(DataRow::new(data, n))
+}
+
+/// Appends the text form of `v` ([`format_value`]), nothing for NULL; the
+/// most common types without a string in between.
+fn put_text(v: &Value, out: &mut BytesMut) {
+    match v {
+        Value::Text(s) | Value::Bpchar(s) => out.extend_from_slice(s.as_bytes()),
+        Value::Int2(x) => put_int(i64::from(*x), out),
+        Value::Int4(x) => put_int(i64::from(*x), out),
+        Value::Int8(x) => put_int(*x, out),
+        v => out.extend_from_slice(format_value(v).unwrap_or_default().as_bytes()),
+    }
+}
+
+fn put_int(x: i64, out: &mut BytesMut) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = x.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if x < 0 {
+        out.put_u8(b'-');
+    }
+    out.extend_from_slice(&digits[at..]);
 }
 
 /// PostgreSQL's binary send format of a value.
@@ -1360,6 +1392,29 @@ mod tests {
                 decode_binary(ParamType::from_oid(ty.oid()), &b).unwrap(),
                 text
             );
+        }
+    }
+
+    #[test]
+    fn text_goes_out_as_it_is_formatted() {
+        for v in [
+            Value::Int2(i16::MIN),
+            Value::Int4(0),
+            Value::Int4(-7),
+            Value::Int8(i64::MIN),
+            Value::Int8(i64::MAX),
+            Value::Text("é".into()),
+            Value::Bpchar("a ".into()),
+            Value::Bool(true),
+            Value::Float8(1.5),
+        ] {
+            let text = format_value(&v).unwrap();
+            let row = data_row(&[Value::Null, v, Value::Text(String::new())], &[]).unwrap();
+            let mut expected = vec![0xff; 4];
+            expected.extend((text.len() as i32).to_be_bytes());
+            expected.extend(text.as_bytes());
+            expected.extend([0; 4]);
+            assert_eq!(row.data[..], expected[..]);
         }
     }
 }

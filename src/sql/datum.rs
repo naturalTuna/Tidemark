@@ -19,6 +19,8 @@ pub fn format_value(v: &Value) -> Option<String> {
         Value::TimestampTz(t) => format_timestamptz(*t),
         Value::Text(s) => s.clone(),
         Value::Numeric(n) => n.to_string(),
+        Value::Uuid(u) => format_uuid(u),
+        Value::Bytea(b) => format_bytea(b),
     })
 }
 
@@ -286,8 +288,8 @@ fn parse_datetime(ty: DataType, s: &str) -> Result<DateTime> {
         bc = true;
         t = t[..i].trim_end_matches(space);
     }
-    let (date, rest) = match t.find([' ', 'T', 't', '+']) {
-        Some(i) if t.as_bytes()[i] == b'+' => (&t[..i], &t[i..]),
+    let (date, rest) = match t.find([' ', 'T', 't', '+', 'Z', 'z']) {
+        Some(i) if matches!(t.as_bytes()[i], b'+' | b'Z' | b'z') => (&t[..i], &t[i..]),
         Some(i) if i + 1 == t.len() => return Err(bad()),
         Some(i) => (&t[..i], t[i + 1..].trim_start_matches(space)),
         None => (t, ""),
@@ -433,6 +435,120 @@ fn parse_date(s: &str) -> Result<DateDays> {
         })
 }
 
+/// uuid_out.
+pub fn format_uuid(u: &[u8; 16]) -> String {
+    let h = hex(u);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+/// uuid_in: 32 hex digits, a hyphen allowed after every fourth, the whole
+/// in braces or not.
+fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let s = match s.strip_prefix('{') {
+        Some(r) => r.strip_suffix('}')?,
+        None => s,
+    };
+    let mut rest = s.as_bytes();
+    let mut out = [0; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        let (&[hi, lo], after) = rest.split_first_chunk::<2>()?;
+        let digit = |c: u8| char::from(c).to_digit(16);
+        *b = (digit(hi)? * 16 + digit(lo)?) as u8;
+        rest = after;
+        if i % 2 == 1
+            && i < 15
+            && let Some(r) = rest.strip_prefix(b"-")
+        {
+            rest = r;
+        }
+    }
+    rest.is_empty().then_some(out)
+}
+
+/// bytea_out with bytea_output = hex.
+pub fn format_bytea(b: &[u8]) -> String {
+    format!("\\x{}", hex(b))
+}
+
+pub(super) fn hex(b: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for &x in b {
+        s.push(char::from(DIGITS[usize::from(x >> 4)]));
+        s.push(char::from(DIGITS[usize::from(x & 15)]));
+    }
+    s
+}
+
+/// Hex digits in pairs, whitespace allowed between the pairs.
+pub(super) fn parse_hex(s: &str) -> Result<Vec<u8>> {
+    let bad = |msg: String| SqlError::new(code::INVALID_PARAMETER_VALUE, msg);
+    let digit = |c: char| {
+        c.to_digit(16)
+            .map(|d| d as u8)
+            .ok_or_else(|| bad(format!("invalid hexadecimal digit: \"{c}\"")))
+    };
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if matches!(c, ' ' | '\n' | '\t' | '\r') {
+            continue;
+        }
+        let hi = digit(c)?;
+        let lo = it
+            .next()
+            .ok_or_else(|| bad("invalid hexadecimal data: odd number of digits".to_owned()))?;
+        out.push(hi << 4 | digit(lo)?);
+    }
+    Ok(out)
+}
+
+/// The escape format of bytea: `\\` is a backslash, `\ooo` an octal byte.
+pub(super) fn parse_escaped(s: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let [c, after @ ..] = rest {
+        rest = after;
+        if *c != b'\\' {
+            out.push(*c);
+            continue;
+        }
+        (rest, _) = match rest {
+            [b'\\', r @ ..] => (r, out.push(b'\\')),
+            [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', r @ ..] => {
+                (r, out.push((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0')))
+            }
+            _ => {
+                return Err(SqlError::new(
+                    code::INVALID_TEXT_REPRESENTATION,
+                    "invalid input syntax for type bytea",
+                ));
+            }
+        };
+    }
+    Ok(out)
+}
+
+/// The escape format: zero and bytes above 0x7F as octal.
+pub(super) fn escape(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len());
+    for &x in b {
+        match x {
+            0 | 0x80.. => s.push_str(&format!("\\{x:03o}")),
+            b'\\' => s.push_str("\\\\"),
+            _ => s.push(char::from(x)),
+        }
+    }
+    s
+}
+
 /// Converts text to a value of `ty` (the type's input function; also used
 /// for string literals and casts from text).
 pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
@@ -468,6 +584,11 @@ pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
             }
             Value::Text(s.to_owned())
         }
+        DataType::Uuid => Value::Uuid(parse_uuid(s).ok_or_else(|| invalid("uuid", s))?),
+        DataType::Bytea => Value::Bytea(match s.strip_prefix("\\x") {
+            Some(digits) => parse_hex(digits)?,
+            None => parse_escaped(s)?,
+        }),
         DataType::Numeric(typmod) => {
             let n = Numeric::parse(s)?;
             Value::Numeric(match typmod {

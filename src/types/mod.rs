@@ -71,6 +71,8 @@ pub enum DataType {
     Varchar(Option<u32>),
     /// `NUMERIC(precision, scale)`; `None` is unconstrained.
     Numeric(Option<(i32, i32)>),
+    Uuid,
+    Bytea,
 }
 
 impl fmt::Display for DataType {
@@ -87,6 +89,8 @@ impl fmt::Display for DataType {
             DataType::Text => f.write_str("text"),
             DataType::Varchar(None) => f.write_str("character varying"),
             DataType::Varchar(Some(n)) => write!(f, "character varying({n})"),
+            DataType::Uuid => f.write_str("uuid"),
+            DataType::Bytea => f.write_str("bytea"),
             DataType::Numeric(None) => f.write_str("numeric"),
             DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
         }
@@ -107,6 +111,8 @@ pub enum Value {
     TimestampTz(TimestampMicros),
     Text(String),
     Numeric(Numeric),
+    Uuid([u8; 16]),
+    Bytea(Vec<u8>),
 }
 
 impl Value {
@@ -127,6 +133,8 @@ impl Value {
             Value::TimestampTz(_) => "timestamptz",
             Value::Text(_) => "text",
             Value::Numeric(_) => "numeric",
+            Value::Uuid(_) => "uuid",
+            Value::Bytea(_) => "bytea",
         }
     }
 }
@@ -136,6 +144,8 @@ impl DataType {
     pub fn oid(&self) -> u32 {
         match self {
             DataType::Bool => 16,
+            DataType::Bytea => 17,
+            DataType::Uuid => 2950,
             DataType::Int8 => 20,
             DataType::Int2 => 21,
             DataType::Int4 => 23,
@@ -158,7 +168,8 @@ impl DataType {
             DataType::Int8 | DataType::Float8 | DataType::Timestamp | DataType::TimestampTz => {
                 Some(8)
             }
-            DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) => None,
+            DataType::Uuid => Some(16),
+            DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) | DataType::Bytea => None,
         }
     }
 
@@ -175,6 +186,11 @@ impl DataType {
             | (DataType::Date, Value::Date(_))
             | (DataType::Timestamp, Value::Timestamp(_))
             | (DataType::TimestampTz, Value::TimestampTz(_)) => Ok(()),
+            (DataType::Uuid, Value::Uuid(_)) => Ok(()),
+            (DataType::Bytea, Value::Bytea(b)) if b.len() > varlena::MAX_VARLENA_LEN => {
+                Err(TypeError::ValueTooLarge { len: b.len() })
+            }
+            (DataType::Bytea, Value::Bytea(_)) => Ok(()),
             (DataType::Text | DataType::Varchar(_), Value::Text(s)) => {
                 if s.contains('\0') {
                     return Err(TypeError::NulInText);
@@ -212,6 +228,7 @@ impl DataType {
         match (self.fixed_len(), v) {
             (Some(n), _) => n,
             (None, Value::Text(s)) => varlena::encoded_len(s.len()),
+            (None, Value::Bytea(b)) => varlena::encoded_len(b.len()),
             (None, Value::Numeric(n)) => varlena::encoded_len(n.encoded_len()),
             (None, _) => 0,
         }
@@ -235,6 +252,8 @@ impl DataType {
             Value::Bool(b) => out.push(u8::from(*b)),
             Value::Float8(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
             Value::Text(s) => varlena::encode(s.as_bytes(), out)?,
+            Value::Uuid(u) => out.extend_from_slice(u),
+            Value::Bytea(b) => varlena::encode(b, out)?,
             Value::Numeric(n) => {
                 let mut payload = Vec::with_capacity(n.encoded_len());
                 n.encode(&mut payload);
@@ -262,15 +281,22 @@ impl DataType {
                 DataType::Date => Value::Date(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
                 DataType::Timestamp => Value::Timestamp(i64::from_le_bytes(arr8(b))),
                 DataType::TimestampTz => Value::TimestampTz(i64::from_le_bytes(arr8(b))),
-                DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) => {
+                DataType::Uuid => {
+                    let mut u = [0; 16];
+                    u.copy_from_slice(b);
+                    Value::Uuid(u)
+                }
+                DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) | DataType::Bytea => {
                     return Err(TypeError::Corrupt("varlena type with fixed length"));
                 }
             };
             return Ok((v, n));
         }
         let (data, used) = varlena::decode(buf)?;
-        if let DataType::Numeric(_) = self {
-            return Ok((Value::Numeric(Numeric::decode(data)?), used));
+        match self {
+            DataType::Numeric(_) => return Ok((Value::Numeric(Numeric::decode(data)?), used)),
+            DataType::Bytea => return Ok((Value::Bytea(data.to_vec()), used)),
+            _ => {}
         }
         let s = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
         Ok((Value::Text(s.to_owned()), used))
@@ -289,6 +315,8 @@ mod tests {
     #[test]
     fn oids_match_postgres() {
         assert_eq!(DataType::Bool.oid(), 16);
+        assert_eq!(DataType::Bytea.oid(), 17);
+        assert_eq!(DataType::Uuid.oid(), 2950);
         assert_eq!(DataType::Int8.oid(), 20);
         assert_eq!(DataType::Int2.oid(), 21);
         assert_eq!(DataType::Int4.oid(), 23);
@@ -373,6 +401,9 @@ mod tests {
             any::<i32>().prop_map(|x| (DataType::Int4, Value::Int4(x))),
             any::<i64>().prop_map(|x| (DataType::Int8, Value::Int8(x))),
             any::<bool>().prop_map(|x| (DataType::Bool, Value::Bool(x))),
+            any::<[u8; 16]>().prop_map(|x| (DataType::Uuid, Value::Uuid(x))),
+            prop::collection::vec(any::<u8>(), 0..300)
+                .prop_map(|x| (DataType::Bytea, Value::Bytea(x))),
             any::<f64>().prop_map(|x| (DataType::Float8, Value::Float8(x))),
             any::<i32>().prop_map(|x| (DataType::Date, Value::Date(x))),
             any::<i64>().prop_map(|x| (DataType::Timestamp, Value::Timestamp(x))),

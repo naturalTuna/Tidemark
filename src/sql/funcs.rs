@@ -4,7 +4,8 @@
 //! bound in the binder.
 
 use super::datum::{
-    EPOCH_2000_DAYS, USECS_PER_DAY, civil_from_days, days_from_civil, format_value,
+    EPOCH_2000_DAYS, USECS_PER_DAY, civil_from_days, days_from_civil, escape, format_value, hex,
+    parse_escaped, parse_hex,
 };
 use super::error::{Result, SqlError, code};
 use super::expr::{Func, compare, float_result};
@@ -26,6 +27,7 @@ const F8: DataType = DataType::Float8;
 const NUM: DataType = DataType::Numeric(None);
 const D: DataType = DataType::Date;
 const TS: DataType = DataType::Timestamp;
+const B: DataType = DataType::Bytea;
 const TZ: DataType = DataType::TimestampTz;
 
 const fn sig(name: &'static str, args: &'static [DataType], ret: DataType, func: Func) -> Sig {
@@ -69,6 +71,14 @@ const SIGS: &[Sig] = &[
     sig("char_length", &[T], I4, Func::Length),
     sig("character_length", &[T], I4, Func::Length),
     sig("octet_length", &[T], I4, Func::OctetLength),
+    sig("octet_length", &[B], I4, Func::OctetLength),
+    sig("substring", &[B, I4], B, Func::Substring),
+    sig("substring", &[B, I4, I4], B, Func::Substring),
+    sig("substr", &[B, I4], B, Func::Substring),
+    sig("substr", &[B, I4, I4], B, Func::Substring),
+    sig("encode", &[B, T], T, Func::Encode),
+    sig("decode", &[T, T], B, Func::Decode),
+    sig("gen_random_uuid", &[], DataType::Uuid, Func::GenRandomUuid),
     sig("floor", &[F8], F8, Func::Floor),
     sig("floor", &[NUM], NUM, Func::Floor),
     sig("ceil", &[F8], F8, Func::Ceil),
@@ -398,6 +408,21 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         }
         (Func::Substring, [Text(s), Int4(from)]) => substring(s, *from, None),
         (Func::Substring, [Text(s), Int4(from), Int4(len)]) => substring(s, *from, Some(*len)),
+        (Func::Substring, [Value::Bytea(b), Int4(from), rest @ ..]) => {
+            let len = match rest {
+                [Int4(n)] if *n < 0 => {
+                    return Err(error(
+                        code::SUBSTRING_ERROR,
+                        "negative substring length not allowed",
+                    ));
+                }
+                [Int4(n)] => i64::from(*n),
+                _ => i64::from(i32::MAX) * 2,
+            };
+            let at = |i: i64| (i - 1).clamp(0, b.len() as i64) as usize;
+            let from = i64::from(*from);
+            Ok(Value::Bytea(b[at(from)..at(from + len)].to_vec()))
+        }
         (Func::Strpos, [Text(s), Text(sub)]) => Ok(Int4(
             s.find(sub.as_str()).map_or(0, |i| count(&s[..i]) + 1) as i32,
         )),
@@ -430,6 +455,34 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         (Func::StartsWith, [Text(s), Text(p)]) => Ok(Value::Bool(s.starts_with(p.as_str()))),
         (Func::Ascii, [Text(s)]) => Ok(Int4(s.chars().next().map_or(0, |c| c as i32))),
         (Func::Chr, [Int4(n)]) => chr(*n),
+        (Func::OctetLength, [Value::Bytea(b)]) => Ok(Int4(b.len() as i32)),
+        (Func::Encode, [Value::Bytea(b), Text(format)]) => {
+            check_len(b.len().saturating_mul(4))?;
+            Ok(Text(match format.to_ascii_lowercase().as_str() {
+                "hex" => hex(b),
+                "base64" => base64(b),
+                "escape" => escape(b),
+                _ => return Err(unknown_encoding(format)),
+            }))
+        }
+        (Func::Decode, [Text(s), Text(format)]) => {
+            Ok(Value::Bytea(match format.to_ascii_lowercase().as_str() {
+                "hex" => parse_hex(s)?,
+                "base64" => from_base64(s)?,
+                "escape" => parse_escaped(s)?,
+                _ => return Err(unknown_encoding(format)),
+            }))
+        }
+        (Func::GenRandomUuid, []) => {
+            let mut u = [0; 16];
+            crate::auth::random_bytes(&mut u).map_err(|e| {
+                SqlError::internal(format!("could not generate random values: {e}"))
+            })?;
+            // Version 4, variant RFC 9562.
+            u[6] = u[6] & 0x0F | 0x40;
+            u[8] = u[8] & 0x3F | 0x80;
+            Ok(Value::Uuid(u))
+        }
         (Func::OctetLength, [Text(s)]) => Ok(Int4(s.len() as i32)),
         (Func::Floor, [Float8(x)]) => Ok(Float8(x.floor())),
         (Func::Floor, [Num(n)]) => Ok(Num(floor(n)?)),
@@ -479,6 +532,61 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         }
         _ => Err(SqlError::internal("bad function arguments")),
     }
+}
+
+fn unknown_encoding(name: &str) -> SqlError {
+    error(
+        code::INVALID_PARAMETER_VALUE,
+        format!("unrecognized encoding: \"{name}\""),
+    )
+}
+
+/// Base64 with a line break after every 76 characters, as in PostgreSQL.
+fn base64(b: &[u8]) -> String {
+    b.chunks(57)
+        .map(|line| {
+            let end = if line.len() == 57 { "\n" } else { "" };
+            crate::auth::base64::encode(line) + end
+        })
+        .collect()
+}
+
+fn from_base64(s: &str) -> Result<Vec<u8>> {
+    let bad = |msg: String| error(code::INVALID_PARAMETER_VALUE, msg);
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut n, mut have, mut pads) = (0u32, 0, 0);
+    for c in s.chars().filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r')) {
+        let v = if c == '=' {
+            if pads == 0 {
+                if have < 2 {
+                    return Err(bad(
+                        "unexpected \"=\" while decoding base64 sequence".to_owned()
+                    ));
+                }
+                pads = 4 - have;
+            }
+            0
+        } else {
+            u8::try_from(c)
+                .ok()
+                .and_then(crate::auth::base64::value)
+                .ok_or_else(|| {
+                    bad(format!(
+                        "invalid symbol \"{c}\" found while decoding base64 sequence"
+                    ))
+                })?
+        };
+        n = n << 6 | v;
+        have += 1;
+        if have == 4 {
+            out.extend_from_slice(&n.to_be_bytes()[1..4 - pads]);
+            (n, have) = (0, 0);
+        }
+    }
+    if have != 0 {
+        return Err(bad("invalid base64 end sequence".to_owned()));
+    }
+    Ok(out)
 }
 
 /// Monday of the ISO week of day `d` (days since 1970-01-01).

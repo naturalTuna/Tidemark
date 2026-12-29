@@ -111,6 +111,15 @@ pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
+            Value::Uuid(u) => {
+                out.push(11);
+                out.extend_from_slice(u);
+            }
+            Value::Bytea(b) => {
+                out.push(12);
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
             Value::Numeric(n) => {
                 // The index key form: self-delimiting, scale-independent.
                 out.push(7);

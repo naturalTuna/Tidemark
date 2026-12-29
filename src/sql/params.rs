@@ -18,7 +18,10 @@ use std::ops::ControlFlow;
 use sqlparser::ast;
 
 use super::binder::{Bound, parse_expr};
-use super::datum::{format_date, format_float8, format_timestamp, format_timestamptz, parse_value};
+use super::datum::{
+    format_bytea, format_date, format_float8, format_timestamp, format_timestamptz, format_uuid,
+    parse_value,
+};
 use super::error::{Result, SqlError, code};
 use super::expr::{CastMode, Expr, cast};
 use super::plan::OutCol;
@@ -42,6 +45,7 @@ impl ParamType {
     pub fn from_oid(oid: u32) -> Self {
         match oid {
             16 => ParamType::Known(DataType::Bool),
+            17 => ParamType::Known(DataType::Bytea),
             20 => ParamType::Known(DataType::Int8),
             21 => ParamType::Known(DataType::Int2),
             23 => ParamType::Known(DataType::Int4),
@@ -52,6 +56,7 @@ impl ParamType {
             1082 => ParamType::Known(DataType::Date),
             1114 => ParamType::Known(DataType::Timestamp),
             1184 => ParamType::Known(DataType::TimestampTz),
+            2950 => ParamType::Known(DataType::Uuid),
             1700 => ParamType::Known(DataType::Numeric(None)),
             _ => ParamType::Unknown,
         }
@@ -147,6 +152,8 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
         ParamType::Known(DataType::Numeric(_)) => {
             Numeric::from_binary(b).ok_or_else(bad)?.to_string()
         }
+        ParamType::Known(DataType::Uuid) => format_uuid(fixed(16)?.try_into().map_err(|_| bad())?),
+        ParamType::Known(DataType::Bytea) => format_bytea(b),
         ParamType::Known(DataType::Text | DataType::Varchar(_)) => String::from_utf8(b.to_vec())
             .map_err(|_| {
                 SqlError::new(

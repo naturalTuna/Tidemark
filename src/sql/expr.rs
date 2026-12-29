@@ -136,6 +136,11 @@ pub enum Func {
     DatePart,
     /// extract(): numeric.
     Extract,
+    /// encode(bytea, format) and decode(text, format)
+    Encode,
+    Decode,
+    /// Volatile.
+    GenRandomUuid,
 }
 
 /// A bound expression evaluated against one input row.
@@ -291,6 +296,8 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         | (Value::Timestamp(x), Value::Timestamp(y))
         | (Value::TimestampTz(x), Value::TimestampTz(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+        (Value::Bytea(x), Value::Bytea(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
         (Value::Float8(x), Value::Float8(y)) => match (x.is_nan(), y.is_nan()) {
@@ -513,6 +520,7 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
         (Value::Numeric(n), DataType::Int8) => Value::Int8(numeric_to_int(&n, "bigint")?),
         (Value::Numeric(n), DataType::Float8) => Value::Float8(numeric_to_float8(&n)?),
         (Value::Bool(b), DataType::Bool) => Value::Bool(b),
+        (v @ Value::Uuid(_), DataType::Uuid) | (v @ Value::Bytea(_), DataType::Bytea) => v,
         (Value::Bool(b), DataType::Int4) => Value::Int4(i32::from(b)),
         (Value::Date(d), DataType::Date) => Value::Date(d),
         (Value::Date(d), DataType::Timestamp) => Value::Timestamp(midnight(d)?),
@@ -637,6 +645,10 @@ impl Expr {
                         (Value::Text(mut x), Value::Text(y)) => {
                             x.push_str(&y);
                             Value::Text(x)
+                        }
+                        (Value::Bytea(mut x), Value::Bytea(y)) => {
+                            x.extend_from_slice(&y);
+                            Value::Bytea(x)
                         }
                         _ => return Err(SqlError::internal("|| on non-text")),
                     },
@@ -765,6 +777,7 @@ impl Expr {
                     (Func::Trunc, [Value::Numeric(n), Value::Int4(s)]) => {
                         Value::Numeric(n.trunc(*s)?)
                     }
+                    (Func::Length, [Value::Bytea(b)]) => Value::Int4(b.len() as i32),
                     (Func::Length, [Value::Text(s)]) => Value::Int4(s.chars().count() as i32),
                     (Func::Lower, [Value::Text(s)]) => Value::Text(s.to_ascii_lowercase()),
                     (Func::Upper, [Value::Text(s)]) => Value::Text(s.to_ascii_uppercase()),
@@ -784,7 +797,16 @@ impl Expr {
     /// Whether evaluating the expression again gives another result.
     pub fn is_volatile(&self) -> bool {
         let mut found = false;
-        self.walk(&mut |e| found |= matches!(e, Expr::Sequence(_)));
+        self.walk(&mut |e| {
+            found |= matches!(
+                e,
+                Expr::Sequence(_)
+                    | Expr::Func {
+                        func: Func::GenRandomUuid,
+                        ..
+                    }
+            )
+        });
         found
     }
 

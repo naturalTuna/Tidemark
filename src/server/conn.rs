@@ -1293,5 +1293,47 @@ fn binary(v: &Value) -> Option<Vec<u8>> {
         Value::Float8(f) => f.to_be_bytes().to_vec(),
         Value::Text(s) => s.as_bytes().to_vec(),
         Value::Numeric(n) => n.to_binary(),
+        Value::Uuid(u) => u.to_vec(),
+        Value::Bytea(b) => b.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::datum::{format_value, parse_value};
+    use crate::sql::params::{ParamType, decode_binary};
+    use crate::types::DataType;
+
+    /// A value sent in binary reads back as a binary parameter.
+    #[test]
+    fn binary_results_read_back_as_parameters() {
+        for (ty, text, bytes) in [
+            (DataType::Int2, "-2", Some(vec![0xFF, 0xFE])),
+            (DataType::Date, "2000-01-02", Some(vec![0, 0, 0, 1])),
+            (DataType::Date, "0044-03-15 BC", None),
+            (DataType::Timestamp, "2024-02-29 13:45:06.789", None),
+            (
+                DataType::TimestampTz,
+                "2000-01-01 00:00:00.000001+00",
+                Some(vec![0, 0, 0, 0, 0, 0, 0, 1]),
+            ),
+            (DataType::Uuid, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", None),
+            (DataType::Bytea, "\\x00ff10", Some(vec![0, 0xFF, 0x10])),
+            (DataType::Bytea, "\\x", Some(vec![])),
+            (DataType::Numeric(None), "-1234.5678", None),
+        ] {
+            let v = parse_value(ty, text).unwrap();
+            assert_eq!(format_value(&v).as_deref(), Some(text));
+            let b = binary(&v).unwrap();
+            if let Some(bytes) = bytes {
+                assert_eq!(b, bytes, "{text}");
+            }
+
+            assert_eq!(
+                decode_binary(ParamType::from_oid(ty.oid()), &b).unwrap(),
+                text
+            );
+        }
+    }
 }

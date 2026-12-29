@@ -601,6 +601,8 @@ pub fn data_type(t: &ast::DataType) -> Result<DataType> {
         T::DoublePrecision | T::Float8 | T::Double(ast::ExactNumberInfo::None) => DataType::Float8,
         T::Float(ast::ExactNumberInfo::None) => DataType::Float8,
         T::Float(ast::ExactNumberInfo::Precision(p)) if (25..=53).contains(p) => DataType::Float8,
+        T::Uuid => DataType::Uuid,
+        T::Bytea => DataType::Bytea,
         T::Date => DataType::Date,
         T::Timestamp(None, ast::TimezoneInfo::WithTimeZone | ast::TimezoneInfo::Tz) => {
             DataType::TimestampTz
@@ -2432,7 +2434,7 @@ impl<'a> Binder<'a> {
                     let cte = &self.ctes[pos];
                     if cte.volatile && cte.refs > 1 {
                         return Err(SqlError::unsupported(format!(
-                            "several references to WITH query \"{}\", which calls a sequence function",
+                            "several references to WITH query \"{}\", which calls a volatile function",
                             cte.name
                         )));
                     }
@@ -4637,6 +4639,13 @@ impl<'a> Binder<'a> {
             )
         };
         Ok(match (name.as_str(), args.len()) {
+            ("length", 1) if args[0].ty == Ty::Known(DataType::Bytea) => BExpr::known(
+                Expr::Func {
+                    func: Func::Length,
+                    args: args.into_iter().map(|a| a.expr).collect(),
+                },
+                DataType::Int4,
+            ),
             ("lower" | "upper" | "length", 1) => {
                 let a = args
                     .into_iter()
@@ -4781,7 +4790,12 @@ impl<'a> Binder<'a> {
             // Any types: each argument's own text form is used.
             ("concat", n) if n > 0 => concat(Func::Concat, args)?,
             ("concat_ws", n) if n > 1 => concat(Func::ConcatWs, args)?,
-            _ => builtin(&name, args)?,
+            _ => {
+                if name == "gen_random_uuid" {
+                    self.volatile += 1;
+                }
+                builtin(&name, args)?
+            }
         })
     }
 
@@ -4967,7 +4981,7 @@ impl<'a> Binder<'a> {
                     _ => return Err(no_func()),
                 },
                 "min" | "max" => {
-                    if arg_ty == DataType::Bool {
+                    if matches!(arg_ty, DataType::Bool | DataType::Uuid) {
                         return Err(no_func());
                     }
                     let f = if name == "min" {
@@ -5351,6 +5365,8 @@ fn data_type_name(t: &ast::DataType) -> Option<&'static str> {
         DataType::Text => "text",
         DataType::Varchar(_) => "varchar",
         DataType::Numeric(_) => "numeric",
+        DataType::Uuid => "uuid",
+        DataType::Bytea => "bytea",
     })
 }
 
@@ -5511,6 +5527,16 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         r: Box::new(r),
     };
     if bop == BinOp::Concat {
+        const BYTEA: Ty = Ty::Known(DataType::Bytea);
+        if [&l.ty, &r.ty]
+            .iter()
+            .all(|t| matches!(t, Ty::Unknown) || **t == BYTEA)
+            && (l.ty == BYTEA || r.ty == BYTEA)
+        {
+            let l = coerce(l, DataType::Bytea, Coercion::Implicit)?;
+            let r = coerce(r, DataType::Bytea, Coercion::Implicit)?;
+            return Ok(BExpr::known(mk(l, r), DataType::Bytea));
+        }
         // text || anything (anytextcat); unknown || unknown is text.
         let textish = |t: &Ty| matches!(t, Ty::Unknown) || matches!(t, Ty::Known(k) if is_text(*k));
         if !textish(&l.ty) && !textish(&r.ty) {

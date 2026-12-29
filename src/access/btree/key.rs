@@ -12,6 +12,8 @@
 //! | FLOAT8               | -0 → 0 and NaN → one NaN, then: positive → flip   |
 //! |                      | sign bit, negative → flip all bits (NaN greatest) |
 //! | TEXT/VARCHAR         | bytes + `0x00` (text never contains NUL; C order) |
+//! | UUID                 | its 16 bytes                                      |
+//! | BYTEA                | bytes with `0x00` as `0x00 0xFF`, then `0x00 0x01`|
 //! | NUMERIC              | class byte; finite non-zero values add the weight |
 //! |                      | (BE i16, sign flipped), digits as BE u16 of d + 1 |
 //! |                      | and `0x0000`; negative values invert those bytes  |
@@ -35,6 +37,10 @@ const NOT_NULL: u8 = 0x01;
 const NULL: u8 = 0x02;
 /// Terminator of a text value.
 const TEXT_END: u8 = 0x00;
+
+/// After a `0x00` in a BYTEA value: the byte itself, or the end.
+const BYTEA_ZERO: u8 = 0xFF;
+const BYTEA_END: u8 = 0x01;
 
 /// Encoded size of a TID suffix.
 pub const TID_LEN: usize = 6;
@@ -103,6 +109,16 @@ pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Re
                 out.extend_from_slice(s.as_bytes());
                 out.push(TEXT_END);
             }
+            Value::Uuid(u) => out.extend_from_slice(u),
+            Value::Bytea(b) => {
+                for &x in b {
+                    out.push(x);
+                    if x == 0 {
+                        out.push(BYTEA_ZERO);
+                    }
+                }
+                out.extend_from_slice(&[0, BYTEA_END]);
+            }
             Value::Numeric(n) => numeric_key(n, out),
         }
     }
@@ -159,12 +175,35 @@ pub fn decode_key(attrs: &[DataType], buf: &[u8]) -> Result<(Vec<Value>, usize)>
                 let s = std::str::from_utf8(&rest[..end]).map_err(|_| TypeError::InvalidUtf8)?;
                 (Value::Text(s.to_owned()), end + 1)
             }
+            DataType::Uuid => {
+                let mut u = [0; 16];
+                u.copy_from_slice(rest.get(..16).ok_or(KeyError::Truncated)?);
+                (Value::Uuid(u), 16)
+            }
+            DataType::Bytea => bytea_from_key(rest)?,
             DataType::Numeric(_) => numeric_from_key(rest)?,
         };
         values.push(v);
         pos += used;
     }
     Ok((values, pos))
+}
+
+fn bytea_from_key(b: &[u8]) -> Result<(Value, usize)> {
+    let mut out = Vec::new();
+    let mut it = b.iter().enumerate();
+    while let Some((_, &x)) = it.next() {
+        if x == 0 {
+            match it.next() {
+                Some((_, &BYTEA_ZERO)) => {}
+                Some((i, &BYTEA_END)) => return Ok((Value::Bytea(out), i + 1)),
+                Some(_) => return Err(KeyError::Corrupt("bytea escape")),
+                None => break,
+            }
+        }
+        out.push(x);
+    }
+    Err(KeyError::Truncated)
 }
 
 /// Appends a TID suffix (sorts by block, then slot).
@@ -308,6 +347,8 @@ mod tests {
                 (false, false) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
             },
             (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+            (Value::Bytea(x), Value::Bytea(y)) => x.cmp(y),
             (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
             _ => panic!("mixed types"),
         }
@@ -455,6 +496,14 @@ mod tests {
 
     fn scalar(ty: DataType) -> BoxedStrategy<Value> {
         let v: BoxedStrategy<Value> = match ty {
+            DataType::Uuid => any::<[u8; 16]>().prop_map(Value::Uuid).boxed(),
+            // Few distinct bytes, so that values share prefixes.
+            DataType::Bytea => prop::collection::vec(
+                prop_oneof![Just(0u8), Just(1), Just(255), any::<u8>()],
+                0..6,
+            )
+            .prop_map(Value::Bytea)
+            .boxed(),
             DataType::Int2 => any::<i16>().prop_map(Value::Int2).boxed(),
             DataType::Int4 => any::<i32>().prop_map(Value::Int4).boxed(),
             DataType::Int8 => any::<i64>().prop_map(Value::Int8).boxed(),
@@ -491,6 +540,8 @@ mod tests {
     fn schema() -> impl Strategy<Value = Vec<DataType>> {
         prop::collection::vec(
             prop_oneof![
+                Just(DataType::Uuid),
+                Just(DataType::Bytea),
                 Just(DataType::Int2),
                 Just(DataType::Int4),
                 Just(DataType::Int8),

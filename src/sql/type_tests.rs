@@ -524,3 +524,296 @@ fn tz_answers_as_postgres() {
         ],
     );
 }
+
+#[test]
+fn uuid_answers_as_postgres() {
+    check(
+        "create table u (id uuid primary key, n int); create table g (id uuid default gen_random_uuid() primary key, n int); create table y (id int primary key, b bytea); \
+         insert into u values ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1), ('A0EEBC999C0B4EF8BB6D6BB9BD380A12', 2), ('{b0eebc99-9c0b4ef8-bb6d6bb9-bd380a13}', 3), ('00000000-0000-0000-0000-000000000000', 4); \
+         insert into g (n) values (1), (2), (3); \
+         insert into y values (1, '\\x00ff10'), (2, '\\x00'), (3, ''), (4, 'abc'), (5, '\\x0000'), (6, null), (7, '\\x00ff'), (8, 'a\\\\b\\001'); \
+         create index y_b on y (b);",
+        &[
+            (
+                "select * from u order by id",
+                "00000000-0000-0000-0000-000000000000|4\na0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|1\na0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12|2\nb0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13|3",
+            ),
+            (
+                "select n from u where id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+                "1",
+            ),
+            (
+                "select n from u where id in ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', '00000000-0000-0000-0000-000000000000') order by n",
+                "2\n4",
+            ),
+            (
+                "select n from u where id > 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' order by n",
+                "2\n3",
+            ),
+            (
+                "select id::text, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid from u where n = 1",
+                "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            ),
+            (
+                "select 'x'::uuid",
+                "!22P02: invalid input syntax for type uuid: \"x\"",
+            ),
+            (
+                "select 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1'::uuid",
+                "!22P02: invalid input syntax for type uuid: \"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1\"",
+            ),
+            (
+                "select 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a111'::uuid",
+                "!22P02: invalid input syntax for type uuid: \"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a111\"",
+            ),
+            (
+                "select '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid",
+                "!22P02: invalid input syntax for type uuid: \"{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\"",
+            ),
+            (
+                "select 'a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11'::uuid",
+                "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            ),
+            (
+                "select 'a0e-ebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid",
+                "!22P02: invalid input syntax for type uuid: \"a0e-ebc99-9c0b-4ef8-bb6d-6bb9bd380a11\"",
+            ),
+            (
+                "select ' a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid",
+                "!22P02: invalid input syntax for type uuid: \" a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\"",
+            ),
+            ("select 1::uuid", "!42846: cannot cast type integer to uuid"),
+            (
+                "select id::int from u",
+                "!42846: cannot cast type uuid to integer",
+            ),
+            (
+                "select id + 1 from u",
+                "!42883: operator does not exist: uuid + integer",
+            ),
+            (
+                "select id = 'zz' from u",
+                "!22P02: invalid input syntax for type uuid: \"zz\"",
+            ),
+            (
+                "select min(id) from u",
+                "!42883: function min(uuid) does not exist",
+            ),
+            ("select count(distinct id) from u", "4"),
+            (
+                "insert into u values ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 9)",
+                "!23505: duplicate key value violates unique constraint \"u_pkey\"",
+            ),
+            (
+                "insert into u values (null, 9)",
+                "!23502: null value in column \"id\" of relation \"u\" violates not-null constraint",
+            ),
+            (
+                "select count(distinct id), count(*), count(id) from g",
+                "3|3|3",
+            ),
+            (
+                "select length(id::text), substr(id::text, 15, 1) from g limit 1",
+                "36|4",
+            ),
+            ("select gen_random_uuid() = gen_random_uuid()", "f"),
+            (
+                "select count(distinct x) from (select gen_random_uuid() as x from g) s",
+                "3",
+            ),
+            (
+                "select id || '' from u where n = 4",
+                "00000000-0000-0000-0000-000000000000",
+            ),
+            (
+                "select upper(id::text) from u where n = 1",
+                "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            ),
+            (
+                "select id from u union select id from u order by 1 limit 1",
+                "00000000-0000-0000-0000-000000000000",
+            ),
+            (
+                "select u.n from u join u v on u.id = v.id order by 1",
+                "1\n2\n3\n4",
+            ),
+            (
+                "select coalesce(null, id) from u where n = 4",
+                "00000000-0000-0000-0000-000000000000",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn bytea_answers_as_postgres() {
+    check(
+        "create table u (id uuid primary key, n int); create table g (id uuid default gen_random_uuid() primary key, n int); create table y (id int primary key, b bytea); \
+         insert into u values ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1), ('A0EEBC999C0B4EF8BB6D6BB9BD380A12', 2), ('{b0eebc99-9c0b4ef8-bb6d6bb9-bd380a13}', 3), ('00000000-0000-0000-0000-000000000000', 4); \
+         insert into g (n) values (1), (2), (3); \
+         insert into y values (1, '\\x00ff10'), (2, '\\x00'), (3, ''), (4, 'abc'), (5, '\\x0000'), (6, null), (7, '\\x00ff'), (8, 'a\\\\b\\001'); \
+         create index y_b on y (b);",
+        &[
+            (
+                "select * from y order by b, id",
+                "3|\\x\n2|\\x00\n5|\\x0000\n7|\\x00ff\n1|\\x00ff10\n8|\\x615c6201\n4|\\x616263\n6|NULL",
+            ),
+            ("select id from y where b = '\\x00ff'", "7"),
+            (
+                "select id from y where b > '\\x00' and b < '\\x01' order by id",
+                "1\n5\n7",
+            ),
+            (
+                "select id from y where b >= '\\x0000' order by id",
+                "1\n4\n5\n7\n8",
+            ),
+            (
+                "select id from y where b in ('\\x00', 'abc') order by id",
+                "2\n4",
+            ),
+            (
+                "select '\\xDEADbeef'::bytea, '\\x'::bytea, '\\x DE AD'::bytea, 'abc'::bytea, '\\\\'::bytea, '\\101\\000'::bytea",
+                "\\xdeadbeef|\\x|\\xdead|\\x616263|\\x5c|\\x4100",
+            ),
+            (
+                "select '\\xabc'::bytea",
+                "!22023: invalid hexadecimal data: odd number of digits",
+            ),
+            (
+                "select '\\xzz'::bytea",
+                "!22023: invalid hexadecimal digit: \"z\"",
+            ),
+            (
+                "select 'a\\b'::bytea",
+                "!22P02: invalid input syntax for type bytea",
+            ),
+            (
+                "select 'a\\9'::bytea",
+                "!22P02: invalid input syntax for type bytea",
+            ),
+            ("select 'é'::bytea", "\\xc3a9"),
+            ("select b::text from y where id = 1", "\\x00ff10"),
+            ("select 'abc'::text::bytea", "\\x616263"),
+            (
+                "select length(b), octet_length(b) from y order by id",
+                "3|3\n1|1\n0|0\n3|3\n2|2\nNULL|NULL\n2|2\n4|4",
+            ),
+            ("select b || '\\x01' from y where id = 1", "\\x00ff1001"),
+            ("select b || b from y where id = 4", "\\x616263616263"),
+            ("select 'x' || b from y where id = 4", "\\x78616263"),
+            ("select b || 'x'::text from y where id = 4", "\\x616263x"),
+            (
+                "select b || 1 from y where id = 4",
+                "!42883: operator does not exist: bytea || integer",
+            ),
+            (
+                "select encode(b, 'hex'), encode(b, 'base64'), encode(b, 'escape') from y order by id",
+                "00ff10|AP8Q|\\000\\377\u{0010}\n00|AA==|\\000\n||\n616263|YWJj|abc\n0000|AAA=|\\000\\000\nNULL|NULL|NULL\n00ff|AP8=|\\000\\377\n615c6201|YVxiAQ==|a\\\\b\u{0001}",
+            ),
+            (
+                "select decode('DEad', 'hex'), decode('AP8Q', 'base64'), decode('a\\\\b\\001', 'escape'), decode('AP 8Q' || chr(10), 'base64')",
+                "\\xdead|\\x00ff10|\\x615c6201|\\x00ff10",
+            ),
+            (
+                "select decode('abc', 'hex')",
+                "!22023: invalid hexadecimal data: odd number of digits",
+            ),
+            (
+                "select decode('zz', 'hex')",
+                "!22023: invalid hexadecimal digit: \"z\"",
+            ),
+            (
+                "select decode('A', 'base64')",
+                "!22023: invalid base64 end sequence",
+            ),
+            (
+                "select decode('A*==', 'base64')",
+                "!22023: invalid symbol \"*\" found while decoding base64 sequence",
+            ),
+            (
+                "select decode('AA', 'base64')",
+                "!22023: invalid base64 end sequence",
+            ),
+            (
+                "select decode('AA==', 'base64'), decode('AAA=', 'base64')",
+                "\\x00|\\x0000",
+            ),
+            (
+                "select encode('a', 'nope')",
+                "!22023: unrecognized encoding: \"nope\"",
+            ),
+            (
+                "select decode('a', 'nope')",
+                "!22023: unrecognized encoding: \"nope\"",
+            ),
+            (
+                "select length(encode(decode(repeat('00', 60), 'hex'), 'base64')), encode(decode(repeat('00', 60), 'hex'), 'base64')",
+                "81|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAA",
+            ),
+            (
+                "select b + 1 from y",
+                "!42883: operator does not exist: bytea + integer",
+            ),
+            (
+                "select min(b), max(b), count(distinct b) from y",
+                "\\x|\\x616263|7",
+            ),
+            (
+                "select sum(b) from y",
+                "!42883: function sum(bytea) does not exist",
+            ),
+            (
+                "select b, count(*) from y group by b order by b limit 3",
+                "\\x|1\n\\x00|1\n\\x0000|1",
+            ),
+            (
+                "insert into y values (20, 'a\\1')",
+                "!22P02: invalid input syntax for type bytea",
+            ),
+            (
+                "insert into y values (21, 'text'::text)",
+                "!42804: column \"b\" is of type bytea but expression is of type text",
+            ),
+            (
+                "insert into y values (22, E'\\\\x0102') returning b",
+                "\\x0102",
+            ),
+            (
+                "select a.id, c.id from y a join y c on a.b = c.b order by 1",
+                "1|1\n2|2\n3|3\n4|4\n5|5\n7|7\n8|8\n22|22",
+            ),
+            ("select coalesce(b, '\\x99') from y where id = 6", "\\x99"),
+            (
+                "select substring('\\x010203'::bytea, 2, 1), substring('\\x010203'::bytea from 2)",
+                "\\x02|\\x0203",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn zones_after_a_bare_date() {
+    check(
+        "",
+        &[
+            ("select timestamptz '2024-01-01Z'", "2024-01-01 00:00:00+00"),
+            (
+                "select timestamptz '2024-01-01 utc'",
+                "2024-01-01 00:00:00+00",
+            ),
+            (
+                "select timestamptz '2024-01-01 -08'",
+                "2024-01-01 08:00:00+00",
+            ),
+            (
+                "select timestamptz '2024-01-01 +09 BC'",
+                "2025-12-31 15:00:00+00 BC",
+            ),
+            ("select date '2024-01-01 -08'", "2024-01-01"),
+            (
+                "select timestamptz '2024-01-01-08'",
+                "!22007: invalid input syntax for type timestamp with time zone: \"2024-01-01-08\"",
+            ),
+        ],
+    );
+}

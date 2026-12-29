@@ -807,7 +807,7 @@ fn extended_query_protocol() {
         show(&c.until_ready()),
         [
             "1",
-            "t [25]",
+            "t [23]",
             "n",
             "E 08P01 bind message supplies 0 parameters, but prepared statement \"ins\" requires 1",
             "Z I"
@@ -1573,4 +1573,197 @@ fn reload_on_sighup() {
             .success()
     );
     assert!(child.0.wait().unwrap().success(), "{}", log_text());
+}
+
+/// Runs `sql` through the extended protocol, with parameters in binary.
+fn extended(c: &mut Client, sql: &str, types: Vec<u32>, args: Vec<Option<Bytes>>) -> Vec<String> {
+    c.send(F::Parse(Parse::new(None, sql.into(), types)));
+    c.send(F::Bind(Bind::new(None, None, vec![1], args, vec![])));
+    c.send(F::Execute(Execute::new(None, 0)));
+    c.send(F::Sync(SyncMsg::new()));
+    show(&c.until_ready())
+}
+
+/// JDBC, asyncpg and others end a failed transaction with the extended
+/// protocol.
+#[test]
+fn a_failed_block_can_be_ended_with_the_extended_protocol() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    let mut run = |sql: &str| extended(&mut c, sql, vec![], vec![]);
+    run("CREATE TABLE t (id int)");
+    assert_eq!(run("BEGIN"), ["1", "2", "C BEGIN", "Z T"]);
+    run("INSERT INTO t VALUES (1)");
+    run("SAVEPOINT s");
+    assert_eq!(run("SELECT 1/0").last().unwrap(), "Z E");
+    let refused = run("SELECT 1");
+    assert!(refused[1].starts_with("E 25P02"), "{refused:?}");
+    assert_eq!(
+        run("ROLLBACK TO SAVEPOINT s"),
+        ["1", "2", "C ROLLBACK", "Z T"]
+    );
+    assert_eq!(run("COMMIT"), ["1", "2", "C COMMIT", "Z I"]);
+    run("BEGIN");
+    run("SELECT 1/0");
+    assert_eq!(run("ROLLBACK"), ["1", "2", "C ROLLBACK", "Z I"]);
+    run("BEGIN");
+    run("SELECT 1/0");
+    assert_eq!(run("COMMIT"), ["1", "2", "C ROLLBACK", "Z I"]);
+    assert_eq!(run("SELECT count(*) FROM t")[2], "D 1");
+}
+
+#[test]
+fn deallocate_forgets_prepared_statements() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    let prepare = |c: &mut Client, name: &str| {
+        c.send(F::Parse(Parse::new(
+            Some(name.into()),
+            "SELECT 1".into(),
+            vec![],
+        )));
+        c.send(F::Sync(SyncMsg::new()));
+        show(&c.until_ready())
+    };
+    assert_eq!(prepare(&mut c, "a"), ["1", "Z I"]);
+    assert_eq!(prepare(&mut c, "b"), ["1", "Z I"]);
+    assert_eq!(show(&c.query("DEALLOCATE a")), ["C DEALLOCATE", "Z I"]);
+    assert_eq!(prepare(&mut c, "a"), ["1", "Z I"]);
+    assert!(prepare(&mut c, "b")[0].starts_with("E 42P05"));
+    // Unknown: an error, which fails the block it is in.
+    c.query("BEGIN");
+    let r = show(&c.query("DEALLOCATE nope"));
+    assert!(r[0].starts_with("E 26000"), "{r:?}");
+    assert_eq!(r[1], "Z E");
+    c.query("ROLLBACK");
+    assert_eq!(
+        extended(&mut c, "DEALLOCATE ALL", vec![], vec![]),
+        ["1", "2", "C DEALLOCATE ALL", "Z I"]
+    );
+    assert_eq!(prepare(&mut c, "a"), ["1", "Z I"]);
+    assert_eq!(show(&c.query("DISCARD ALL")), ["C DISCARD ALL", "Z I"]);
+    assert_eq!(prepare(&mut c, "a"), ["1", "Z I"]);
+}
+
+#[test]
+fn arrays_can_be_sent_in_binary() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    let ints = |items: &[Option<i32>]| {
+        let mut b = Vec::new();
+        for n in [1, 1, 23, items.len() as i32, 1] {
+            b.extend_from_slice(&i32::to_be_bytes(n));
+        }
+        for i in items {
+            match i {
+                None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(i) => {
+                    b.extend_from_slice(&4i32.to_be_bytes());
+                    b.extend_from_slice(&i.to_be_bytes());
+                }
+            }
+        }
+        b
+    };
+    let sql = "SELECT count(*) FROM generate_series(1, 9) AS g(n) WHERE n = ANY ($1)";
+    let good = ints(&[Some(2), None, Some(5), Some(70)]);
+    let r = extended(&mut c, sql, vec![1007], vec![Some(good.clone().into())]);
+    assert_eq!(r[2], "D 2");
+    let empty: Vec<u8> = [0i32, 0, 23].iter().flat_map(|n| n.to_be_bytes()).collect();
+    let r = extended(&mut c, sql, vec![1007], vec![Some(empty.into())]);
+    assert_eq!(r[2], "D 0");
+    // Cut short anywhere, or of another type: an error, not a panic.
+    for n in 0..good.len() {
+        let cut = Bytes::copy_from_slice(&good[..n]);
+        let r = extended(&mut c, sql, vec![1007], vec![Some(cut)]);
+        assert!(r[1].starts_with("E 22P03"), "{n}: {r:?}");
+    }
+    let r = extended(&mut c, sql, vec![1016], vec![Some(good.into())]);
+    assert!(r[1].starts_with("E 22P03"), "{r:?}");
+}
+
+/// Describe tells the types that the statement gives its parameters, and
+/// then takes binary values of them (asyncpg, pgx, tokio-postgres).
+#[test]
+fn describe_infers_parameter_types() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    c.query(
+        "CREATE TABLE t (id int PRIMARY KEY, b bigint, n numeric(9,2), v varchar(5), \
+         ts timestamptz, ok boolean)",
+    );
+    let describe = |c: &mut Client, sql: &str, declared: Vec<u32>| {
+        c.send(F::Parse(Parse::new(None, sql.into(), declared)));
+        c.send(F::Describe(Describe::new(b'S', None)));
+        c.send(F::Sync(SyncMsg::new()));
+        show(&c.until_ready())[1].clone()
+    };
+    for (sql, types) in [
+        (
+            "INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6)",
+            "t [23, 20, 1700, 1043, 1184, 16]",
+        ),
+        (
+            "INSERT INTO t (v, id) VALUES ('a', $1), ($2, 2) \
+             ON CONFLICT (id) DO UPDATE SET b = $3 WHERE t.n > $4",
+            "t [23, 1043, 20, 1700]",
+        ),
+        ("UPDATE t SET v = $1 WHERE id = $2", "t [1043, 23]"),
+        ("DELETE FROM t WHERE ts < $1", "t [1184]"),
+        (
+            "SELECT id FROM t WHERE id = ANY ($1) LIMIT $2",
+            "t [1007, 20]",
+        ),
+        ("SELECT * FROM t WHERE $1 IS NULL OR id = $1", "t [23]"),
+        ("SELECT id FROM t WHERE b = ANY ($1::int8[])", "t [1016]"),
+        ("SELECT id + $1 FROM t WHERE v LIKE $2", "t [23, 25]"),
+        (
+            "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.b = $1)",
+            "t [20]",
+        ),
+        ("SELECT $1::date", "t [1082]"),
+        // As int and as bigint: the wider.
+        ("SELECT id FROM t WHERE id = $1 AND b = $1", "t [20]"),
+        // Nothing to go by, or no one type: text.
+        ("SELECT $1", "t [25]"),
+        ("SELECT id FROM t WHERE id = $1 AND ts = $1", "t [25]"),
+        ("SET application_name = 'x'", "t []"),
+    ] {
+        assert_eq!(describe(&mut c, sql, vec![]), types, "{sql}");
+    }
+    // A declared type stays.
+    let sql = "SELECT id FROM t WHERE id = $1 AND b = $2";
+    assert_eq!(describe(&mut c, sql, vec![20]), "t [20, 20]");
+
+    let bind = |c: &mut Client, args: Vec<Option<Bytes>>, format: i16| {
+        c.send(F::Bind(Bind::new(None, None, vec![format], args, vec![])));
+        c.send(F::Execute(Execute::new(None, 0)));
+        c.send(F::Sync(SyncMsg::new()));
+        show(&c.until_ready())
+    };
+    describe(
+        &mut c,
+        "INSERT INTO t (id, b, v) VALUES ($1, $2, $3)",
+        vec![],
+    );
+    let binary = vec![
+        Some(Bytes::copy_from_slice(&7i32.to_be_bytes())),
+        Some(Bytes::copy_from_slice(&(1i64 << 40).to_be_bytes())),
+        Some(Bytes::from("abc")),
+    ];
+    assert_eq!(bind(&mut c, binary, 1), ["2", "C INSERT 0 1", "Z I"]);
+    let text = ["8", "9", "x"].map(|s| Some(Bytes::from(s))).to_vec();
+    assert_eq!(bind(&mut c, text, 0), ["2", "C INSERT 0 1", "Z I"]);
+    describe(&mut c, "SELECT $1 || '!', id FROM t WHERE v = $2", vec![]);
+    let binary = ["hi", "abc"].map(|s| Some(Bytes::from(s))).to_vec();
+    assert_eq!(bind(&mut c, binary, 1)[1], "D hi!|7");
+    // Mixed uses of a value that is text to the client.
+    describe(&mut c, "SELECT id FROM t WHERE id = $1 AND v < $1", vec![]);
+    assert_eq!(bind(&mut c, vec![Some(Bytes::from("8"))], 1).len(), 3);
+
+    // An error fails the block.
+    c.query("BEGIN");
+    let r = describe(&mut c, "SELECT nope FROM t WHERE id = $1", vec![]);
+    assert!(r.starts_with("E 42703"), "{r}");
+    assert_eq!(show(&c.query("COMMIT")), ["C ROLLBACK", "Z I"]);
 }

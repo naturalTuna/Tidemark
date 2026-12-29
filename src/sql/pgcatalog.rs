@@ -1052,6 +1052,32 @@ fn pg_user(o: &Objects) -> ViewRows {
 }
 
 fn pg_type() -> ViewRows {
+    // Clients look up `name` for the longest identifier (JDBC).
+    let name = vec![
+        oid(19),
+        text("name"),
+        oid(PG_CATALOG),
+        oid(BOOTSTRAP_USER_OID),
+        Value::Int2(64),
+        NO,
+        text("b"),
+        text("S"),
+        NO,
+        YES,
+        text(","),
+        oid(0),
+        oid(18),
+        oid(0),
+        text("c"),
+        text("p"),
+        NO,
+        oid(0),
+        Value::Int4(-1),
+        Value::Int4(0),
+        oid(950),
+        NULL,
+        NULL,
+    ];
     let rows = TYPES.iter().map(
         |&(ty, name, len, by_value, category, preferred, align, storage)| {
             vec![
@@ -1088,7 +1114,7 @@ fn pg_type() -> ViewRows {
              typarray:o typalign:t typstorage:t typnotnull:b typbasetype:o typtypmod:4 \
              typndims:4 typcollation:o typdefault:t typacl:t",
         ),
-        rows: rows.collect(),
+        rows: rows.chain([name]).collect(),
     }
 }
 

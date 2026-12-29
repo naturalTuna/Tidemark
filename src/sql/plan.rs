@@ -74,6 +74,8 @@ pub enum AggFunc {
     BoolOr,
     /// string_agg(text, separator)
     StringAgg,
+    /// Its argument is the element in text form.
+    ArrayAgg,
 }
 
 /// One aggregate computed per group.
@@ -240,7 +242,7 @@ pub enum RowWait {
     Skip,
 }
 
-/// A function in FROM. Its rows have one column.
+/// A set-returning function. Its rows have one column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableFunc {
     /// generate_series(start, stop [, step]) of int4 or of int8

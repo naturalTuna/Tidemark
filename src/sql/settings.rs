@@ -46,6 +46,7 @@ pub struct Settings {
     /// its connection is closed (`None`: forever).
     pub idle_in_transaction_session_timeout: Option<Duration>,
     pub default_isolation: Isolation,
+    pub default_read_only: bool,
     pub extra_float_digits: i32,
     pub search_path: String,
     /// The second half of DateStyle (MDY, DMY, YMD); output is always ISO.
@@ -64,6 +65,7 @@ impl Settings {
             statement_timeout: None,
             idle_in_transaction_session_timeout: None,
             default_isolation: Isolation::ReadCommitted,
+            default_read_only: false,
             extra_float_digits: 1,
             search_path: "\"$user\", public".to_owned(),
             date_order: "MDY".to_owned(),
@@ -97,7 +99,11 @@ impl Settings {
 pub fn is_reported(name: &str) -> bool {
     matches!(
         name,
-        "application_name" | "client_encoding" | "DateStyle" | "TimeZone"
+        "application_name"
+            | "client_encoding"
+            | "DateStyle"
+            | "TimeZone"
+            | "default_transaction_read_only"
     )
 }
 
@@ -118,6 +124,10 @@ const PARAMETERS: &[(&str, &str)] = &[
         "Isolation level of new transactions.",
     ),
     (
+        "default_transaction_read_only",
+        "Whether new transactions refuse to write.",
+    ),
+    (
         "extra_float_digits",
         "Accepted for clients; floats always print their shortest exact form.",
     ),
@@ -133,12 +143,15 @@ const PARAMETERS: &[(&str, &str)] = &[
     ("is_superuser", "Whether the user is a superuser."),
     ("lock_timeout", "Longest wait for a lock (0: no limit)."),
     ("max_connections", "Most connections at a time."),
+    ("max_identifier_length", "Longest name, in bytes."),
+    ("max_index_keys", "Most columns of an index."),
     ("search_path", "Accepted for clients; there are no schemas."),
     ("server_encoding", "Character encoding of the database."),
     (
         "server_version",
         "The PostgreSQL version the server behaves as.",
     ),
+    ("server_version_num", "The same version as a number."),
     (
         "standard_conforming_strings",
         "Whether backslashes in '...' are ordinary characters.",
@@ -151,6 +164,10 @@ const PARAMETERS: &[(&str, &str)] = &[
     (
         "transaction_isolation",
         "Isolation level of the current transaction.",
+    ),
+    (
+        "transaction_read_only",
+        "Whether the current transaction refuses to write.",
     ),
 ];
 
@@ -167,6 +184,40 @@ pub fn canonical_name(name: &str) -> Result<&'static str> {
                 format!("unrecognized configuration parameter \"{name}\""),
             )
         })
+}
+
+/// A parameter's value as pg_settings shows it, its type, and its unit.
+pub fn describe(name: &str, shown: &str) -> (String, &'static str, Option<&'static str>) {
+    if name.ends_with("_timeout") {
+        // What `format_ms` wrote is always read back.
+        let ms = parse_ms(name, shown).map_or(0, |d| d.as_millis());
+        return (ms.to_string(), "integer", Some("ms"));
+    }
+    let kind = match shown {
+        "on" | "off" => "bool",
+        s if s.parse::<i64>().is_ok() => "integer",
+        _ => "string",
+    };
+    (shown.to_owned(), kind, None)
+}
+
+/// Whether SET may change parameter `name`.
+pub fn can_set(name: &str) -> bool {
+    !matches!(
+        name,
+        "deadlock_timeout"
+            | "integer_datetimes"
+            | "is_superuser"
+            | "max_connections"
+            | "max_identifier_length"
+            | "max_index_keys"
+            | "server_encoding"
+            | "server_version"
+            | "server_version_num"
+            | "standard_conforming_strings"
+            | "transaction_isolation"
+            | "transaction_read_only"
+    )
 }
 
 fn invalid(name: &str, value: &str) -> SqlError {
@@ -197,6 +248,38 @@ pub fn isolation_name(i: Isolation) -> &'static str {
     match i {
         Isolation::ReadCommitted => "read committed",
         Isolation::SnapshotIsolation => "repeatable read",
+    }
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn on_off(on: bool) -> String {
+    if on { "on" } else { "off" }.to_owned()
+}
+
+/// The version as current_setting('server_version_num') gives it.
+const SERVER_VERSION_NUM: &str = "180000";
+
+/// The modes of the open transaction, which SHOW and current_setting()
+/// tell.
+#[derive(Debug, Clone, Copy)]
+pub struct Current {
+    pub isolation: Isolation,
+    pub read_only: bool,
+}
+
+impl Current {
+    pub fn of(t: &crate::txn::Transaction) -> Self {
+        Self {
+            isolation: t.isolation(),
+            read_only: t.read_only(),
+        }
     }
 }
 
@@ -327,13 +410,13 @@ impl Settings {
     /// The name, value and description of every parameter (SHOW ALL).
     pub fn show_all(
         &self,
-        current_isolation: Option<Isolation>,
+        current: Option<Current>,
         max_connections: usize,
     ) -> Result<Vec<[String; 3]>> {
         PARAMETERS
             .iter()
             .map(|(n, description)| {
-                let (n, v) = self.show(n, current_isolation, max_connections)?;
+                let (n, v) = self.show(n, current, max_connections)?;
                 Ok([n.to_owned(), v, (*description).to_owned()])
             })
             .collect()
@@ -369,6 +452,9 @@ impl Settings {
                 "default_transaction_isolation" => {
                     self.default_isolation = defaults.default_isolation;
                 }
+                "default_transaction_read_only" => {
+                    self.default_read_only = defaults.default_read_only;
+                }
                 "extra_float_digits" => self.extra_float_digits = defaults.extra_float_digits,
                 "search_path" => self.search_path = defaults.search_path.clone(),
                 "DateStyle" => self.date_order = defaults.date_order.clone(),
@@ -399,6 +485,9 @@ impl Settings {
             "default_transaction_isolation" => {
                 self.default_isolation = parse_isolation(v).ok_or_else(|| invalid(name, v))?;
             }
+            "default_transaction_read_only" => {
+                self.default_read_only = parse_bool(v).ok_or_else(|| invalid(name, v))?;
+            }
             "extra_float_digits" => {
                 self.extra_float_digits = v
                     .trim()
@@ -409,7 +498,10 @@ impl Settings {
             }
             "search_path" => self.search_path = v.to_owned(),
             "client_encoding" => {
-                let norm = v.replace(['-', '_'], "").to_ascii_lowercase();
+                // PostgreSQL ignores all but letters and digits, too: some
+                // clients (asyncpg) send the name in quotes.
+                let mut norm: String = v.chars().filter(char::is_ascii_alphanumeric).collect();
+                norm.make_ascii_lowercase();
                 if norm != "utf8" && norm != "unicode" {
                     return Err(invalid(name, v));
                 }
@@ -448,12 +540,11 @@ impl Settings {
         Ok(name)
     }
 
-    /// SHOW `name` (`current_isolation` is that of the open transaction,
-    /// if any). Returns the canonical name and the value.
+    /// SHOW `name` (`current`: the open transaction's modes, if any). Returns the canonical name and the value.
     pub fn show(
         &self,
         name: &str,
-        current_isolation: Option<Isolation>,
+        current: Option<Current>,
         max_connections: usize,
     ) -> Result<(&'static str, String)> {
         let name = canonical_name(name)?;
@@ -475,8 +566,15 @@ impl Settings {
                 format_ms(self.idle_in_transaction_session_timeout)
             }
             "TimeZone" => "UTC".to_owned(),
+            "server_version_num" => SERVER_VERSION_NUM.to_owned(),
+            "max_identifier_length" => "63".to_owned(),
+            "max_index_keys" => "32".to_owned(),
+            "default_transaction_read_only" => on_off(self.default_read_only),
+            "transaction_read_only" => {
+                on_off(current.map_or(self.default_read_only, |c| c.read_only))
+            }
             "transaction_isolation" => {
-                isolation_name(current_isolation.unwrap_or(self.default_isolation)).to_owned()
+                isolation_name(current.map_or(self.default_isolation, |c| c.isolation)).to_owned()
             }
             _ => return Err(SqlError::internal("parameter without a value")),
         };
@@ -510,14 +608,21 @@ mod tests {
         s.set("timezone", Some("Etc/UTC"), &d).unwrap();
         s.set("default_transaction_isolation", Some("repeatable read"), &d)
             .unwrap();
+        let rc = Current {
+            isolation: Isolation::ReadCommitted,
+            read_only: true,
+        };
+        s.set("client_encoding", Some("'utf-8'"), &d).unwrap();
+        assert_eq!(
+            s.show("transaction_read_only", Some(rc), 100).unwrap().1,
+            "on"
+        );
         assert_eq!(
             s.show("transaction_isolation", None, 100).unwrap().1,
             "repeatable read"
         );
         assert_eq!(
-            s.show("transaction_isolation", Some(Isolation::ReadCommitted), 100)
-                .unwrap()
-                .1,
+            s.show("transaction_isolation", Some(rc), 100).unwrap().1,
             "read committed"
         );
         s.set("statement_timeout", Some("30s"), &d).unwrap();

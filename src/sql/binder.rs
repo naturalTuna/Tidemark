@@ -202,10 +202,26 @@ pub struct Signal {
     pub terminate: bool,
 }
 
+/// The transaction modes BEGIN and SET TRANSACTION name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modes {
+    pub isolation: Option<Isolation>,
+    pub read_only: Option<bool>,
+}
+
+/// What DISCARD lets go of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discard {
+    All,
+    Sequences,
+    /// Plans and temporary tables: nothing a session has to let go of.
+    Nothing(&'static str),
+}
+
 /// Statements that need no binding against the catalog.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Utility {
-    Begin(Option<Isolation>),
+    Begin(Modes),
     Commit,
     Rollback,
     /// SAVEPOINT, RELEASE [SAVEPOINT], ROLLBACK TO [SAVEPOINT] (DESIGN
@@ -213,7 +229,13 @@ pub enum Utility {
     Savepoint(String),
     Release(String),
     RollbackTo(String),
-    SetTransaction(Isolation),
+    SetTransaction(Modes),
+    /// SET SESSION CHARACTERISTICS AS TRANSACTION: the defaults of the
+    /// transactions to come.
+    SetCharacteristics(Modes),
+    /// DEALLOCATE of one prepared statement, or of all.
+    Deallocate(Option<String>),
+    Discard(Discard),
     /// Columns carry NOT NULL and DEFAULT (as SQL text); constraint names
     /// are chosen and CHECK/DEFAULT expressions validated when executed.
     CreateTable {
@@ -679,18 +701,17 @@ fn isolation(level: &ast::TransactionIsolationLevel) -> Result<Isolation> {
     }
 }
 
-fn modes_isolation(modes: &[ast::TransactionMode]) -> Result<Option<Isolation>> {
-    let mut iso = None;
+fn transaction_modes(modes: &[ast::TransactionMode]) -> Result<Modes> {
+    use ast::TransactionAccessMode as A;
+    let mut out = Modes::default();
     for m in modes {
         match m {
-            ast::TransactionMode::IsolationLevel(l) => iso = Some(isolation(l)?),
-            ast::TransactionMode::AccessMode(ast::TransactionAccessMode::ReadWrite) => {}
-            ast::TransactionMode::AccessMode(_) => {
-                return Err(SqlError::unsupported("READ ONLY transactions"));
-            }
+            ast::TransactionMode::IsolationLevel(l) => out.isolation = Some(isolation(l)?),
+            ast::TransactionMode::AccessMode(A::ReadWrite) => out.read_only = Some(false),
+            ast::TransactionMode::AccessMode(A::ReadOnly) => out.read_only = Some(true),
         }
     }
-    Ok(iso)
+    Ok(out)
 }
 
 fn key_columns(cols: &[ast::IndexColumn]) -> Result<Vec<String>> {
@@ -1019,7 +1040,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             return Ok(Kind::Plannable(stmt));
         }
         S::Copy { .. } => return Ok(Kind::Copy(stmt, None)),
-        S::StartTransaction { modes, .. } => Utility::Begin(modes_isolation(modes)?),
+        S::StartTransaction { modes, .. } => Utility::Begin(transaction_modes(modes)?),
         S::Commit { chain: false, .. } => Utility::Commit,
         S::Rollback {
             chain: false,
@@ -1034,11 +1055,25 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
         S::Set(ast::Set::SetTransaction {
             modes,
             snapshot: None,
-            session: false,
-        }) => match modes_isolation(modes)? {
-            Some(i) => Utility::SetTransaction(i),
-            None => return Err(SqlError::unsupported(format!("statement {stmt}"))),
-        },
+            session,
+        }) if !modes.is_empty() => {
+            let modes = transaction_modes(modes)?;
+            if *session {
+                Utility::SetCharacteristics(modes)
+            } else {
+                Utility::SetTransaction(modes)
+            }
+        }
+        S::Deallocate { name, .. } => {
+            let all = name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all");
+            Utility::Deallocate((!all).then(|| ident(name)))
+        }
+        S::Discard { object_type } => Utility::Discard(match object_type {
+            ast::DiscardObject::ALL => Discard::All,
+            ast::DiscardObject::SEQUENCES => Discard::Sequences,
+            ast::DiscardObject::PLANS => Discard::Nothing("DISCARD PLANS"),
+            ast::DiscardObject::TEMP => Discard::Nothing("DISCARD TEMP"),
+        }),
         S::CreateTable(ct) => {
             if ct.query.is_some() || ct.temporary {
                 return Err(SqlError::unsupported(format!("statement {stmt}")));
@@ -2050,6 +2085,9 @@ pub struct Binder<'a> {
     /// A prepared statement's parameter types and this execution's values:
     /// `$n` is bound to `Expr::Param` (none: `$n` is not allowed).
     params: Option<(&'a [ParamType], &'a [Value])>,
+    /// Parameters of unspecified type whose use the bound statement does
+    /// not show (arrays, LIMIT), with the OID of the type.
+    param_oids: Vec<(usize, u32)>,
     /// Whether the bound statement may be reused with other parameter
     /// values while the catalogs do not change: false once binding folded
     /// something that depends on the transaction or on the values.
@@ -2301,6 +2339,10 @@ pub struct Env<'a> {
     pub pool: &'a crate::buffer::BufferPool,
     /// The server's settings (tm_settings; none without a server).
     pub settings: &'a parking_lot::Mutex<Vec<super::settings::ServerSetting>>,
+    /// The session's own (current_setting(), pg_settings).
+    pub session: &'a super::settings::Settings,
+    /// For what the settings are by default, and the connection limit.
+    pub db: &'a super::session::Database,
 }
 
 impl<'a> Binder<'a> {
@@ -2313,6 +2355,7 @@ impl<'a> Binder<'a> {
             windows: window::Windows::default(),
             env: None,
             params: None,
+            param_oids: Vec::new(),
             reusable: true,
             ctes: Vec::new(),
             outer: Vec::new(),
@@ -2340,6 +2383,12 @@ impl<'a> Binder<'a> {
     /// other parameter values (`params::instantiate`).
     pub fn reusable(&self) -> bool {
         self.reusable
+    }
+
+    /// The parameters whose use `params::inferred` cannot see, with the OID
+    /// of the type they are used as.
+    pub fn param_oids(&mut self) -> Vec<(usize, u32)> {
+        std::mem::take(&mut self.param_oids)
     }
 
     /// Gives queries the session's view of the database.
@@ -3139,6 +3188,11 @@ impl<'a> Binder<'a> {
             let Some(e) = e else { return Ok(None) };
             let be = b.bind_expr(e, &Scope::default(), Clause::Limit)?;
             let mut x = coerce(be, DataType::Int8, Coercion::Assignment)?;
+            if let Expr::Cast { arg, to, .. } = &x
+                && let Expr::Param(i) = **arg
+            {
+                b.param_oids.push((i, to.oid()));
+            }
             if let Some((_, values)) = b.params {
                 let mut has_param = false;
                 x.walk(&mut |e| has_param |= matches!(e, Expr::Param(_) | Expr::TxnStart));
@@ -4462,6 +4516,15 @@ impl<'a> Binder<'a> {
         let (table, name) = match parts {
             [n] => (None, n),
             [t, n] => (Some(t), n),
+            // The table is known by its name alone, but must be of that
+            // schema (an alias is of none).
+            [schema, t, n] if catalog::schema_of(t) == schema => (Some(t), n),
+            [schema, t, _] => {
+                return Err(err(
+                    code::UNDEFINED_TABLE,
+                    format!("missing FROM-clause entry for table \"{schema}.{t}\""),
+                ));
+            }
             _ => {
                 return Err(SqlError::unsupported(format!(
                     "column reference {}",
@@ -5064,6 +5127,7 @@ impl<'a> Binder<'a> {
                 | "min"
                 | "max"
                 | "string_agg"
+                | "array_agg"
                 | "bool_and"
                 | "bool_or"
                 | "every"
@@ -5349,6 +5413,7 @@ impl<'a> Binder<'a> {
         let text = |s: &str| Some(Value::Text(s.to_owned()));
         match name {
             "version" if empty => Some(Value::Text(super::settings::version_string())),
+            "current_catalog" if no_parens => text(self.env.map_or("tidemark", |e| e.database)),
             "current_database" if empty => text(self.env.map_or("tidemark", |e| e.database)),
             "current_schema" if empty || no_parens => text("public"),
             "current_user" | "session_user" | "user" if no_parens => text(user),
@@ -5410,8 +5475,7 @@ impl<'a> Binder<'a> {
                 "aggregate function calls cannot be nested",
             ));
         }
-        let call = self.agg_call(name, a, scope, true)?;
-        let ty = call.ty;
+        let (call, ty) = self.agg_call(name, a, scope, true)?;
         let i = match self.aggs.iter().position(|c| *c == call) {
             Some(i) => i,
             None => {
@@ -5419,18 +5483,22 @@ impl<'a> Binder<'a> {
                 self.aggs.len() - 1
             }
         };
-        Ok(BExpr::known(Expr::Column(AGG_MARK + i), ty))
+        Ok(BExpr {
+            expr: Expr::Column(AGG_MARK + i),
+            ty,
+        })
     }
 
-    /// Binds an aggregate's arguments. `nested` refuses aggregates in them;
-    /// those of an aggregate used as a window function may have some.
+    /// Binds an aggregate's arguments; also gives the type of its result.
+    /// `nested` refuses aggregates in them; those of an aggregate used as a
+    /// window function may have some.
     fn agg_call(
         &mut self,
         name: &str,
         a: &AggArgs<'_>,
         scope: &Scope,
         nested: bool,
-    ) -> Result<AggCall> {
+    ) -> Result<(AggCall, Ty)> {
         let &AggArgs {
             star,
             distinct,
@@ -5442,6 +5510,8 @@ impl<'a> Binder<'a> {
             Some(f) => Some(self.bind_bool(f, scope, Clause::Filter)?),
             None => None,
         };
+        // Of array_agg: the argument itself, whose text is the element.
+        let mut element = None;
         let mut call = if star {
             if name != "count" {
                 return Err(err(
@@ -5536,11 +5606,21 @@ impl<'a> Binder<'a> {
                 }
                 "bool_or" if arg_ty == DataType::Bool => (AggFunc::BoolOr, DataType::Bool),
                 "string_agg" if is_text(arg_ty) => (AggFunc::StringAgg, DataType::Text),
+                "array_agg" => (AggFunc::ArrayAgg, DataType::Text),
                 _ => return Err(no_func()),
             };
+            let mut arg = coerce(b, arg_ty, Coercion::Implicit)?;
+            if func == AggFunc::ArrayAgg {
+                element = Some((arg.clone(), arg_ty));
+                arg = coerce(
+                    BExpr::known(arg, arg_ty),
+                    DataType::Text,
+                    Coercion::Explicit,
+                )?;
+            }
             AggCall {
                 func,
-                arg: Some(coerce(b, arg_ty, Coercion::Implicit)?),
+                arg: Some(arg),
                 distinct,
                 ty,
                 separator,
@@ -5551,11 +5631,15 @@ impl<'a> Binder<'a> {
         self.in_agg = nested;
         let order = self.agg_order(order, scope);
         self.in_agg = false;
-        let order = order?;
+        let mut order = order?;
+        let arg = match &element {
+            Some((e, _)) => Some(e),
+            None => call.arg.as_ref(),
+        };
         if distinct
-            && order.iter().any(|k| {
-                Some(&k.expr) != call.arg.as_ref() && Some(&k.expr) != call.separator.as_ref()
-            })
+            && order
+                .iter()
+                .any(|k| Some(&k.expr) != arg && Some(&k.expr) != call.separator.as_ref())
         {
             return Err(err(
                 code::INVALID_COLUMN_REFERENCE,
@@ -5563,10 +5647,24 @@ impl<'a> Binder<'a> {
             ));
         }
         // The order of the rows shows in no other aggregate's result.
-        if call.func == AggFunc::StringAgg {
+        let ty = match element {
+            Some((arg, ty)) => {
+                if distinct && order.is_empty() {
+                    // Duplicates are found by sorting in PostgreSQL.
+                    order.push(SortKey {
+                        expr: arg,
+                        desc: false,
+                        nulls_first: false,
+                    });
+                }
+                Ty::Array(ty)
+            }
+            None => Ty::Known(call.ty),
+        };
+        if matches!(call.func, AggFunc::StringAgg | AggFunc::ArrayAgg) {
             call.order = order;
         }
-        Ok(call)
+        Ok((call, ty))
     }
 }
 

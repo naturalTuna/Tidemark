@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::arrays;
 use super::datum::format_value;
 use super::error::{Result, SqlError};
 use super::expr::{
@@ -1188,7 +1189,8 @@ impl Exact {
 
 #[derive(Debug, Clone)]
 pub(super) struct Piece {
-    text: String,
+    /// `None`: a NULL element of an array.
+    text: Option<String>,
     separator: String,
     keys: Row,
 }
@@ -1207,7 +1209,7 @@ pub(super) fn acc_init(call: &AggCall) -> Acc {
         },
         AggFunc::Min | AggFunc::Max => Acc::MinMax(None),
         AggFunc::BoolAnd | AggFunc::BoolOr => Acc::Bool(None),
-        AggFunc::StringAgg => Acc::Strings(Vec::new()),
+        AggFunc::StringAgg | AggFunc::ArrayAgg => Acc::Strings(Vec::new()),
     }
 }
 
@@ -1286,25 +1288,27 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: &Value) -> Result<()> {
 
 /// Joins the strings of a string_agg in the order asked for; each but the
 /// first is preceded by its own row's separator, as in PostgreSQL.
-fn join_strings(mut pieces: Vec<Piece>, order: &[SortKey], distinct: bool) -> Value {
+fn join_strings(mut pieces: Vec<Piece>, func: AggFunc, order: &[SortKey], distinct: bool) -> Value {
     if !order.is_empty() {
         pieces.sort_by(|a, b| compare_keys(&a.keys, &b.keys, order));
     } else if distinct {
         // PostgreSQL finds duplicates by sorting, which shows here.
         pieces.sort_by(|a, b| {
-            (a.text.as_bytes(), a.separator.as_bytes())
-                .cmp(&(b.text.as_bytes(), b.separator.as_bytes()))
+            (a.text.as_deref(), a.separator.as_str()).cmp(&(b.text.as_deref(), &b.separator))
         });
     }
     if pieces.is_empty() {
         return Value::Null;
+    }
+    if func == AggFunc::ArrayAgg {
+        return Value::Text(arrays::format(pieces.into_iter().map(|p| p.text)));
     }
     let mut out = String::new();
     for (i, p) in pieces.iter().enumerate() {
         if i > 0 {
             out.push_str(&p.separator);
         }
-        out.push_str(&p.text);
+        out.push_str(p.text.as_deref().unwrap_or_default());
     }
     Value::Text(out)
 }
@@ -1312,7 +1316,7 @@ fn join_strings(mut pieces: Vec<Piece>, order: &[SortKey], distinct: bool) -> Va
 pub(super) fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
     Ok(match acc {
         Acc::Bool(b) => b.map_or(Value::Null, Value::Bool),
-        Acc::Strings(p) => join_strings(p, &call.order, call.distinct),
+        Acc::Strings(p) => join_strings(p, call.func, &call.order, call.distinct),
         Acc::Count(n) => Value::Int8(n),
         Acc::SumInt(s) => s.map_or(Value::Null, Value::Int8),
         Acc::SumFloat(s) => s.map_or(Value::Null, Value::Float8),
@@ -1345,13 +1349,14 @@ pub(super) fn acc_row(
         Some(a) => a.eval_ref(row)?,
         None => Cow::Owned(Value::Null),
     };
-    if call.distinct || call.separator.is_some() {
+    let array = call.func == AggFunc::ArrayAgg;
+    if call.distinct || call.separator.is_some() || array {
         let separator = match &call.separator {
             Some(s) => s.eval(row)?,
             None => Value::Null,
         };
         if call.distinct {
-            if v.is_null() {
+            if v.is_null() && !array {
                 return Ok(());
             }
             let mut dk = Vec::new();
@@ -1364,7 +1369,11 @@ pub(super) fn acc_row(
             }
         }
         if let Acc::Strings(pieces) = acc {
-            if let Value::Text(text) = v.into_owned() {
+            let text = match v.into_owned() {
+                Value::Text(t) => Some(t),
+                _ => None,
+            };
+            if text.is_some() || array {
                 pieces.push(Piece {
                     text,
                     separator: match separator {

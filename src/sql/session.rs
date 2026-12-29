@@ -24,8 +24,8 @@ use sqlparser::tokenizer::Token;
 use super::access::{self, Actor};
 use super::activity::{Activity, BackendState};
 use super::binder::{
-    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Env as BindEnv, Kind, OnConflict,
-    Returning, Rules, Signal, Utility, classify, parse_expr,
+    Binder, Bound, ConstraintDef, CopySource, CopyTarget, Discard, Env as BindEnv, Kind, Modes,
+    OnConflict, Returning, Rules, Signal, Utility, classify, parse_expr,
 };
 use super::copy;
 use super::datum::{format_value, parse_value};
@@ -37,7 +37,7 @@ use super::params::{self, CachedPlan, ParamType, PlanCache};
 use super::plan::{OutCol, Plan};
 use super::planner;
 use super::sequence::{self, SessionSequences};
-use super::settings::{self, LocalSettings, ServerSetting, Settings};
+use super::settings::{self, Current, LocalSettings, ServerSetting, Settings};
 use super::sysviews;
 use super::view;
 use super::writer::{TableWriter, Writer};
@@ -99,6 +99,23 @@ fn read_only(what: &str) -> SqlError {
     )
 }
 
+/// Sets the modes of an open transaction.
+fn set_modes(t: &mut Transaction, modes: Modes) -> Result<()> {
+    let late = |what: &str| {
+        SqlError::new(
+            code::ACTIVE_SQL_TRANSACTION,
+            format!("{what} must be called before any query"),
+        )
+    };
+    if modes.isolation.is_some_and(|i| !t.set_isolation(i)) {
+        return Err(late("SET TRANSACTION ISOLATION LEVEL"));
+    }
+    if modes.read_only.is_some_and(|r| !t.set_read_only(r)) {
+        return Err(late("SET TRANSACTION READ WRITE"));
+    }
+    Ok(())
+}
+
 fn not_serving(e: NotServing) -> SqlError {
     SqlError::new(code::CANNOT_CONNECT_NOW, e.to_string())
 }
@@ -126,6 +143,9 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             | Utility::Release(_)
             | Utility::RollbackTo(_)
             | Utility::SetTransaction(_)
+            | Utility::SetCharacteristics(_)
+            | Utility::Deallocate(_)
+            | Utility::Discard(_)
             | Utility::Set { .. }
             | Utility::Show(_)
             | Utility::ShowAll
@@ -501,9 +521,18 @@ pub struct QueryResult {
     pub notices: Vec<String>,
     /// Reported parameters whose value changed (ParameterStatus).
     pub reports: Vec<(String, String)>,
+    /// Prepared statements to forget, which the connection keeps.
+    pub deallocate: Option<Deallocate>,
     /// COPY TO STDOUT: the data, sent as CopyData messages in place of
     /// rows.
     pub copy_out: Option<CopyOut>,
+}
+
+/// Which prepared statements DEALLOCATE names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deallocate {
+    All,
+    One(String),
 }
 
 /// The output of COPY TO STDOUT.
@@ -523,6 +552,16 @@ impl QueryResult {
             tag: tag.into(),
             notices: Vec::new(),
             reports: Vec::new(),
+            deallocate: None,
+        }
+    }
+
+    /// The rows of a query.
+    fn rows(rows: Vec<Vec<Value>>) -> Self {
+        let tag = format!("SELECT {}", rows.len());
+        Self {
+            rows,
+            ..Self::tag(tag)
         }
     }
 
@@ -829,6 +868,8 @@ impl Session {
             replication: self.db.replication.get(),
             pool: self.db.catalog.pool(),
             settings: &self.db.server_settings,
+            session: &self.settings,
+            db: &self.db,
         }
     }
 
@@ -840,11 +881,12 @@ impl Session {
         }
     }
 
-    fn begin(&self, isolation: Option<Isolation>) -> Transaction {
+    fn begin(&self, modes: Modes) -> Transaction {
         let mut t = self.db.begin(
-            isolation.unwrap_or(self.settings.default_isolation),
+            modes.isolation.unwrap_or(self.settings.default_isolation),
             self.policy(),
         );
+        t.set_read_only(modes.read_only.unwrap_or(self.settings.default_read_only));
         t.set_interrupt(self.interrupt.clone());
         let id = t.id();
         self.db.activity.update(self.pid, |b| b.txn = Some(id));
@@ -891,7 +933,11 @@ impl Session {
     /// Goes from the settings SET LOCAL made to `to`, telling the client
     /// about the parameters it follows.
     fn leave_local(&mut self, to: Settings) -> Result<()> {
-        for name in ["application_name", "DateStyle"] {
+        for name in [
+            "application_name",
+            "DateStyle",
+            "default_transaction_read_only",
+        ] {
             let (n, v) = to.show(name, None, 0)?;
             if self.settings.show(name, None, 0)?.1 != v {
                 self.reports.push((n.to_owned(), v));
@@ -916,6 +962,25 @@ impl Session {
     /// reported before ReadyForQuery.
     pub fn take_reports(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.reports)
+    }
+
+    /// RESET ALL. Returns the parameters to report to the client.
+    fn reset_all(&mut self, defaults: Settings) -> Result<Vec<(String, String)>> {
+        let before = std::mem::replace(&mut self.settings, defaults);
+        self.local = None;
+        self.show_application_name();
+        let mut reports = Vec::new();
+        for name in [
+            "application_name",
+            "DateStyle",
+            "default_transaction_read_only",
+        ] {
+            let (n, v) = self.settings.show(name, None, 0)?;
+            if before.show(name, None, 0)?.1 != v {
+                reports.push((n.to_owned(), v));
+            }
+        }
+        Ok(reports)
     }
 
     /// SET, SHOW, and RESET (`txn`: the open block's transaction, which
@@ -961,20 +1026,58 @@ impl Session {
                         }
                     }
                     None => {
-                        self.settings = defaults;
-                        self.local = None;
-                        self.db
-                            .activity
-                            .update(self.pid, |b| b.application_name = String::new());
-                        let (n, v) = self.settings.show("application_name", None, 0)?;
-                        r.reports.push((n.to_owned(), v));
+                        r.reports = self.reset_all(defaults)?;
                     }
                 }
                 r
             }
+            Utility::SetCharacteristics(modes) => {
+                let mut r = QueryResult::tag("SET");
+                if let Some(i) = modes.isolation {
+                    let name = "default_transaction_isolation";
+                    self.set(name, Some(settings::isolation_name(i)), None, &defaults)?;
+                }
+                if let Some(ro) = modes.read_only {
+                    let name = "default_transaction_read_only";
+                    let v = if ro { "on" } else { "off" };
+                    self.set(name, Some(v), None, &defaults)?;
+                    r.reports.push((name.to_owned(), v.to_owned()));
+                }
+                r
+            }
+            Utility::Deallocate(name) => QueryResult {
+                deallocate: Some(match name {
+                    Some(n) => Deallocate::One(n.clone()),
+                    None => Deallocate::All,
+                }),
+                ..QueryResult::tag(if name.is_some() {
+                    "DEALLOCATE"
+                } else {
+                    "DEALLOCATE ALL"
+                })
+            },
+            Utility::Discard(Discard::All) => {
+                if txn.is_some() {
+                    return Err(SqlError::new(
+                        code::ACTIVE_SQL_TRANSACTION,
+                        "DISCARD ALL cannot run inside a transaction block",
+                    ));
+                }
+                self.sequences = Arc::default();
+                QueryResult {
+                    reports: self.reset_all(defaults)?,
+                    deallocate: Some(Deallocate::All),
+                    ..QueryResult::tag("DISCARD ALL")
+                }
+            }
+            Utility::Discard(Discard::Sequences) => {
+                self.sequences = Arc::default();
+                QueryResult::tag("DISCARD SEQUENCES")
+            }
+            Utility::Discard(Discard::Nothing(tag)) => QueryResult::tag(*tag),
             Utility::Show(name) => {
-                let iso = txn.as_ref().map(|t| t.isolation());
-                let (n, v) = self.settings.show(name, iso, self.db.max_connections())?;
+                let now = txn.as_ref().map(|t| Current::of(t));
+                let (n, v) = self.settings.show(name, now, self.db.max_connections())?;
                 QueryResult {
                     copy_out: None,
                     columns: vec![OutCol {
@@ -986,8 +1089,8 @@ impl Session {
                 }
             }
             Utility::ShowAll => {
-                let iso = txn.as_ref().map(|t| t.isolation());
-                let rows = self.settings.show_all(iso, self.db.max_connections())?;
+                let now = txn.as_ref().map(|t| Current::of(t));
+                let rows = self.settings.show_all(now, self.db.max_connections())?;
                 QueryResult {
                     copy_out: None,
                     columns: text_columns(SHOW_ALL_COLUMNS),
@@ -1131,6 +1234,41 @@ impl Session {
                 None => Err(SqlError::internal("statement without result columns")),
             }
         };
+        self.look(bind).map(Some)
+    }
+
+    /// The type OIDs of the parameters of a query or DML statement: as
+    /// declared in `types`, or as the statement uses those of unspecified
+    /// type (`None`: it does not say).
+    pub fn parameter_oids(
+        &mut self,
+        stmt: &ast::Statement,
+        types: &[ParamType],
+    ) -> Result<Vec<Option<u32>>> {
+        let nulls = vec![Value::Null; types.len()];
+        self.look(|s, t| {
+            t.statement_snapshot();
+            let mut binder = Binder::new(&s.db.catalog, t)
+                .with_env(s.env_for_binder())
+                .with_params(types, &nulls);
+            let mut bound = binder.bind(stmt)?;
+            let others = binder.param_oids();
+            let mut oids: Vec<_> = params::inferred(&mut bound, types.len())?
+                .into_iter()
+                .map(|t| t.map(|t| t.oid()))
+                .collect();
+            for (i, oid) in others {
+                if let Some(o) = oids.get_mut(i) {
+                    *o = Some(oid);
+                }
+            }
+            Ok(oids)
+        })
+    }
+
+    /// Binds something without running it: in the open block's transaction
+    /// (an error fails the block) or in a throwaway one.
+    fn look<T>(&mut self, bind: impl FnOnce(&Session, &mut Transaction) -> Result<T>) -> Result<T> {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Block(mut t) => {
                 let r = bind(self, &mut t);
@@ -1138,7 +1276,7 @@ impl Session {
                 if r.is_err() {
                     self.fail()?;
                 }
-                r.map(Some)
+                r
             }
             State::Implicit(mut t) => {
                 let r = bind(self, &mut t);
@@ -1146,14 +1284,14 @@ impl Session {
                 if r.is_err() {
                     self.fail()?;
                 }
-                r.map(Some)
+                r
             }
             other => {
                 self.state = other;
-                let mut t = self.begin(None);
+                let mut t = self.begin(Modes::default());
                 let r = bind(self, &mut t);
                 t.abort()?;
-                r.map(Some)
+                r
             }
         }
     }
@@ -1165,7 +1303,7 @@ impl Session {
         let [stmt] = stmts.as_slice() else {
             return Err(SqlError::new(code::SYNTAX_ERROR, "expected one statement"));
         };
-        let mut t = self.begin(None);
+        let mut t = self.begin(Modes::default());
         t.statement_snapshot();
         let plan = match Binder::new(&self.db.catalog, &mut t)
             .with_env(self.env_for_binder())
@@ -1284,6 +1422,19 @@ impl Session {
                 return Err(e);
             }
         };
+        let read_only_txn = match &self.state {
+            State::Block(t) | State::Implicit(t) => t.read_only(),
+            State::Idle => self.settings.default_read_only,
+            State::Failed(_) => false,
+        };
+        if read_only_txn
+            // VACUUM changes no data, as PostgreSQL sees it.
+            && !matches!(kind, Kind::Utility(Utility::Vacuum { .. }))
+            && let Some(what) = write_command(&kind)
+        {
+            self.fail()?;
+            return Err(read_only(what));
+        }
         let Some(reader) = self.db.reader.clone() else {
             return self.run_kind(kind);
         };
@@ -1320,7 +1471,7 @@ impl Session {
             && self.group.is_some_and(|g| g.multi)
         {
             // It applies to the implicit transaction of the message.
-            self.state = State::Implicit(Box::new(self.begin(None)));
+            self.state = State::Implicit(Box::new(self.begin(Modes::default())));
         }
         let state = std::mem::replace(&mut self.state, State::Idle);
         let (state, kind) = match (state, kind) {
@@ -1331,16 +1482,16 @@ impl Session {
             ) if !self.outside_block() => {
                 return Err(cannot_run_in_block(kind));
             }
-            (State::Idle, Kind::Utility(Utility::SetTransaction(iso)))
+            (State::Idle, Kind::Utility(Utility::SetTransaction(modes)))
                 if self.group.is_some_and(|g| g.multi) =>
             {
                 // The implicit transaction of a multi-statement message
                 // starts with it, so SET TRANSACTION applies to it.
-                self.state = State::Implicit(Box::new(self.begin(Some(iso))));
+                self.state = State::Implicit(Box::new(self.begin(modes)));
                 return Ok(QueryResult::tag("SET"));
             }
             (State::Idle, kind) if self.group.is_some() && starts_implicit(&kind) => {
-                let mut t = self.begin(None);
+                let mut t = self.begin(Modes::default());
                 let r = self.run_in(&mut t, &kind);
                 return match self.checked_for_conflict(&t, r) {
                     Ok(r) => {
@@ -1363,19 +1514,17 @@ impl Session {
     /// group. Any error rolls it back and leaves the session idle.
     fn run_implicit(&mut self, t: Box<Transaction>, kind: Kind<'_>) -> Result<QueryResult> {
         match kind {
-            Kind::Utility(Utility::Begin(iso)) => {
+            Kind::Utility(Utility::Begin(modes)) => {
                 // BEGIN turns the implicit transaction into a block.
                 let mut t = t;
-                let ok = iso.is_none_or(|iso| t.set_isolation(iso));
+                let r = set_modes(&mut t, modes);
                 self.state = State::Block(t);
-                if ok {
-                    Ok(QueryResult::tag("BEGIN"))
-                } else {
-                    self.fail()?;
-                    Err(SqlError::new(
-                        code::ACTIVE_SQL_TRANSACTION,
-                        "SET TRANSACTION ISOLATION LEVEL must be called before any query",
-                    ))
+                match r {
+                    Ok(()) => Ok(QueryResult::tag("BEGIN")),
+                    Err(e) => {
+                        self.fail()?;
+                        Err(e)
+                    }
                 }
             }
             Kind::Utility(Utility::Commit) => {
@@ -1460,8 +1609,8 @@ impl Session {
                     u @ (Utility::Savepoint(_) | Utility::Release(_) | Utility::RollbackTo(_)),
                 ),
             ) => Err(savepoint_outside_block(&u)),
-            (State::Idle, Kind::Utility(Utility::Begin(iso))) => {
-                let t = self.begin(iso);
+            (State::Idle, Kind::Utility(Utility::Begin(modes))) => {
+                let t = self.begin(modes);
                 self.state = State::Block(Box::new(t));
                 Ok(QueryResult::tag("BEGIN"))
             }
@@ -1482,17 +1631,15 @@ impl Session {
             }
             (State::Idle, Kind::Utility(Utility::Rollback)) => Ok(QueryResult::tag("ROLLBACK")
                 .with_notice("WARNING: there is no transaction in progress")),
-            (State::Block(mut t), Kind::Utility(Utility::SetTransaction(iso))) => {
-                let ok = t.set_isolation(iso);
+            (State::Block(mut t), Kind::Utility(Utility::SetTransaction(modes))) => {
+                let r = set_modes(&mut t, modes);
                 self.state = State::Block(t);
-                if ok {
-                    Ok(QueryResult::tag("SET"))
-                } else {
-                    self.fail()?;
-                    Err(SqlError::new(
-                        code::ACTIVE_SQL_TRANSACTION,
-                        "SET TRANSACTION ISOLATION LEVEL must be called before any query",
-                    ))
+                match r {
+                    Ok(()) => Ok(QueryResult::tag("SET")),
+                    Err(e) => {
+                        self.fail()?;
+                        Err(e)
+                    }
                 }
             }
             (State::Idle, Kind::Utility(Utility::SetTransaction(_))) => Ok(QueryResult::tag("SET")
@@ -1501,6 +1648,9 @@ impl Session {
                 State::Block(mut t),
                 Kind::Utility(
                     u @ (Utility::Set { .. }
+                    | Utility::SetCharacteristics(_)
+                    | Utility::Deallocate(_)
+                    | Utility::Discard(_)
                     | Utility::Show(_)
                     | Utility::ShowAll
                     | Utility::Reset(_)),
@@ -1517,6 +1667,9 @@ impl Session {
                 State::Idle,
                 Kind::Utility(
                     u @ (Utility::Set { .. }
+                    | Utility::SetCharacteristics(_)
+                    | Utility::Deallocate(_)
+                    | Utility::Discard(_)
                     | Utility::Show(_)
                     | Utility::ShowAll
                     | Utility::Reset(_)),
@@ -1600,7 +1753,7 @@ impl Session {
                 r
             }
             (State::Idle, kind) => {
-                let mut t = self.begin(None);
+                let mut t = self.begin(Modes::default());
                 let r = self.run_in(&mut t, &kind);
                 match self.checked_for_conflict(&t, r) {
                     Ok(r) => {
@@ -1635,7 +1788,7 @@ impl Session {
     /// in its own transaction.
     fn vacuum(&self, name: Option<&str>) -> Result<QueryResult> {
         let cat = &self.db.catalog;
-        let mut t = self.begin(None);
+        let mut t = self.begin(Modes::default());
         t.statement_snapshot();
         let mut r = QueryResult::tag("VACUUM");
         let targets = match name {
@@ -1719,7 +1872,7 @@ impl Session {
     /// the session ends, idle or not.
     fn signal_backend(&self, pid: i64, terminate: bool, column: String) -> Result<QueryResult> {
         let (done, notice) = self.signal(pid, terminate, &mut || {
-            let mut t = self.begin(None);
+            let mut t = self.begin(Modes::default());
             t.statement_snapshot();
             let su = self.is_superuser(&mut t);
             t.abort()?;
@@ -1867,7 +2020,7 @@ impl Session {
     /// 42501 unless the session's user is a superuser now: for functions
     /// that run outside the statement's transaction.
     fn require_superuser_for(&self, function: &str) -> Result<()> {
-        let mut t = self.begin(None);
+        let mut t = self.begin(Modes::default());
         t.statement_snapshot();
         let r = self.is_superuser(&mut t);
         t.abort()?;
@@ -2376,6 +2529,9 @@ impl Session {
             | Utility::Release(_)
             | Utility::RollbackTo(_)
             | Utility::SetTransaction(_)
+            | Utility::SetCharacteristics(_)
+            | Utility::Deallocate(_)
+            | Utility::Discard(_)
             | Utility::Vacuum { .. }
             | Utility::SwitchWal { .. }
             | Utility::Sleep { .. }
@@ -2565,7 +2721,7 @@ impl Session {
                 cid: txn.command_id(),
             },
             interrupt: txn.interrupt().cloned(),
-            locker: self.db.reader.is_none().then(|| txn.row_locker()),
+            locker: (self.db.reader.is_none() && !txn.read_only()).then(|| txn.row_locker()),
         })
     }
 
@@ -2813,12 +2969,9 @@ impl Session {
                 .map(|l| vec![Value::Text(l)])
                 .collect();
             return Ok(QueryResult {
-                copy_out: None,
-                tag: "EXPLAIN".to_owned(),
                 columns,
                 rows,
-                notices: Vec::new(),
-                reports: Vec::new(),
+                ..QueryResult::tag("EXPLAIN")
             });
         }
         let mut bound = bound;
@@ -2830,12 +2983,9 @@ impl Session {
                 },
                 Outcome::Rows(mut rows),
             ) => QueryResult {
-                copy_out: None,
                 notices: self.signal_rows(txn, &signals, &mut rows)?,
-                tag: format!("SELECT {}", rows.len()),
                 columns,
-                rows,
-                reports: Vec::new(),
+                ..QueryResult::rows(rows)
             },
             (bound, outcome) => {
                 let verb = match &bound {

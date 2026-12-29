@@ -175,6 +175,7 @@ pub struct Transaction {
     xid: Option<Xid>,
     cid: CommandId,
     isolation: Isolation,
+    read_only: bool,
     snapshot: Option<Snapshot>,
     policy: WaitPolicy,
     /// The session's statement interrupt: lock waits end when it fires.
@@ -226,6 +227,7 @@ impl Transaction {
             xid: None,
             cid: CommandId(0),
             isolation,
+            read_only: false,
             snapshot: None,
             policy,
             interrupt: None,
@@ -308,6 +310,22 @@ impl Transaction {
 
     pub fn isolation(&self) -> Isolation {
         self.isolation
+    }
+
+    /// Whether statements that write are refused (SET TRANSACTION READ
+    /// ONLY); the session checks it, not this module.
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Sets the access mode; making a read-only transaction read-write is
+    /// refused (`false`) once a snapshot has been taken.
+    pub fn set_read_only(&mut self, on: bool) -> bool {
+        if self.read_only && !on && self.snapshot.is_some() {
+            return false;
+        }
+        self.read_only = on;
+        true
     }
 
     /// Changes the isolation level; refused (`false`) once a snapshot has

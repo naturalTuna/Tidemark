@@ -164,7 +164,10 @@ impl Binder<'_> {
                 "aggregate ORDER BY for window functions",
             ));
         }
-        let call = self.agg_call(name, a, scope, false)?;
+        if name == "array_agg" {
+            return Err(SqlError::unsupported("array_agg as a window function"));
+        }
+        let (call, _) = self.agg_call(name, a, scope, false)?;
         Ok(WindowCall {
             ty: call.ty,
             func: WindowFunc::Agg(Box::new(call)),

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use super::binder::Env;
 use super::error::Result;
+use super::settings::{self, Current};
 use crate::access::sequence;
 use crate::catalog::{
     Catalog, CatalogError, ConstraintInfo, FkAction, Identity, IndexInfo, PUBLIC_OID, RelationInfo,
@@ -48,6 +49,7 @@ pub fn view(
         "pg_stat_ssl" => stat_ssl(env),
         "tm_wait_events" => tm_wait_events(env),
         "tm_settings" => tm_settings(env),
+        "pg_settings" => pg_settings(txn, env)?,
         "tm_tables" => tm_tables(cat, txn)?,
         "tm_columns" => tm_columns(cat, txn)?,
         "tm_indexes" => tm_indexes(cat, txn)?,
@@ -66,7 +68,8 @@ pub fn view(
 
 /// Names of the system views of this module. No table or index may take the
 /// name of a system view ([`is_view`]).
-pub const VIEW_NAMES: [&str; 15] = [
+pub const VIEW_NAMES: [&str; 16] = [
+    "pg_settings",
     "pg_stat_user_tables",
     "pg_stat_activity",
     "pg_stat_ssl",
@@ -194,6 +197,54 @@ fn tm_settings(env: Option<Env<'_>>) -> ViewRows {
         })
         .collect();
     ViewRows { columns, rows }
+}
+
+/// The session's parameters under PostgreSQL's names (the columns clients
+/// read). Times are in milliseconds.
+fn pg_settings(txn: &Transaction, env: Option<Env<'_>>) -> Result<ViewRows> {
+    use DataType::{Bool, Text};
+    let columns = vec![
+        ("name", Text),
+        ("setting", Text),
+        ("unit", Text),
+        ("short_desc", Text),
+        ("context", Text),
+        ("vartype", Text),
+        ("boot_val", Text),
+        ("reset_val", Text),
+        ("pending_restart", Bool),
+    ];
+    let Some(env) = env else {
+        return Ok(ViewRows {
+            columns,
+            rows: Vec::new(),
+        });
+    };
+    let now = Current::of(txn);
+    let defaults = env.db.default_settings();
+    let limit = env.db.max_connections();
+    let mut rows = Vec::new();
+    for [name, value, description] in env.session.show_all(Some(now), limit)? {
+        let (_, reset) = defaults.show(&name, None, limit)?;
+        let (value, kind, unit) = settings::describe(&name, &value);
+        let (reset, _, _) = settings::describe(&name, &reset);
+        rows.push(vec![
+            text(&name),
+            text(&value),
+            unit.map_or(Value::Null, text),
+            text(&description),
+            text(if settings::can_set(&name) {
+                "user"
+            } else {
+                "internal"
+            }),
+            text(kind),
+            text(&reset),
+            text(&reset),
+            Value::Bool(false),
+        ]);
+    }
+    Ok(ViewRows { columns, rows })
 }
 
 /// Cumulative waits since startup, one row per wait event (times in

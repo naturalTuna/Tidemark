@@ -2,6 +2,7 @@
 //! arrays in text form, functions in FROM, `x::regclass`. Each expected
 //! value was printed by PostgreSQL 18's `psql -At` for the same statement.
 
+use super::error::code;
 use super::func_tests::{answer, check};
 use super::tests::{db, ok, q};
 
@@ -447,4 +448,76 @@ fn views_over_the_catalogs_are_not_frozen() {
             ok(&mut s, "CREATE TABLE c (x int)");
         }
     }
+}
+
+#[test]
+fn columns_may_be_named_with_their_schema() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (a int)");
+    ok(&mut s, "INSERT INTO t VALUES (7)");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT public.t.a FROM public.t WHERE public.t.a > 1"
+        ),
+        [["7"]]
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class \
+             JOIN pg_catalog.pg_namespace \
+             ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace \
+             WHERE pg_catalog.pg_namespace.nspname = 'public'"
+        ),
+        [["t"]]
+    );
+    for wrong in [
+        "SELECT pg_catalog.t.a FROM t",
+        "SELECT public.pg_class.relname FROM pg_class",
+        "SELECT public.t.a FROM t AS x",
+        "SELECT nope.t.a FROM t",
+    ] {
+        let e = s.execute(wrong).unwrap_err();
+        assert_eq!(e.code, code::UNDEFINED_TABLE, "{wrong}: {e}");
+    }
+}
+
+#[test]
+fn array_agg_collects_values() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (g int, a int, b text)");
+    ok(
+        &mut s,
+        "INSERT INTO t VALUES (1, 10, 'x,y'), (1, 9, NULL), (1, 10, 'z'), (2, NULL, '')",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT g, array_agg(a ORDER BY a), array_agg(DISTINCT a), \
+             array_agg(b ORDER BY a DESC, b) FROM t GROUP BY g ORDER BY g"
+        ),
+        [
+            ["1", "{9,10,10}", "{9,10}", "{\"x,y\",z,NULL}"],
+            ["2", "{NULL}", "{NULL}", "{\"\"}"]
+        ]
+    );
+    // Typed: the elements are integers. No rows: NULL.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT 9 = ANY (array_agg(a)), (array_agg(a ORDER BY a))[1] + 1 FROM t WHERE g = 1"
+        ),
+        [["t", "10"]]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT array_agg(a) FROM t WHERE g = 9"),
+        [["NULL"]]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT array_agg(a) FILTER (WHERE a > 9) FROM t"),
+        [["{10,10}"]]
+    );
 }

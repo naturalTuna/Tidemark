@@ -6,8 +6,10 @@ use super::*;
 use crate::sql::arrays;
 use crate::sql::expr::{Lookup, Missing};
 use crate::sql::infoschema;
+use crate::sql::params;
 use crate::sql::pgcatalog::{self, Objects};
 use crate::sql::plan::TableFunc;
+use crate::sql::settings::Current;
 
 /// The types whose values are oids shown as names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +38,8 @@ fn builtin_name(n: &ast::ObjectName) -> Option<&ast::Ident> {
     }
 }
 
-/// The name of a function, `pg_catalog.` left out.
+/// The name of a function, `pg_catalog.` left out, and
+/// `information_schema.` of the one that schema has here.
 pub(super) fn function_name(n: &ast::ObjectName) -> Result<String> {
     match builtin_name(n) {
         Some(i) => Ok(ident(i)),
@@ -112,6 +115,18 @@ impl CastTo {
     }
 }
 
+/// The schema of a relation called `name` (information_schema's views have
+/// it in their name).
+pub(super) fn schema_of(name: &str) -> &'static str {
+    if infoschema::NAMES.contains(&format!("information_schema.{name}").as_str()) {
+        "information_schema"
+    } else if (sysviews::is_view(name) && name.starts_with("pg_")) || name.starts_with("sys_") {
+        "pg_catalog"
+    } else {
+        "public"
+    }
+}
+
 /// A NULL of type text.
 fn no_text() -> BExpr {
     BExpr::known(Expr::Const(Value::Null), DataType::Text)
@@ -126,6 +141,26 @@ fn literal_text(b: &BExpr) -> Option<&str> {
 }
 
 impl Binder<'_> {
+    /// The text a function needs when the query is bound: of a literal, or
+    /// of a parameter, whose value the plan then holds.
+    fn constant_text(&mut self, function: &str, b: &BExpr) -> Result<Option<String>> {
+        let v = match (&b.expr, self.params) {
+            (Expr::Const(v), _) => Some(v),
+            (Expr::Param(i), Some((_, values))) => {
+                self.reusable = false;
+                values.get(*i)
+            }
+            _ => None,
+        };
+        match v {
+            Some(Value::Text(s)) => Ok(Some(s.clone())),
+            Some(Value::Null) => Ok(None),
+            _ => Err(SqlError::unsupported(format!(
+                "{function}() of other than a literal or a parameter"
+            ))),
+        }
+    }
+
     /// Everything in the catalogs, read at the first use in the statement.
     fn objects(&mut self) -> Result<Arc<Objects>> {
         // What is read is of now.
@@ -205,6 +240,9 @@ impl Binder<'_> {
         let reg = match CastTo::of(to)? {
             CastTo::Type(t) => return Ok(BExpr::known(coerce(b, t, Coercion::Explicit)?, t)),
             CastTo::Array(t) => {
+                if let (Expr::Param(i), Ty::Unknown) = (&b.expr, &b.ty) {
+                    self.param_oids.push((*i, params::array_oid(t)));
+                }
                 return Ok(BExpr {
                     expr: coerce(b, DataType::Text, Coercion::Explicit)?,
                     ty: Ty::Array(t),
@@ -293,6 +331,11 @@ impl Binder<'_> {
                     ));
                 }
             };
+            if let (Expr::Param(i), Ty::Unknown, Ty::Known(t)) =
+                (&array.expr, &array.ty, plain_ty(&x.ty))
+            {
+                self.param_oids.push((*i, params::array_oid(t)));
+            }
             let Expr::Const(Value::Text(s)) = &array.expr else {
                 return self.in_array(x, array);
             };
@@ -518,17 +561,47 @@ impl Binder<'_> {
                     ));
                 }
             },
-            ("to_regclass", 1) => {
-                let Some(text) = literal_text(&args[0]) else {
-                    return Err(SqlError::unsupported(
-                        "to_regclass() of other than a literal",
-                    ));
+            ("to_regclass" | "to_regtype" | "to_regnamespace", 1) => {
+                let reg = match name {
+                    "to_regclass" => Reg::Class,
+                    "to_regtype" => Reg::Type,
+                    _ => Reg::Namespace,
                 };
-                let oid = self.reg_oid(Reg::Class, text)?;
+                let oid = match self.constant_text(name, &args[0])? {
+                    Some(text) => self.reg_oid(reg, &text)?,
+                    None => None,
+                };
                 BExpr {
                     expr: Expr::Const(oid.map_or(Value::Null, Value::Int8)),
-                    ty: Ty::Reg(self.reg_names(Reg::Class)?),
+                    ty: Ty::Reg(self.reg_names(reg)?),
                 }
+            }
+            ("current_setting", 1 | 2) => {
+                let missing_ok = matches!(
+                    args.get(1).map(|a| &a.expr),
+                    Some(Expr::Const(Value::Bool(true)))
+                );
+                self.reusable = false;
+                let setting = match (self.constant_text(name, &args[0])?, self.env) {
+                    (Some(setting), Some(env)) => {
+                        let now = Current::of(self.txn);
+                        match env
+                            .session
+                            .show(&setting, Some(now), env.db.max_connections())
+                        {
+                            Ok((_, v)) => Value::Text(v),
+                            Err(e) if missing_ok && e.code == code::UNDEFINED_OBJECT => Value::Null,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    _ => Value::Null,
+                };
+                BExpr::known(Expr::Const(setting), DataType::Text)
+            }
+            // A reader node replays the writer's WAL, as a standby does.
+            ("pg_is_in_recovery", 0) => {
+                let reader = self.cat.engine().is_err();
+                BExpr::known(Expr::Const(Value::Bool(reader)), DataType::Bool)
             }
             // Every role may connect to the only database.
             ("has_database_privilege", 2 | 3) => {

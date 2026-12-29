@@ -48,6 +48,7 @@ use crate::sql::datum::format_value;
 use crate::sql::error::{SqlError, code};
 use crate::sql::params::{self, ParamType, PlanCache};
 use crate::sql::plan::OutCol;
+use crate::sql::session::Deallocate;
 use crate::sql::settings::SERVER_VERSION;
 use crate::sql::{CopyOut, Database, QueryResult, Session};
 use crate::types::{DataType, Value};
@@ -84,6 +85,34 @@ struct Prepared {
     /// Shared with its portals, which may outlive it (Close, or the
     /// unnamed statement parsed again).
     cache: Rc<RefCell<PlanCache>>,
+}
+
+impl Prepared {
+    /// Gives the parameters of unspecified type the one the statement uses
+    /// them as, or else text, before the client is told: it then sends
+    /// values of those types.
+    fn settle_types(&mut self, session: &mut Session) -> std::result::Result<(), SqlError> {
+        // Nothing is bound in a failed block.
+        if !self.types.contains(&0) || session.status() == 'E' {
+            return Ok(());
+        }
+        let used = match &self.stmt {
+            Some(s) if self.plannable => session.parameter_oids(s, &self.params)?,
+            _ => Vec::new(),
+        };
+        let mut params = self.params.to_vec();
+        for (i, (oid, param)) in self.types.iter_mut().zip(&mut params).enumerate() {
+            if *oid == 0 {
+                let known = used.get(i).copied().flatten();
+                *oid = known.unwrap_or(DataType::Text.oid());
+                *param = known.map_or(ParamType::AsText, ParamType::from_oid);
+            }
+        }
+        self.params = params.into();
+        // Its plan was for the types before.
+        self.cache = Rc::default();
+        Ok(())
+    }
 }
 
 /// Rows of a portal not sent yet (Execute with a row limit).
@@ -739,13 +768,13 @@ impl Conn {
             }
             let r = match m {
                 F::Query(q) => {
-                    self.simple_query(session, &q.query)?;
+                    self.simple_query(session, &mut statements, &q.query)?;
                     Ok(())
                 }
                 F::Parse(p) => self.parse(session, &mut statements, p),
                 F::Bind(b) => self.bind(session, &statements, &mut portals, b),
-                F::Describe(d) => self.describe(session, &statements, &portals, &d),
-                F::Execute(e) => self.execute(session, &mut portals, &e),
+                F::Describe(d) => self.describe(session, &mut statements, &portals, &d),
+                F::Execute(e) => self.execute(session, &mut statements, &mut portals, &e),
                 F::Close(c) => {
                     close(&mut statements, &mut portals, &c);
                     self.send(B::CloseComplete(CloseComplete::new()))?;
@@ -799,7 +828,12 @@ impl Conn {
         }
     }
 
-    fn simple_query(&mut self, session: &mut Session, sql: &str) -> Result<()> {
+    fn simple_query(
+        &mut self,
+        session: &mut Session,
+        statements: &mut HashMap<String, Prepared>,
+        sql: &str,
+    ) -> Result<()> {
         session.begin_statement(sql);
         match session.parse_statements(sql) {
             Err(e) => self.error(&e)?,
@@ -812,7 +846,9 @@ impl Conn {
                 session.begin_group(stmts.len() > 1);
                 let mut ok = true;
                 for s in &stmts {
-                    let r = session.run_with_input(s, &CopyIn(RefCell::new(&mut *self)));
+                    let r = session
+                        .run_with_input(s, &CopyIn(RefCell::new(&mut *self)))
+                        .and_then(|r| forget(session, statements, r));
                     match r {
                         Ok(r) => self.result(&r, Some(&[]), &[])?,
                         // The FATAL that ends the connection follows
@@ -961,7 +997,8 @@ impl Conn {
                 format!("prepared statement \"{sname}\" does not exist"),
             ));
         };
-        if session.status() == 'E' {
+        // What ends the failed state gets through, as in PostgreSQL.
+        if session.status() == 'E' && !p.stmt.as_deref().is_some_and(ends_failure) {
             return Err(SqlError::new(
                 code::IN_FAILED_SQL_TRANSACTION,
                 "current transaction is aborted, commands ignored until end of transaction block",
@@ -1021,26 +1058,23 @@ impl Conn {
     fn describe(
         &mut self,
         session: &mut Session,
-        statements: &HashMap<String, Prepared>,
+        statements: &mut HashMap<String, Prepared>,
         portals: &HashMap<String, Portal>,
         d: &Describe,
     ) -> std::result::Result<(), SqlError> {
         let name = d.name.clone().unwrap_or_default();
         let (cols, formats) = if d.target_type == b'S' {
-            let Some(p) = statements.get(&name) else {
+            let Some(p) = statements.get_mut(&name) else {
                 return Err(SqlError::new(
                     code::INVALID_SQL_STATEMENT_NAME,
                     format!("prepared statement \"{name}\" does not exist"),
                 ));
             };
-            // Unspecified parameter types are reported as text.
-            let oids = p
-                .types
-                .iter()
-                .map(|&o| if o == 0 { 25 } else { o })
-                .collect();
-            self.send(B::ParameterDescription(ParameterDescription::new(oids)))
-                .map_err(io_to_sql)?;
+            p.settle_types(session)?;
+            self.send(B::ParameterDescription(ParameterDescription::new(
+                p.types.clone(),
+            )))
+            .map_err(io_to_sql)?;
             let types = &p.params;
             let nulls = vec![None; types.len()];
             let cols = match &p.stmt {
@@ -1081,6 +1115,7 @@ impl Conn {
     fn execute(
         &mut self,
         session: &mut Session,
+        statements: &mut HashMap<String, Prepared>,
         portals: &mut HashMap<String, Portal>,
         e: &Execute,
     ) -> std::result::Result<(), SqlError> {
@@ -1117,7 +1152,7 @@ impl Conn {
                 ),
             };
             session.end_statement();
-            let r = r?;
+            let r = forget(session, statements, r?)?;
             for n in &r.notices {
                 self.notice(n).map_err(io_to_sql)?;
             }
@@ -1168,6 +1203,41 @@ impl Conn {
         self.send(B::PortalSuspended(PortalSuspended::new()))
             .map_err(io_to_sql)
     }
+}
+
+/// Whether a failed block takes `stmt`: ROLLBACK [TO], and COMMIT, which
+/// rolls back.
+fn ends_failure(stmt: &sqlparser::ast::Statement) -> bool {
+    use sqlparser::ast::Statement as S;
+    matches!(stmt, S::Rollback { .. } | S::Commit { .. })
+}
+
+/// Drops the prepared statements that DEALLOCATE or DISCARD named. An
+/// unknown name is an error, which fails an open block.
+fn forget(
+    session: &mut Session,
+    statements: &mut HashMap<String, Prepared>,
+    r: QueryResult,
+) -> std::result::Result<QueryResult, SqlError> {
+    let name = match &r.deallocate {
+        None => return Ok(r),
+        // The unnamed statement stays, as in PostgreSQL.
+        Some(Deallocate::All) => {
+            statements.retain(|n, _| n.is_empty());
+            return Ok(r);
+        }
+        Some(Deallocate::One(name)) => name,
+    };
+    if name.is_empty() || statements.remove(name).is_none() {
+        if session.status() == 'T' {
+            session.fail_block()?;
+        }
+        return Err(SqlError::new(
+            code::INVALID_SQL_STATEMENT_NAME,
+            format!("prepared statement \"{name}\" does not exist"),
+        ));
+    }
+    Ok(r)
 }
 
 fn close(

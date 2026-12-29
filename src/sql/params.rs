@@ -8,7 +8,9 @@
 //! constants and sets the index bounds from them ([`instantiate`]), as a
 //! correlated subquery does with its outer parameters. A value of an unspecified type is text
 //! converted where it is used, as PostgreSQL's unknown-typed literals are;
-//! one of a declared type is converted to that type.
+//! one of a declared type is converted to that type. A client that asks
+//! (Describe) is told the type the statement's use of the parameter gives
+//! it, and from then on that is the declared type ([`inferred`]).
 //!
 //! Other statements (utility commands) get `$n` replaced by a literal
 //! ([`substitute`]).
@@ -17,6 +19,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast;
 
+use super::arrays;
 use super::binder::{Bound, parse_expr};
 use super::datum::{
     format_bytea, format_date, format_float8, format_timestamp, format_timestamptz, format_uuid,
@@ -36,9 +39,15 @@ pub enum ParamType {
     /// Not given (OID 0) or a type without an equivalent: the value is an
     /// unknown-typed literal.
     Unknown,
+    /// As `Unknown`, but the client was told that it is text: in binary
+    /// format, too, the value is text.
+    AsText,
     Known(DataType),
     /// Decoded from binary, cast to float8.
     Float4,
+    /// An array, by its elements' type OID: its value is the array in text
+    /// form, as an unknown-typed literal.
+    Array(u32),
 }
 
 impl ParamType {
@@ -59,7 +68,10 @@ impl ParamType {
             1184 => ParamType::Known(DataType::TimestampTz),
             2950 => ParamType::Known(DataType::Uuid),
             1700 => ParamType::Known(DataType::Numeric(None)),
-            _ => ParamType::Unknown,
+            _ => match ARRAYS.iter().find(|(a, _)| *a == oid) {
+                Some((_, element)) => ParamType::Array(*element),
+                None => ParamType::Unknown,
+            },
         }
     }
 
@@ -71,12 +83,103 @@ impl ParamType {
     /// The type the value is cast to, if any.
     fn cast_to(self) -> Option<DataType> {
         match self {
-            ParamType::Unknown => None,
+            ParamType::Unknown | ParamType::AsText | ParamType::Array(_) => None,
             ParamType::Known(DataType::Varchar(_)) => Some(DataType::Text),
             ParamType::Known(t) => Some(t),
             ParamType::Float4 => Some(DataType::Float8),
         }
     }
+}
+
+/// The array types: OID, and that of the elements.
+const ARRAYS: [(u32, u32); 15] = [
+    (1000, 16),
+    (1001, 17),
+    (1005, 21),
+    (1007, 23),
+    (1009, 25),
+    (1014, 1042),
+    (1015, 1043),
+    (1016, 20),
+    (1021, 700),
+    (1022, 701),
+    (1115, 1114),
+    (1182, 1082),
+    (1185, 1184),
+    (1231, 1700),
+    (2951, 2950),
+];
+
+/// The OID of the type of arrays of `element` (text for one without).
+pub fn array_oid(element: DataType) -> u32 {
+    let found = ARRAYS.iter().find(|(_, e)| *e == element.oid());
+    found.map_or(DataType::Text.oid(), |(a, _)| *a)
+}
+
+/// What the uses of a parameter say about its type.
+#[derive(Clone, Copy)]
+enum Use {
+    None,
+    As(DataType),
+    /// Uses as several types: each converts the text.
+    Mixed,
+}
+
+impl Use {
+    fn and(self, to: DataType) -> Self {
+        let width = |t| match t {
+            DataType::Int2 => 1,
+            DataType::Int4 => 2,
+            DataType::Int8 => 3,
+            _ => 0,
+        };
+        let is_text = |t| matches!(t, DataType::Text | DataType::Varchar(_) | DataType::Char(_));
+        match self {
+            Use::None => Use::As(to),
+            Use::As(t) if t.oid() == to.oid() => self,
+            Use::As(t) if width(t) > 0 && width(to) > 0 => {
+                Use::As(if width(t) > width(to) { t } else { to })
+            }
+            Use::As(t) if is_text(t) && is_text(to) => Use::As(DataType::Text),
+            _ => Use::Mixed,
+        }
+    }
+}
+
+/// The types that the places where `bound` (just bound, with parameters of
+/// unspecified types) uses its `count` parameters ask for; `None`: no
+/// place does, or they differ.
+pub fn inferred(bound: &mut Bound, count: usize) -> Result<Vec<Option<DataType>>> {
+    fn look(e: &mut Expr, uses: &mut [Use]) -> Result<()> {
+        if let Expr::Cast { arg, to, .. } = e
+            && let Expr::Param(i) = **arg
+        {
+            if let Some(u) = uses.get_mut(i) {
+                *u = u.and(*to);
+            }
+            return Ok(());
+        }
+        if let Expr::SubPlan(sp) = e {
+            sp.plan.for_each_expr(&mut |x| look(x, uses))?;
+        }
+        e.try_for_each_child_mut(&mut |c| look(c, uses))
+    }
+    let mut bound = bound;
+    while let Bound::Explain { inner, .. } = bound {
+        bound = inner;
+    }
+    let mut uses = vec![Use::None; count];
+    if let Some((plan, exprs)) = bound.parts_mut() {
+        plan.for_each_expr(&mut |e| look(e, &mut uses))?;
+        for e in exprs {
+            look(e, &mut uses)?;
+        }
+    }
+    let types = uses.into_iter().map(|u| match u {
+        Use::As(t) => Some(t),
+        Use::None | Use::Mixed => None,
+    });
+    Ok(types.collect())
 }
 
 /// The number of parameters a statement uses (its highest `$n`).
@@ -155,7 +258,8 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
         }
         ParamType::Known(DataType::Uuid) => format_uuid(fixed(16)?.try_into().map_err(|_| bad())?),
         ParamType::Known(DataType::Bytea) => format_bytea(b),
-        ParamType::Known(DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => {
+        ParamType::AsText
+        | ParamType::Known(DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => {
             String::from_utf8(b.to_vec()).map_err(|_| {
                 SqlError::new(
                     code::CHARACTER_NOT_IN_REPERTOIRE,
@@ -163,12 +267,56 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
                 )
             })?
         }
+        ParamType::Array(element) => decode_array(element, b)?.ok_or_else(bad)?,
         ParamType::Unknown => {
             return Err(SqlError::unsupported(
                 "binary format for a parameter of unspecified type",
             ));
         }
     })
+}
+
+/// The text form of a one-dimensional array in binary format; `None` if it
+/// is malformed.
+fn decode_array(element: u32, b: &[u8]) -> Result<Option<String>> {
+    fn int(b: &mut &[u8]) -> Option<i32> {
+        let (n, rest) = b.split_first_chunk::<4>()?;
+        *b = rest;
+        Some(i32::from_be_bytes(*n))
+    }
+    let mut b = b;
+    let (Some(dimensions), Some(_has_nulls), Some(oid)) = (int(&mut b), int(&mut b), int(&mut b))
+    else {
+        return Ok(None);
+    };
+    if dimensions == 0 {
+        return Ok(b.is_empty().then(|| "{}".to_owned()));
+    }
+    if dimensions != 1 {
+        return Err(SqlError::unsupported("arrays of more than one dimension"));
+    }
+    if u32::try_from(oid) != Ok(element) {
+        return Ok(None);
+    }
+    let (Some(len), Some(_first)) = (int(&mut b), int(&mut b)) else {
+        return Ok(None);
+    };
+    let mut items = Vec::new();
+    for _ in 0..len {
+        items.push(match int(&mut b) {
+            Some(-1) => None,
+            Some(n) => {
+                let Some((v, rest)) = usize::try_from(n).ok().and_then(|n| b.split_at_checked(n))
+                else {
+                    return Ok(None);
+                };
+                b = rest;
+                Some(decode_binary(ParamType::from_oid(element), v)?)
+            }
+            None => return Ok(None),
+        });
+    }
+    Ok(b.is_empty().then(|| arrays::format(items)))
 }
 
 /// `stmt` with `$n` replaced by `values[n - 1]` (`None`: NULL), each of

@@ -666,6 +666,7 @@ fn agg(a: &AggCall, l: &[String]) -> String {
         AggFunc::BoolAnd => "bool_and",
         AggFunc::BoolOr => "bool_or",
         AggFunc::StringAgg => "string_agg",
+        AggFunc::ArrayAgg => "array_agg",
     };
     let mut args = match &a.arg {
         Some(e) => expr(e, l),

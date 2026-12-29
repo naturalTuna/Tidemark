@@ -116,3 +116,121 @@ fn show_all_lists_every_parameter() {
         assert!(r[2].ends_with('.'));
     }
 }
+
+#[test]
+fn read_only_transactions_refuse_to_write() {
+    let db = db();
+    let mut s = db.session();
+    ok(
+        &mut s,
+        "CREATE TABLE t (a int PRIMARY KEY); INSERT INTO t VALUES (1)",
+    );
+    ok(&mut s, "CREATE SEQUENCE sq");
+    let refused = |s: &mut Session, sql: &str| {
+        let e = s.execute(sql).unwrap_err();
+        assert_eq!(e.code, code::READ_ONLY_SQL_TRANSACTION, "{sql}: {e}");
+    };
+    for write in [
+        "INSERT INTO t VALUES (2)",
+        "UPDATE t SET a = 2",
+        "DELETE FROM t",
+        "CREATE TABLE u (a int)",
+        "DROP TABLE t",
+        "SELECT nextval('sq')",
+        "SELECT a FROM t FOR UPDATE",
+    ] {
+        ok(&mut s, "BEGIN READ ONLY");
+        assert_eq!(q(&mut s, "SELECT a FROM t"), [["1"]]);
+        refused(&mut s, write);
+        ok(&mut s, "ROLLBACK");
+    }
+    // In any order with the isolation level, and seen by SHOW.
+    ok(&mut s, "BEGIN");
+    ok(
+        &mut s,
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    );
+    assert_eq!(q(&mut s, "SHOW transaction_read_only"), [["on"]]);
+    assert_eq!(
+        q(&mut s, "SHOW transaction_isolation"),
+        [["repeatable read"]]
+    );
+    q(&mut s, "SELECT a FROM t");
+    // Too late to write now.
+    let e = s.execute("SET TRANSACTION READ WRITE").unwrap_err();
+    assert_eq!(e.code, code::ACTIVE_SQL_TRANSACTION);
+    ok(&mut s, "ROLLBACK");
+
+    // The next transaction is as the session's default says.
+    ok(&mut s, "INSERT INTO t VALUES (2)");
+    ok(
+        &mut s,
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+    );
+    refused(&mut s, "INSERT INTO t VALUES (3)");
+    ok(&mut s, "BEGIN READ WRITE");
+    ok(&mut s, "INSERT INTO t VALUES (3)");
+    ok(&mut s, "COMMIT");
+    ok(&mut s, "SET default_transaction_read_only = off");
+    ok(&mut s, "INSERT INTO t VALUES (4)");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), [["4"]]);
+}
+
+#[test]
+fn settings_can_be_read_by_queries() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "SET statement_timeout = '30s'");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('server_version_num'), current_setting('no.such', true), \
+             current_setting('Statement_Timeout')"
+        ),
+        [["180000", "NULL", "30s"]]
+    );
+    let e = s.execute("SELECT current_setting('nope')").unwrap_err();
+    assert_eq!(e.code, code::UNDEFINED_OBJECT);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT setting, unit, vartype, context, reset_val FROM pg_settings \
+             WHERE name = 'statement_timeout'"
+        ),
+        [["30000", "ms", "integer", "user", "0"]]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT count(*) FROM pg_settings"),
+        [[q(&mut s, "SHOW ALL").len().to_string()]]
+    );
+    assert_eq!(q(&mut s, "SELECT pg_is_in_recovery()"), [["f"]]);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT to_regtype('int4'), to_regtype('nope'), to_regclass('nope'), \
+             to_regnamespace('public')"
+        ),
+        [["integer", "NULL", "NULL", "public"]]
+    );
+}
+
+#[test]
+fn discard_all_resets_the_session() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE SEQUENCE sq");
+    q(&mut s, "SELECT nextval('sq')");
+    ok(
+        &mut s,
+        "SET application_name = 'x'; SET lock_timeout = '1s'",
+    );
+    ok(&mut s, "BEGIN");
+    let e = s.execute("DISCARD ALL").unwrap_err();
+    assert_eq!(e.code, code::ACTIVE_SQL_TRANSACTION);
+    ok(&mut s, "ROLLBACK");
+    ok(&mut s, "DISCARD ALL");
+    assert_eq!(q(&mut s, "SHOW lock_timeout"), [["10s"]]);
+    assert_eq!(q(&mut s, "SHOW application_name"), [[""]]);
+    let e = s.execute("SELECT currval('sq')").unwrap_err();
+    assert_eq!(e.code, code::OBJECT_NOT_IN_PREREQUISITE_STATE);
+}

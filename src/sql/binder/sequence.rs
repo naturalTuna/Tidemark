@@ -102,6 +102,15 @@ impl Binder<'_> {
     }
 
     fn sequence_target(&mut self, func: SeqFunc, name: &ast::Expr) -> Result<Target> {
+        if self.txn.read_only() && matches!(func, SeqFunc::Nextval | SeqFunc::Setval) {
+            return Err(err(
+                code::READ_ONLY_SQL_TRANSACTION,
+                format!(
+                    "cannot execute {}() in a read-only transaction",
+                    func.name()
+                ),
+            ));
+        }
         let mut parameter = None;
         if let ast::Expr::Value(v) = name
             && let ast::Value::Placeholder(p) = &v.value

@@ -1,7 +1,7 @@
 //! ORDER BY answered by the order of an index instead of a sort.
 
 use super::Session;
-use super::func_tests::answer;
+use super::func_tests::{answer, check};
 use super::tests::{db, ok, q, rows};
 
 fn plan(s: &mut Session, sql: &str) -> Vec<String> {
@@ -328,4 +328,187 @@ fn a_limited_sort_gives_the_first_rows_of_a_full_one() {
     ok(&mut s, "BEGIN");
     assert_eq!(answer(&mut s, sql), "3");
     assert_eq!(answer(&mut db.session(), sql), "2");
+}
+
+#[test]
+fn min_and_max_read_the_ends_of_an_index() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE plain (a int, b int)");
+    ok(&mut s, &DATA.replace("{t}", "plain"));
+    for (n, x) in ["ASC", "DESC", "ASC NULLS FIRST", "DESC NULLS LAST"]
+        .iter()
+        .enumerate()
+    {
+        let t = format!("t{n}");
+        ok(
+            &mut s,
+            &format!(
+                "CREATE TABLE {t} (a int, b int); CREATE INDEX ON {t} (a, b {x}); CREATE INDEX ON {t} (b {x})"
+            ),
+        );
+        // An empty table, one with only NULLs, and one with values.
+        for fill in ["", "INSERT INTO {t} VALUES (NULL, NULL), (1, NULL)", DATA] {
+            ok(&mut s, "TRUNCATE plain");
+            ok(&mut s, &format!("TRUNCATE {t}"));
+            if !fill.is_empty() {
+                ok(&mut s, &fill.replace("{t}", "plain"));
+                ok(&mut s, &fill.replace("{t}", &t));
+            }
+            for (sql, ends) in [
+                ("SELECT min(a) FROM {t}", 1),
+                ("SELECT max(b), min(b), max(b) + 1 FROM {t}", 2),
+                ("SELECT min(a), max(b) FROM {t}", 2),
+                ("SELECT max(b) FROM {t} WHERE a = 2", 1),
+                ("SELECT min(b), max(b) FROM {t} WHERE a = 1", 2),
+                ("SELECT min(b) FROM {t} WHERE a = 2 AND b > 1", 1),
+                ("SELECT max(a) FROM {t} WHERE a < 3", 1),
+                (
+                    "SELECT max(a) FROM {t} WHERE a IS NOT NULL HAVING max(a) > 1",
+                    1,
+                ),
+                ("SELECT max(b) FROM {t} WHERE a = 77", 1),
+                ("SELECT min(x) FROM (SELECT b AS x FROM {t}) q", 1),
+                ("SELECT min(b) FROM {t} WHERE a > 1", 0),
+                ("SELECT min(a), count(*) FROM {t}", 0),
+                ("SELECT min(a), sum(b) FROM {t}", 0),
+                ("SELECT min(a) FILTER (WHERE b > 1) FROM {t}", 0),
+                ("SELECT min(a + 1) FROM {t}", 0),
+                ("SELECT min(b) FROM {t} WHERE a <> 1", 0),
+                ("SELECT max(b) FROM {t} GROUP BY a ORDER BY 1", 0),
+            ] {
+                let on = |t: &str| sql.replace("{t}", t);
+                assert_eq!(
+                    answer(&mut s, &on(&t)),
+                    answer(&mut s, &on("plain")),
+                    "{x} {sql}"
+                );
+                let p = plan(&mut s, &on(&t));
+                let limits = p.iter().filter(|l| l.ends_with("Limit")).count();
+                assert_eq!(limits, ends, "{sql}: {p:?}");
+            }
+        }
+    }
+    assert_eq!(
+        plan(&mut s, "SELECT max(b) FROM t0 WHERE a = 2"),
+        [
+            "Aggregate",
+            "  ->  Limit",
+            "        Count: 1",
+            "        ->  Index Scan Backward using t0_a_b_idx on t0",
+            "              Index Cond: ((a = 2) AND (b IS NOT NULL))",
+        ]
+    );
+}
+
+/// Answers taken from PostgreSQL 18.3.
+#[test]
+fn ordered_reads_answer_as_postgres() {
+    check(
+        "create table o (id int primary key, cat int, name varchar(10), price numeric(8,2), at timestamptz, f float8, d date); insert into o values (1,1,'b',10.50,'2026-01-03 00:00+00',1.5,'2026-02-01'),(2,1,'a',null,'2026-01-01 00:00+00','NaN','2026-01-01'),(3,2,null,3.00,null,-0.0,null),(4,2,'B',10.5,'2026-01-02 00:00+00',null,'2025-12-31'),(5,null,'ab',-1,'2025-01-01 00:00+00','-Infinity','2026-02-01'),(6,1,'',99.99,'2026-01-04 00:00+00',0,'2024-02-29'),(7,3,'zz','NaN','2026-01-05 00:00+00','Infinity',null); create index o_cat_at on o (cat, at desc); create index o_name on o (name); create index o_price on o (price desc nulls last); create index o_f on o (f); create index o_d on o (d nulls first);",
+        &[
+            ("select id from o order by id desc limit 3", "7\n6\n5"),
+            ("select id from o order by id limit 2 offset 5", "6\n7"),
+            ("select id from o order by id desc limit 0", ""),
+            (
+                "select id from o where cat = 1 order by at desc limit 2",
+                "6\n1",
+            ),
+            ("select id from o where cat = 1 order by at", "2\n1\n6"),
+            ("select id from o where cat = 2 order by at desc", "3\n4"),
+            (
+                "select id from o where cat = 2 order by at desc nulls last",
+                "4\n3",
+            ),
+            (
+                "select id, name from o order by name limit 4",
+                "6|\n4|B\n2|a\n5|ab",
+            ),
+            (
+                "select id, name from o order by name desc limit 3",
+                "3|NULL\n7|zz\n1|b",
+            ),
+            (
+                "select id, name from o order by name desc nulls last limit 2",
+                "7|zz\n1|b",
+            ),
+            (
+                "select id, price from o order by price desc nulls last, id limit 4",
+                "7|NaN\n6|99.99\n1|10.50\n4|10.50",
+            ),
+            (
+                "select id, price from o where price < 50 order by price desc, id desc limit 2",
+                "4|10.50\n1|10.50",
+            ),
+            (
+                "select price from o order by price nulls first limit 3",
+                "NULL\n-1.00\n3.00",
+            ),
+            (
+                "select id, f from o order by f desc limit 3",
+                "4|NULL\n2|NaN\n7|Infinity",
+            ),
+            (
+                "select id, f from o where f is not null order by f desc limit 3",
+                "2|NaN\n7|Infinity\n1|1.5",
+            ),
+            (
+                "select id, f from o where f is not null order by f limit 1",
+                "5|-Infinity",
+            ),
+            (
+                "select d from o order by d nulls first limit 3",
+                "NULL\nNULL\n2024-02-29",
+            ),
+            (
+                "select d from o order by d desc nulls last limit 3",
+                "2026-02-01\n2026-02-01\n2026-01-01",
+            ),
+            (
+                "select d from o where d > '2025-01-01' order by d limit 2",
+                "2025-12-31\n2026-01-01",
+            ),
+            ("select min(id), max(id) from o", "1|7"),
+            ("select min(name), max(name) from o", "|zz"),
+            ("select min(price), max(price) from o", "-1.00|NaN"),
+            ("select min(f), max(f) from o", "-Infinity|NaN"),
+            (
+                "select min(at), max(at) from o where cat = 1",
+                "2026-01-01 00:00:00+00|2026-01-04 00:00:00+00",
+            ),
+            ("select max(at) from o where cat = 9", "NULL"),
+            (
+                "select min(d), max(d), count(*) from o",
+                "2024-02-29|2026-02-01|7",
+            ),
+            ("select min(d), max(d) from o", "2024-02-29|2026-02-01"),
+            (
+                "select cat, (select max(at) from o i where i.cat = o.cat) = max(at) from o group by cat order by cat",
+                "1|t\n2|t\n3|t\nNULL|NULL",
+            ),
+            (
+                "select id from o where cat in (2, 1) order by cat, at desc, id limit 4",
+                "6\n1\n2\n3",
+            ),
+            (
+                "select id from o where cat in (2, 1) order by cat desc, at, id limit 3",
+                "4\n3\n2",
+            ),
+            ("select max(id) from o where id < 5", "4"),
+            ("select max(id) + 1 from o having max(id) > 5", "8"),
+            (
+                "select (select id from o order by id desc limit 1), (select min(name) from o)",
+                "7|",
+            ),
+            ("select distinct cat from o order by cat limit 2", "1\n2"),
+            (
+                "select id from (select * from o order by id desc limit 4) q order by id limit 2",
+                "4\n5",
+            ),
+            (
+                "select id from o where cat = 1 union all (select id from o order by id desc limit 1) order by 1",
+                "1\n2\n6\n7",
+            ),
+        ],
+    );
 }

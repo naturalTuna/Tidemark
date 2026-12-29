@@ -10,14 +10,16 @@
 //! 3. A sort goes away if an index scan gives its order: the scan chosen for
 //!    the condition, or, if there is no condition left to filter by and only
 //!    the first rows are wanted (LIMIT), one of an index in that order.
-//! 4. Joins with an equality between the two sides become hash joins.
+//! 4. min() and max() without GROUP BY read one end of an index, under the
+//!    same rule.
+//! 5. Joins with an equality between the two sides become hash joins.
 
 use std::ops::Bound;
 use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{BinOp, Expr, SubPlan};
-use super::plan::{JoinKind, KeyRange, Plan, ScanOrder, SortKey};
+use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey};
 use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::catalog::{CatalogError, IndexInfo, RelationInfo, RowTest};
 use crate::types::{DataType, Value};
@@ -508,11 +510,18 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             input,
             group_by,
             aggs,
-        } => Plan::Aggregate {
-            input: boxed(*input, indexes)?,
-            group_by,
-            aggs,
-        },
+        } => {
+            if group_by.is_empty()
+                && let Some(p) = index_ends(&input, &aggs, indexes)?
+            {
+                return Ok(p);
+            }
+            Plan::Aggregate {
+                input: boxed(*input, indexes)?,
+                group_by,
+                aggs,
+            }
+        }
         Plan::Sort { input, keys, .. } => sorted(*input, keys, None, indexes)?,
         Plan::Distinct { input } => Plan::Distinct {
             input: boxed(*input, indexes)?,
@@ -694,6 +703,61 @@ fn in_index_order(
         }
         _ => None,
     })
+}
+
+/// The plan of an aggregation of all rows of `input` into only min() and
+/// max(), if an index gives each of them: the first row that is not NULL, in
+/// its order. Each is an aggregation of that one row, and a join puts the
+/// results side by side (PostgreSQL has a subquery for each).
+fn index_ends(
+    input: &Plan,
+    aggs: &[AggCall],
+    indexes: &mut IndexLookup<'_>,
+) -> Result<Option<Plan>> {
+    let mut all: Option<Plan> = None;
+    for a in aggs {
+        let (AggFunc::Min | AggFunc::Max, Some(arg), None) = (a.func, &a.arg, &a.filter) else {
+            return Ok(None);
+        };
+        let not_null = Expr::IsNull {
+            arg: Box::new(arg.clone()),
+            negated: true,
+        };
+        let input = push(input.clone(), vec![not_null]);
+        // A volatile condition stays above the scan, and is for every row.
+        let mut above = false;
+        input.walk(&mut |p| above |= matches!(p, Plan::Filter { .. }));
+        let key = SortKey {
+            expr: arg.clone(),
+            desc: a.func == AggFunc::Max,
+            nulls_first: false,
+        };
+        if above {
+            return Ok(None);
+        }
+        let Some(rows) = in_index_order(&input, &[key], true, indexes)? else {
+            return Ok(None);
+        };
+        let one = Plan::Aggregate {
+            input: Box::new(Plan::Limit {
+                input: Box::new(rows),
+                limit: Some(1),
+                offset: 0,
+            }),
+            group_by: Vec::new(),
+            aggs: vec![a.clone()],
+        };
+        all = Some(match all {
+            None => one,
+            Some(left) => Plan::NestedLoop {
+                left: Box::new(left),
+                right: Box::new(one),
+                kind: JoinKind::Inner,
+                on: None,
+            },
+        });
+    }
+    Ok(all)
 }
 
 /// A sort key that is a column of a table.

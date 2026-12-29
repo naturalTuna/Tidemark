@@ -6,7 +6,28 @@ moved into `DESIGN.md`.
 
 ## Open
 
-Nothing at the moment. What was here moved into `DESIGN.md`: steps 26-30 as
+### Row processing (resume point 39, for `DESIGN.md`)
+
+Still the iterator model of DESIGN r11, one row at a time; what changed is
+what a row costs.
+
+- An operator tree is built with the columns each node's output is read
+  for. Columns nobody reads hold any value in a row (not an error, not
+  NULL). A scan decodes the columns of its filter first and the others only
+  for rows that pass.
+- `Operator::next_into` reuses the caller's row, `next_if` lets a top-N
+  refuse a row by its sort key before the rest is decoded, and `skip`
+  serves OFFSET. Each has a default, so an operator needs only `next`.
+- `sql::keys::KeySet` numbers keys and keeps them in one buffer. Its hash
+  is seeded at random per table, against keys chosen to collide; it is a
+  multiply-and-fold hash, weaker than the SipHash used before.
+- An index scan fetches consecutive entries on one heap page together, 1
+  entry at first and up to 64. Rows may be copied before the caller asks
+  for them, as a sequential scan always did.
+- A top-N sort goes below a projection of plain columns, which shows in
+  EXPLAIN.
+
+What was here before moved into `DESIGN.md`: steps 26-30 as
 r34 (2026-12-15), pruning, HOT, tm_wait_events, EXPLAIN, subqueries and CTEs
 as r35 (2026-12-16), COPY and TLS as r36 (2026-12-17), rewind as r38
 (2026-12-18), faster promotion as r40 (2026-12-22), and as r44 (2026-12-29)

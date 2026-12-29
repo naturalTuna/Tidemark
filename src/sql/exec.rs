@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
@@ -350,8 +351,18 @@ pub struct IndexScan {
     /// The ranges after the one `cursor` is in.
     ranges: std::vec::IntoIter<KeyRange>,
     cursor: Option<ScanCursor>,
-    /// What is left of the leaf read last.
-    entries: std::vec::IntoIter<(Vec<u8>, Tid)>,
+    /// The entries of the leaf read last, and the next one to look at.
+    entries: Vec<(Vec<u8>, Tid)>,
+    pos: usize,
+    /// The visible rows of the entries before `pos` that were fetched
+    /// together, the next one to look at, and the place in `entries` of
+    /// each.
+    rows: PageRows,
+    row: usize,
+    origin: Vec<usize>,
+    /// How many entries to fetch together next, if they are on one page:
+    /// few at first, for a scan that is not run to its end.
+    batch: usize,
     /// If the rows must come in the order of the index: to compute a row's
     /// key.
     keyed: Option<(Arc<RelationInfo>, Arc<IndexInfo>)>,
@@ -365,7 +376,33 @@ pub struct IndexScan {
 #[derive(Default)]
 struct SeenTids {
     first: Option<Tid>,
-    rest: std::collections::HashSet<Tid>,
+    rest: HashSet<Tid, BuildHasherDefault<TidHasher>>,
+}
+
+/// A cheap hash of a [`Tid`]: its numbers put together and spread by a
+/// multiplication (nobody chooses them, so it needs no secret).
+#[derive(Default)]
+struct TidHasher(u64);
+
+impl Hasher for TidHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) ^ u64::from(b);
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 << 32) ^ u64::from(n);
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.0 = (self.0 << 16) ^ u64::from(n);
+    }
+
+    fn finish(&self) -> u64 {
+        let h = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^ (h >> 32)
+    }
 }
 
 impl SeenTids {
@@ -412,29 +449,33 @@ impl IndexScan {
             tree: index.open_tree(&env.pool),
             ranges: ranges.into_iter(),
             cursor: None,
-            entries: Vec::new().into_iter(),
+            entries: Vec::new(),
+            pos: 0,
+            rows: PageRows::default(),
+            row: 0,
+            origin: Vec::new(),
+            batch: 1,
             keyed,
             backward,
             seen: SeenTids::default(),
         })
     }
 
-    /// The next index entry in the ranges.
-    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Tid)>> {
-        loop {
-            if let Some(e) = self.entries.next() {
-                return Ok(Some(e));
-            }
+    /// Reads the next leaf with entries in the ranges; false at the end.
+    fn next_leaf(&mut self) -> Result<bool> {
+        self.entries.clear();
+        self.pos = 0;
+        while self.entries.is_empty() {
             self.env.check()?;
             if let Some(c) = &mut self.cursor
                 && let Some(entries) = c.next_leaf(&self.tree)?
             {
-                self.entries = entries.into_iter();
+                self.entries = entries;
                 continue;
             }
             let Some((lower, upper)) = self.ranges.next() else {
                 self.cursor = None;
-                return Ok(None);
+                return Ok(false);
             };
             self.cursor = Some(ScanCursor::new(
                 lower,
@@ -443,35 +484,68 @@ impl IndexScan {
                 self.backward,
             ));
         }
+        Ok(true)
+    }
+
+    /// Fetches the rows of the next entries that point at one page; false
+    /// at the end.
+    fn next_rows(&mut self) -> Result<bool> {
+        const MOST: usize = 64;
+        if self.pos == self.entries.len() && !self.next_leaf()? {
+            return Ok(false);
+        }
+        let env = &self.env;
+        env.check()?;
+        let start = self.pos;
+        let blk = self.entries[start].1.blk;
+        let count = (self.entries[start..].iter())
+            .take(self.batch)
+            .take_while(|(_, tid)| tid.blk == blk)
+            .count();
+        self.pos += count;
+        self.batch = (self.batch * 2).min(MOST);
+        self.row = 0;
+        self.origin.clear();
+        let slots = self.entries[start..self.pos]
+            .iter()
+            .map(|(_, tid)| tid.slot);
+        self.heap.fetch_visible_into(
+            blk,
+            slots,
+            &env.snap,
+            &env.me,
+            env.tm.as_ref(),
+            &mut self.rows,
+            |i| self.origin.push(start + i),
+        )?;
+        Ok(true)
     }
 
     /// Puts the next row in `row` and returns its TID.
     fn advance(&mut self, row: &mut Row) -> Result<Option<Tid>> {
-        while let Some((key, tid)) = self.next_entry()? {
-            let env = &self.env;
-            env.check()?;
-            let Some((tid, t)) =
-                self.heap
-                    .fetch_visible(tid, &env.snap, &env.me, env.tm.as_ref())?
-            else {
-                continue;
-            };
-            // Entries under several keys may lead to one version of a HOT
-            // chain (an index built over the chain; see `create_index`).
-            // It is returned once, and where the order matters at the place
-            // of its own key.
-            if self.keyed.is_none() && !self.seen.insert(tid) {
-                continue;
+        loop {
+            while let Some((tid, t)) = self.rows.get(self.row) {
+                let key = &self.entries[self.origin[self.row]].0;
+                self.row += 1;
+                // Entries under several keys may lead to one version of a
+                // HOT chain (an index built over the chain; see
+                // `create_index`). It is returned once, and where the order
+                // matters at the place of its own key.
+                if self.keyed.is_none() && !self.seen.insert(tid) {
+                    continue;
+                }
+                let at_its_place = |row: &[Value]| match &self.keyed {
+                    Some((table, index)) => Ok(Catalog::index_key(table, index, row)? == *key),
+                    None => Ok(true),
+                };
+                if self.reader.read(t, row, at_its_place)? {
+                    return Ok(Some(tid));
+                }
             }
-            let at_its_place = |row: &[Value]| match &self.keyed {
-                Some((table, index)) => Ok(Catalog::index_key(table, index, row)? == key),
-                None => Ok(true),
-            };
-            if self.reader.read(&t, row, at_its_place)? {
-                return Ok(Some(tid));
+            if !self.next_rows()? {
+                return Ok(None);
             }
         }
-        Ok(None)
     }
 
     pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {

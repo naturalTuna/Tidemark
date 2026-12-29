@@ -708,19 +708,44 @@ impl HeapFile {
         me: &Me,
         tm: &dyn TransactionManager,
     ) -> Result<Option<(Tid, Vec<u8>)>> {
-        let pin = self.pool.fetch(self.tag(tid.blk))?;
+        let mut out = PageRows::default();
+        self.fetch_visible_into(tid.blk, [tid.slot], snap, me, tm, &mut out, |_| {})?;
+        Ok(out.get(0).map(|(tid, t)| (tid, t.to_vec())))
+    }
+
+    /// As [`HeapFile::fetch_visible`] for several chains on block `blk`,
+    /// which is looked up and latched once: puts the versions in `out`, in
+    /// place of what it held, and for each tells `found` the place of its
+    /// chain in `roots`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_visible_into(
+        &self,
+        blk: BlockNumber,
+        roots: impl IntoIterator<Item = SlotId>,
+        snap: &Snapshot,
+        me: &Me,
+        tm: &dyn TransactionManager,
+        out: &mut PageRows,
+        mut found: impl FnMut(usize),
+    ) -> Result<()> {
+        out.clear();
+        let pin = self.pool.fetch(self.tag(blk))?;
         let page = pin.read();
         if is_new_page(&page) {
-            return Ok(None);
+            return Ok(());
         }
         let p = SlottedPage::open(&page[..])?;
-        for slot in chain_slots(&p, tid.blk, tid.slot)? {
-            let Some(t) = p.get_item(slot) else { continue };
-            if satisfies_mvcc(&TupleHeader::decode(t)?, snap, me, tm)?.visible {
-                return Ok(Some((Tid { blk: tid.blk, slot }, t.to_vec())));
-            }
+        for (i, root) in roots.into_iter().enumerate() {
+            walk_chain(&p, blk, root, |slot, h, t| {
+                let visible = satisfies_mvcc(h, snap, me, tm)?.visible;
+                if visible {
+                    out.push(Tid { blk, slot }, t);
+                    found(i);
+                }
+                Ok(!visible)
+            })?;
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Every version on block `blk` reachable from a HOT chain root, with
@@ -795,18 +820,34 @@ fn unique_state(
     }
 }
 
-/// The slots of the HOT chain starting at `start` on page `p` (block
-/// `blk`), oldest first: through a redirect, then each heap-only version
-/// the previous one was HOT-updated to, as long as its xmin is that
-/// updater (PostgreSQL's heap_hot_search_buffer walk).
+/// The slots of the HOT chain starting at `start`, as [`walk_chain`].
 fn chain_slots<B: AsRef<[u8]>>(
     p: &SlottedPage<B>,
     blk: BlockNumber,
     start: SlotId,
 ) -> Result<Vec<SlotId>> {
     let mut out = Vec::new();
+    walk_chain(p, blk, start, |slot, _, _| {
+        out.push(slot);
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Calls `visit` for each version of the HOT chain starting at `start` on
+/// page `p` (block `blk`), oldest first, until it returns false: through a
+/// redirect, then each heap-only version the previous one was HOT-updated
+/// to, as long as its xmin is that updater (PostgreSQL's
+/// heap_hot_search_buffer walk).
+fn walk_chain<B: AsRef<[u8]>>(
+    p: &SlottedPage<B>,
+    blk: BlockNumber,
+    start: SlotId,
+    mut visit: impl FnMut(SlotId, &TupleHeader, &[u8]) -> Result<bool>,
+) -> Result<()> {
     let mut cur = p.redirect_target(start).unwrap_or(start);
     let mut prev_xmax: Option<Xid> = None;
+    let mut visited = 0;
     while let Some(t) = p.get_item(cur) {
         let h = TupleHeader::decode(t)?;
         if let Some(x) = prev_xmax
@@ -814,17 +855,17 @@ fn chain_slots<B: AsRef<[u8]>>(
         {
             break;
         }
-        if out.len() >= usize::from(p.slot_count()) {
+        if visited >= p.slot_count() {
             return Err(HeapError::Redo("HOT chain loops"));
         }
-        out.push(cur);
-        if !h.is_hot_updated() || h.ctid.blk != blk {
+        visited += 1;
+        if !visit(cur, &h, t)? || !h.is_hot_updated() || h.ctid.blk != blk {
             break;
         }
         prev_xmax = Some(h.xmax);
         cur = h.ctid.slot;
     }
-    Ok(out)
+    Ok(())
 }
 
 impl HeapFile {
@@ -3032,6 +3073,52 @@ mod tests {
                 .prune_page(blk, tm.oldest_xmin(), tm.as_ref())
                 .unwrap()
                 .dead
+        }
+
+        #[test]
+        fn chains_fetched_together_are_those_fetched_alone() {
+            let e = env();
+            let roots: Vec<Tid> = (0..6).map(|i| committed_row(&e, i)).collect();
+            let mut old = e.begin(Isolation::SnapshotIsolation);
+            assert_eq!(e.ids(&mut old).len(), 6);
+            // One updated twice, one deleted, and a slot that
+            // does not exist.
+            let v = update_hot(&e, roots[1], 11);
+            update_hot(&e, v, 12);
+            let mut t = e.begin(Isolation::ReadCommitted);
+            assert!(matches!(
+                e.heap.delete_mvcc(roots[3], &mut t),
+                Ok(TmResult::Ok(_))
+            ));
+            t.commit().unwrap();
+            let mut new = e.begin(Isolation::ReadCommitted);
+            let mut slots: Vec<SlotId> = roots.iter().rev().map(|t| t.slot).collect();
+            slots.push(SlotId(99));
+            for txn in [&mut old, &mut new] {
+                let snap = txn.snapshot();
+                let me = Me {
+                    xid: txn.xid(),
+                    cid: txn.command_id(),
+                };
+                let blk = roots[0].blk;
+                let mut out = PageRows::default();
+                let mut from = Vec::new();
+                e.heap
+                    .fetch_visible_into(blk, slots.clone(), &snap, &me, txn.tm(), &mut out, |i| {
+                        from.push(i);
+                    })
+                    .unwrap();
+                let together: Vec<_> = (0..out.len())
+                    .map(|i| out.get(i).map(|(t, b)| (from[i], t, id_of(b))).unwrap())
+                    .collect();
+                let alone: Vec<_> = (slots.iter().enumerate())
+                    .filter_map(|(i, &slot)| {
+                        visible(&e, txn, Tid { blk, slot }).map(|(t, id)| (i, t, id))
+                    })
+                    .collect();
+                assert_eq!(together, alone);
+                assert!(together.len() >= 5);
+            }
         }
 
         #[test]

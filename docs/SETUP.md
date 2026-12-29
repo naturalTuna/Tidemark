@@ -107,6 +107,7 @@ echo 'my-secret' > ~/pw
 - 25번 이전에 만든 데이터 디렉터리는 sys_user가 없어 기동할 수 없다: initdb를 다시 한다. 예전 `allowed_clients` 설정이 tidemark.conf에 있으면 지운다(알 수 없는 설정으로 기동 오류).
 - 2026-12-23(GRANT, DESIGN r42) 이전에 만든 데이터 디렉터리는 "format version 2" 오류로 기동을 거부한다: initdb를 다시 하고 데이터를 다시 넣는다(이전 바이너리에서 COPY TO로 꺼낼 수 있다).
 - 2026-12-27(시퀀스, 재개 지점 35번) 이전에 만든 데이터 디렉터리도 같은 방식으로 "format version 3" 오류가 난다: initdb를 다시 한다.
+- 2026-12-29(뷰·부분 인덱스, 재개 지점 37번) 이전에 만든 데이터 디렉터리는 "format version 4" 오류가 난다: initdb를 다시 한다.
 - 스키마 조회: `SHOW TABLES;`, `DESCRIBE t;`(또는 `DESC t`, `SHOW COLUMNS FROM t`), 뷰 `tm_tables`, `tm_columns`, `tm_indexes`, `tm_constraints`, `tm_users`. 대기 통계: `SELECT * FROM tm_wait_events;`(기동 뒤 누적, 마이크로초). psql의 `\d` 계열은 pg_catalog가 없어 동작하지 않는다.
 - 문장 취소: psql에서 Ctrl+C(클라이언트의 CancelRequest), 또는 다른 세션에서 `SELECT pg_cancel_backend(<pid>);`(pid는 `pg_stat_activity`; superuser는 모든 세션, 그 밖은 자기 사용자의 세션만). 실행 중인 문장은 57014로 끝나고 블록은 실패 상태가 된다. 인자는 정수 리터럴만 받는다(`... FROM pg_stat_activity` 형태는 아직 없음).
 - `statement_timeout`: `SET statement_timeout = '30s';` 또는 tidemark.conf의 `statement_timeout = 30s`(기본 0 = 없음). 문장마다 적용된다(한 메시지의 여러 문장도 각각). 테스트나 확인에는 `SELECT pg_sleep(5);`.

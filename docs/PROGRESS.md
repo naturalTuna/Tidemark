@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-29 (조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-29 (SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -31,7 +31,7 @@
 0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → 29 비교 벤치마크(완료). **다음은 정해지지 않음**: docs/BENCHMARK.md 요약의 개선 순서 제안(카탈로그 캐시·계획 재사용, 페이지 접근 시 pruning, TPC-B 동시성 분석, 정적 빌드 할당기) 중에서 사용자가 고른다. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. (해소, 2026-12-15) `CLAUDE.md`의 "현재 단계" 줄을 사용자 지시로 갱신했다.
-3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
+3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). pg_stat_replication에서 reader를 구분하는 방법은 r44의 role 컬럼으로 정했다 (2026-12-29).
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
@@ -315,7 +315,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
      (a) savepoint(37번) 이후: unique 검사, FK 부모·자식 검사, Read Committed 재확인(`latest_version`)이 복사한 튜플 헤더로 판정했다. 그 사이 상대가 ROLLBACK TO로 그 버전을 되돌리고 커밋하면, 없는 행을 있다고(또는 있는 행을 지워졌다고) 볼 수 있었다. 동시 upsert 테스트의 "tuple not found"로 발견. 이제 페이지 latch 안에서 판정한다(`HeapFile::visit_chain`).
      (b) `wal_receiver_timeout = 0`인 대기 사본이 멈춘 옛 운영 노드에 다시 붙으면 첫 응답을 끝없이 기다렸다. 첫 keepalive까지는 10초로 제한. 전체 테스트에서 `a_standby_leaves_a_frozen_writer_for_the_promoted_reader`가 1회 실패해 코드를 읽다 발견했다. 증상은 맞지만 그 실패의 로그에 대기 사본 쪽이 없어 같은 원인인지는 확정하지 못했다(반복 16회 재현 안 됨). 이제 실패하면 모든 노드의 로그를 출력한다.
      (c) VACUUM과 FK 검사가 테이블 잠금을 기다린 뒤 옛 파일 번호를 쓰던 것(TRUNCATE가 생겨 드러남).
-   남은 한계: FOR UPDATE는 PRIMARY KEY나 NOT NULL unique 인덱스가 있는 테이블 하나만(조인, FOR SHARE, UNION 뒤 없음). ON CONFLICT 대상의 WHERE, 표현식 없음. WITH 안의 DML 없음. TRUNCATE 권한 없음(소유자만). UPDATE/DELETE에 더해진 검사의 비용은 측정하지 않았다.
+   남은 한계: FOR UPDATE는 PRIMARY KEY나 NOT NULL unique 인덱스가 있는 테이블 하나만(조인, FOR SHARE, UNION 뒤 없음). ON CONFLICT 대상의 표현식 없음(WHERE는 37번에서 해소). WITH 안의 DML 없음. UPDATE/DELETE에 더해진 검사의 비용은 측정하지 않았다.
    전체 테스트 702개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) 윈도 함수(row_number, rank, lag/lead, sum over), (2) ALTER TABLE ADD/DROP COLUMN·CONSTRAINT, (3) 시퀀스와 SERIAL/IDENTITY, (4) 기본 설정에서 PG와 지연 분포 비교.
 
@@ -327,11 +327,11 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    검증: PG 18의 답을 고정한 비교 테스트(`window_tests.rs`, `alter_tests.rs`, `sequence_tests.rs`). 실제 서버에 ALTER TABLE과 `nextval`을 걸어 두고 `kill -9`와 복구를 42회 반복(2회 실행, 확인된 ALTER 문장 46개, 시퀀스 값 752개): 컬럼은 마지막 ALTER의 앞 또는 뒤 상태였고 행 수는 그대로였으며, 시퀀스 값은 되풀이되지 않았다. 제약은 따로 40회 반복(ADD/DROP CONSTRAINT 352개): 복구 뒤 통째로 있거나 없었고, 있으면 위반 행을 거절했다. 프로세스 종료만 본 것이고 전원 차단은 시험하지 않았다.
    동작이 바뀐 것: 중복 행 위의 CREATE UNIQUE INDEX는 이제 PG 문구(`could not create unique index`, 23505)로 실패한다.
    테스트 수정: `statement_timeout_and_pg_sleep`이 전체 테스트 중 1회 실패했다. timeout까지 여유가 40ms뿐이었고 단독 69회는 모두 통과했다. 부하 중 지연으로 추정하고(실패 순간의 지연은 재지 못함) 여유를 900ms로 넓혔다. `concurrent_user_changes`도 1회 실패했다. 둘째 스레드가 50ms 안에 시작한다고 가정한 테스트였다(80ms 늦추면 같은 값으로 실패, 대기를 확인하고 진행하면 365회 모두 통과). 같은 방식의 테스트 5곳이 이제 잠금 대기가 보일 때까지 기다린다.
-   남은 한계: 윈도 입력은 전부 메모리, 시작이 움직이는 프레임은 행마다 다시 계산. RANGE offset·GROUPS·EXCLUDE 없음. 기본값 있는 ADD COLUMN과 DROP COLUMN은 테이블을 다시 쓰고, 그보다 오래된 Snapshot Isolation 트랜잭션은 빈 테이블을 본다(DROP COLUMN은 PG와 다름). ALTER COLUMN TYPE, NOT VALID 없음(ALTER SEQUENCE, OWNED BY, smallserial은 36번에서 해소). 시퀀스 함수를 부르는 CTE는 한 번만 참조할 수 있다.
+   남은 한계: 윈도 입력은 전부 메모리, 시작이 움직이는 프레임은 행마다 다시 계산. RANGE offset·GROUPS·EXCLUDE 없음. 기본값 있는 ADD COLUMN과 DROP COLUMN은 테이블을 다시 쓰고, 그보다 오래된 Snapshot Isolation 트랜잭션은 빈 테이블을 본다(DROP COLUMN은 PG와 다름). NOT VALID 없음(ALTER SEQUENCE, OWNED BY, smallserial은 36번, ALTER COLUMN TYPE은 37번에서 해소). 시퀀스 함수를 부르는 CTE는 한 번만 참조할 수 있다.
    전체 테스트 728개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) pg_catalog/information_schema 일부와 `pg_get_serial_sequence`(도구·ORM 접속), (2) 기본 설정에서 PG와 지연 분포 비교, (3) RIGHT/FULL JOIN과 USING, (4) ALTER COLUMN TYPE.
 
-36. (완료, 2026-12-29) 빨리 끝나는 SQL 기능 10단위. 세부 규칙은 docs/notes.md "Joins, types and session details (resume point 36)"(DESIGN 반영 대기). 데이터 디렉터리 형식은 그대로다.
+36. (완료, 2026-12-29) 빨리 끝나는 SQL 기능 10단위. 세부 규칙은 DESIGN r44([조인과 IN 목록], [데이터 타입]). 데이터 디렉터리 형식은 그대로다.
    - 조인: `RIGHT`/`FULL JOIN`, `USING`, `NATURAL`, 괄호로 묶은 조인. FULL JOIN은 어떤 조건이든 된다(PG는 merge·hash가 안 되는 조건을 거절).
    - `IN (상수, ...)`이 인덱스를 쓴다(값마다 범위 하나, 인덱스마다 목록 하나). 정수 컬럼은 더 넓은 정수와 비교해도 인덱스를 쓴다.
    - 타입: `SMALLINT`/`SMALLSERIAL`, `DATE`(`date ± 정수`, `date - date`, `current_date`), `TIMESTAMPTZ`(UTC 고정, 입력의 `+09`·`Z` 등을 변환), `UUID`(`gen_random_uuid()`), `BYTEA`(hex·escape 입력, `encode`/`decode`, `||`, `substring`). 모두 인덱스 키, 바이너리 프로토콜, COPY 텍스트에서 쓸 수 있다.
@@ -339,9 +339,24 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    - `SET LOCAL`(savepoint 롤백 포함), `SHOW ALL`.
    검증: PG 18.3의 답을 고정한 비교 테스트(`join_tests.rs`, `type_tests.rs`, `sequence_tests.rs`); 뺀 문장은 PG와 다른 것뿐이다(아래 한계). 부하·크래시 반복은 따로 하지 않았다.
    원인 미확인: 전체 검사 중 `commits_wait_for_the_standby_as_the_replication_mode_asks`가 1회 실패했다(얼린 대기 사본을 기다려야 할 커밋이 sync_timeout보다 일찍 끝남, tests/standby.rs). `kill -STOP`이 스레드가 다 멈추기 전에 돌아오는 것은 측정했다(771회 중 765회, 최대 44ms). 그러나 같은 상황을 124회 반복해도 이른 커밋은 없어서 이것이 원인인지는 모른다. 테스트는 이제 다 멈춘 것을 확인하고 진행하며, 실패하면 두 서버의 로그를 출력한다.
-   남은 한계: `date`·`timestamp`의 infinity, `today` 같은 입력, 시간대 이름(UTC·GMT 제외), `12:00 PM`·`1200` 같은 시각 표기, `AT TIME ZONE`, interval 없음. `now()`는 여전히 `timestamp`(r34)라 `date_trunc(text, date)`는 timestamptz, `now()`는 timestamp로 나온다. `uuid`의 min/max 없음(PG 18도 없음). bytea와 정수의 변환, bytea의 LIKE·string_agg·reverse 없음. 배열 없음. `ALTER SEQUENCE`의 RENAME·OWNER TO·SET 없음.
+   남은 한계: `date`·`timestamp`의 infinity, `today` 같은 입력, 시간대 이름(UTC·GMT 제외), `12:00 PM`·`1200` 같은 시각 표기, `AT TIME ZONE`, interval 없음. `uuid`의 min/max 없음(PG 18도 없음). bytea와 정수의 변환, bytea의 LIKE·string_agg·reverse 없음. 배열 없음. `ALTER SEQUENCE`의 RENAME·OWNER TO·SET 없음.
    전체 테스트 744개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
-   다음 추천(묶음 2, 승인 대기): CHAR(n), ALTER COLUMN TYPE, CREATE/DROP VIEW, 인덱스 DESC, 부분 인덱스, VALID UNTIL·접속 수 제한, TRUNCATE 권한, pg_stat_replication에서 reader 구분, GitHub Actions CI.
+   다음 추천(묶음 2, 37번에서 완료): CHAR(n), ALTER COLUMN TYPE, CREATE/DROP VIEW, 인덱스 DESC, 부분 인덱스, VALID UNTIL·접속 수 제한, TRUNCATE 권한, pg_stat_replication에서 reader 구분, GitHub Actions CI.
+
+37. (완료, 2026-12-29) SQL·운영 기능 10단위. 설계는 DESIGN r44. **데이터 디렉터리 형식 5: initdb를 다시 해야 한다.**
+   - 단위 1 `CHAR(n)`. 단위 2 `ALTER COLUMN TYPE`(`USING` 포함). 단위 3 뷰(`CREATE [OR REPLACE] VIEW`, `DROP VIEW [CASCADE]`, `tm_views`)와 `DROP TABLE ... CASCADE`.
+   - 단위 4 인덱스 `DESC`·`NULLS FIRST/LAST`. 단위 5 부분 인덱스와 `ON CONFLICT (...) WHERE ...`.
+   - 단위 6 `VALID UNTIL`, `CONNECTION LIMIT`. 단위 7 `TRUNCATE` 권한. 단위 8 `pg_stat_replication.role`(standby, reader). 단위 9 GitHub Actions CI. 단위 10 `now()`류가 `timestamptz`(`LOCALTIMESTAMP`만 `timestamp`).
+   함께 고친 것: `smallint` 컬럼과 `int`·`bigint` 컬럼 사이의 외래 키가 거절되던 것(36번에서 smallint를 넣을 때 빠뜨림).
+   검증: PG 18.3의 답을 고정한 비교 테스트(`type_tests.rs`, `alter_tests.rs`, `view_tests.rs`, `index_tests.rs`). DESC는 정렬 조합 16가지에서 조건 13개의 결과가 순차 스캔과 같은지 본다. 부하·크래시 반복과 성능 측정은 하지 않았다.
+   남은 한계:
+   - 플래너가 인덱스 순서로 정렬을 대신하지 않는다. `ORDER BY ... LIMIT`은 여전히 전부 읽고 정렬하므로 `DESC` 인덱스의 이득은 아직 작다.
+   - 부분 인덱스는 질의에 조건이 그대로 있을 때만 쓴다(함의는 모른다). 표현식 인덱스 없음.
+   - 뷰는 읽기 전용이고, 뷰가 쓰는 테이블·컬럼의 이름은 바꿀 수 없다. 뷰의 소유자 변경 없음.
+   - `ALTER COLUMN TYPE`의 PG와 다른 점은 DESIGN [ALTER TABLE]. `to_char` 없음.
+   - 접속 한도는 노드마다 따로 센다.
+   전체 테스트 762개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
+   다음 추천: (1) 인덱스 순서로 `ORDER BY`·`LIMIT` 처리, (2) pg_catalog/information_schema 일부(도구·ORM 접속), (3) 기본 설정에서 PG와 지연 분포(p99) 비교, (4) 4 vCPU 8 클라이언트 점 조회 격차의 원인.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

@@ -4,6 +4,12 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r44 (2026-12-29)
+  - [추가] [뷰], [조인과 IN 목록], [CI] (재개 지점 36·37번). [데이터 타입]에 SMALLINT, DATE, TIMESTAMPTZ, UUID, BYTEA, CHAR(n). [B+Tree]에 DESC와 NULLS FIRST, 부분 인덱스. [ALTER TABLE]에 ALTER COLUMN TYPE. [인증과 접속]에 VALID UNTIL과 CONNECTION LIMIT. [테이블 권한]에 TRUNCATE. [시퀀스와 IDENTITY]에 ALTER SEQUENCE와 OWNED BY. (사용자 승인)
+  - [수정] now()류의 타입(r34의 timestamp)을 timestamptz로 바꿈: 클라이언트가 보는 결과 타입이 바뀐다. LOCALTIMESTAMP만 timestamp. (사용자 승인)
+  - [수정] [세션 설정]의 "SET LOCAL은 0A000"(r15), [reader 노드]의 "reader를 구분하는 열 없음"(r27), [전환과 timeline]의 "100ms마다"와 "pid 파일이 없어"(r22), [Rewind]의 "--archive로 읽기는 이후"(r38)를 대체.
+  - [추가] [서버 실행]에 데이터 디렉터리 잠금(재개 지점 27번), [버퍼 풀]에 대량 flush의 병렬 쓰기(28번). (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동)
+  - [수정] control 파일 버전 5: 이전 데이터 디렉터리는 기동을 거부한다 (initdb 다시).
 - r43 (2026-12-29)
   - [추가] [윈도 함수], [ALTER TABLE], [시퀀스와 IDENTITY] (재개 지점 35번). (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동. 아래 항목도 같음)
   - [추가] [행 잠금과 ON CONFLICT] (재개 지점 34번): SELECT ... FOR UPDATE, INSERT ... ON CONFLICT, TRUNCATE. [서브쿼리와 CTE]의 "INTERSECT/EXCEPT는 0A000"을 해시 방식으로 대체. [Savepoint]에 판정을 페이지 latch 안에서 한다는 규칙 추가. [WAL 스트리밍 복제]에 첫 keepalive까지의 10초 제한 추가.
@@ -283,6 +289,10 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 승격 명령이 위조되면 split-brain으로 이어지므로 IP 목록만으로는 부족하다. mTLS는 TLS 의존성과 인증서 관리가 학습 범위에 비해 무겁다. 인증 단계를 연결 수립 직후의 독립된 단계로 두어 이후 TLS를 얹을 수 있게 한다.
   한계: 전송 내용은 암호화되지 않는다 (신뢰할 수 있는 네트워크 전제). 비밀값 배포·교체는 운영자가 한다. 구현은 첫 노드 간 채널이 생기는 15단계.
 
+- 만료와 접속 한도(r44): CREATE/ALTER ROLE의 VALID UNTIL '시각'('infinity'는 만료 없음)과 CONNECTION LIMIT n(-1은 한도 없음)을 sys_user(valuntil, useconnlimit)에 둔다. superuser만 바꿀 수 있다.
+  만료된 비밀번호는 틀린 비밀번호와 똑같이 실패하고(28P01) 이유는 서버 로그에만 남는다. PG처럼 비밀번호의 만료이므로 trust 접속과 이미 열린 세션에는 영향이 없다.
+  접속 한도는 인증 뒤 그 역할의 열린 세션(자신 포함)을 세어 넘으면 53300으로 거절한다. superuser는 세지 않는다(PG와 같음). 노드마다 따로 센다. 동시에 들어온 접속은 한도에 자리가 있어도 둘 다 거절될 수 있다.
+
 [TLS] (r36, 36단계; r15의 "SSLRequest에 'N'"을 ssl = on일 때 대체. PG의 OpenSSL 연동과 비교)
 - 라이브러리: rustls 0.23 + aws-lc-rs provider. OpenSSL을 링크하지 않는다. TLS 1.2와 1.3, rustls 기본 암호군(AEAD만, CBC·RSA 키 교환 없음). PEM은 rustls-pki-types로 읽는다.
   근거: rustls의 기본 provider이고 cmake 없이 호스트 gcc로 glibc·musl 모두 빌드된다. ring은 0.23.48부터 deprecated(양자 내성 하이브리드 X25519MLKEM768 없음), aws-lc-rs는 이를 먼저 제안한다. 클린 빌드가 약 1분 늘어난다. PG는 OpenSSL에 ssl_ciphers가 허용하는 것을 쓴다.
@@ -305,6 +315,10 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 세션 스레드는 동기 read에 묶여 있어 소켓을 닫는 것이 유일한 깨우기 방법이다. 커밋은 동기라 체크포인트 없이 끝나도 정합성은 같고, 체크포인트는 다음 기동의 redo를 줄인다.
 - statement_timeout(기본 0 = 없음, r34)도 tidemark.conf로 설정한다. TLS 설정(ssl, ssl_cert_file, ssl_key_file, ssl_min_protocol_version)은 r36 [TLS].
 - 로그(r15): stderr에 `시각 수준 [pid] 메시지` 한 줄씩 (접속·종료·FATAL·기동·종료 단계·autovacuum 오류). 자체 구현, 의존성 없음.
+- 데이터 디렉터리 잠금(r44): `<dir>/tidemark.pid`를 프로세스가 사는 동안 배타 `flock`으로 잡는다. 판정은 잠금이 하고 내용(pid, 역할, 포트, 시작 시각)은 메시지에만 쓴다. 파일은 지우지 않는다(지우면 두 번째 서버가 같은 이름의 새 파일을 잠글 수 있다). `tidemark server`는 다른 것을 읽기 전에 잡고, 두 번째 서버는 잡고 있는 pid를 알리고 멈춘다.
+  restore, rewind, make-standby는 잠긴 대상을 거절하고 바꾸는 동안 잠금을 잡는다. rewind는 실행 중인 소스 디렉터리도 거절한다.
+  reader는 공유 디렉터리를 잠그지 않는다: 공유 스토리지에서 flock은 노드 사이에 통하지 않고 epoch와 lease가 판정한다. 승격한 reader는 잡을 수 있으면 잡고 아니면 경고한다.
+  비교: PG의 postmaster.pid는 pid가 살아 있는지로 판정해 재사용된 pid에 속을 수 있다. flock은 프로세스가 죽으면 커널이 푼다. Oracle의 `lk<SID>`와 같은 방식이다.
 
 [패키징] (r34, 28단계; 29단계에서 기본 변경)
 - `make`(= `make native`)는 호스트 glibc로 빌드한다. `make static`은 x86_64-unknown-linux-musl 완전 정적 바이너리(static-pie, 공유 라이브러리 없음, 어느 x86_64 Linux에서나 실행)를 만든다. 빌드의 C는 psm 어셈블리(sqlparser 스택 가드)뿐이라 호스트 gcc로 어셈블하고(`CC_x86_64_unknown_linux_musl=gcc`) `rustup target add`만 있으면 된다. 정적 glibc는 glibc-static이 필요하고 정적 NSS 경고가 있어 제외.
@@ -351,12 +365,15 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 
 [세션 설정] (r15)
 - SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(r34: 문장마다의 제한 시간, tidemark.conf에서도 설정), idle_in_transaction_session_timeout(r41, 같음), transaction_isolation(SHOW).
-  알 수 없는 이름은 42704. SET은 트랜잭션과 무관하게 즉시 적용된다 (PG는 롤백되면 되돌림). SET LOCAL은 0A000.
+  알 수 없는 이름은 42704. SET은 트랜잭션과 무관하게 즉시 적용된다 (PG는 롤백되면 되돌림). SET LOCAL(r44)은 트랜잭션과 함께 끝나고, ROLLBACK TO는 savepoint 뒤의 것을 되돌린다. 바뀐 application_name과 DateStyle은 ReadyForQuery 전에 알린다. SHOW ALL도 있다.
 - version()은 'PostgreSQL 18.0 (tidemark 0.1.0)', current_database(), current_user를 지원한다.
 - pg_stat_activity(pid, datname, usename, application_name, client_addr, backend_start, xact_start, state, query)와 pg_locks(locktype, relation, transactionid, mode, granted, pid)는 pg_stat_user_tables처럼 조회 시 계산하는 가상 relation이다.
 
 [데이터 타입]
-- INT4, INT8, BOOL, TEXT, VARCHAR(n), FLOAT8, TIMESTAMP(타임존 없음).
+- INT2, INT4, INT8, BOOL, TEXT, VARCHAR(n), CHAR(n), FLOAT8, NUMERIC, TIMESTAMP, TIMESTAMPTZ, DATE, UUID, BYTEA (INT2, CHAR(n), TIMESTAMPTZ, DATE, UUID, BYTEA는 r44). OID, 텍스트·바이너리 형식은 PG와 같다.
+- CHAR(n)(r44)은 PG처럼 n자까지 공백을 채워 저장한다. 비교, 그룹, 해시, 인덱스 키는 뒤 공백을 무시하고 LIKE는 센다. text로 바꾸면 뒤 공백이 없어진다. `char`는 char(1), `bpchar`는 길이 제한 없음.
+- DATE는 2000-01-01부터의 일수, TIMESTAMPTZ는 TIMESTAMP와 같은 마이크로초다(r44). TimeZone은 UTC로 고정이라 TIMESTAMPTZ는 `+00`으로 출력하고, 둘 사이의 변환은 숫자를 그대로 둔다. 암묵 변환은 date → timestamp → timestamptz, 반대는 대입 변환이다(PG와 같음). infinity와 interval은 없다.
+- gen_random_uuid()(r44)는 /dev/urandom의 버전 4이고 nextval처럼 휘발성이다: 이것을 부르는 CTE는 한 번만 참조할 수 있다.
 - TIMESTAMP는 2000-01-01 00:00:00 기준 마이크로초를 int64로 저장한다 (PG와 동일).
 - NULL은 PG처럼 튜플 헤더의 null bitmap으로 처리한다.
 - 가변 길이 타입은 공통 varlena 형식(1바이트 또는 4바이트 길이 헤더, 외부 저장 포인터용 플래그 예약)으로 일반화한다.
@@ -369,7 +386,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - 구현은 base-10000 학교식 곱셈과 긴 나눗셈(몫 digit마다 이진 탐색)이다. PG와 같은 O(n²)이지만 상수배 느리다. 수만 자리끼리의 나눗셈은 느릴 수 있다.
   - 입력은 PG 문법(PG 16+의 `_` 구분자 포함)이고 `0x`/`0o`/`0b` 접두사는 받지 않는다. float8 → numeric은 PG의 float8_numeric처럼 유효 15자리로 출력한 뒤 읽고, numeric → float8은 텍스트를 다시 읽는다.
   - NUMERIC(p, s)는 p 1..1000, s -1000..1000(PG 15+)이고 atttypmod에 PG 인코딩 `((p << 16) | (s & 0x7ff)) + 4`로 저장한다.
-- 타입 OID는 PG 값으로 고정한다 (bool=16, int8=20, int4=23, text=25, float8=701, varchar=1043, timestamp=1114, numeric=1700).
+- 타입 OID는 PG 값으로 고정한다 (bool=16, int8=20, int4=23, text=25, float8=701, varchar=1043, timestamp=1114, numeric=1700, bytea=17, int2=21, bpchar=1042, date=1082, timestamptz=1184, uuid=2950).
   근거: RowDescription에 실려 드라이버가 해석하므로 PG와 같아야 한다.
 
 [인코딩과 정렬]
@@ -419,6 +436,12 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 엔트리 키 끝에 heap TID를 붙여 모든 엔트리를 고유하게 한다 (PG 12+ heapkeyspace, Oracle non-unique 인덱스와 동일).
   근거: vacuum이 지울 엔트리를 정확히 찾을 수 있고, 같은 키가 여러 페이지에 걸치는 경우를 따로 다루지 않아도 된다.
 - NULL도 색인하며 NULLS LAST로 정렬한다 (PG와 동일).
+- 컬럼별 순서(r44): `CREATE INDEX ... (a DESC, b NULLS FIRST)`. DESC는 값의 바이트를 모두 반전한다(어떤 값의 인코딩도 다른 값의 앞부분이 아니므로 순서가 정확히 뒤집힌다). NULL 표시는 NULLS LAST가 0x02, NULLS FIRST가 0x00이고, PG처럼 DESC의 기본은 NULLS FIRST다. sys_index.indoption에 PG와 같은 비트(1 = DESC, 2 = NULLS FIRST)로 둔다. B+Tree 자체는 바뀌지 않는다.
+  한계: 플래너는 아직 인덱스 순서로 정렬을 대신하지 않으므로 DESC는 조건 검색에만 쓰인다.
+- UUID 키는 16바이트 그대로, BYTEA는 0x00을 `0x00 0xFF`로, 끝을 `0x00 0x01`로 쓴다. CHAR는 뒤 공백을 뺀 TEXT다 (r44).
+- 부분 인덱스(r44): `CREATE [UNIQUE] INDEX ... WHERE 조건`. 조건은 CHECK처럼 SQL 텍스트로 sys_index.indpred에 두고, 테이블마다 처음 쓸 때 바인딩해 카탈로그 캐시와 함께 공유한다. 행만 보는 식이어야 한다(현재 시각, 사용자, 서브쿼리는 거절, PG와 같음).
+  질의의 AND 조건 안에 인덱스 조건의 AND 항이 모두 그대로 있을 때만 쓴다. 키 컬럼 조건이 없어도 쓴다. PG는 `a > 5`가 `a > 3`을 함의하는 것도 알지만 여기는 모른다.
+  갱신으로 행이 인덱스에 들어가거나 나가면 HOT이 아니다. HOT 체인의 버전은 조건도 맞아야 그 키의 중복으로 본다. 외래 키와 행 잠금에는 쓰지 않는다. ON CONFLICT는 `(컬럼) WHERE 조건`으로 가리킨다.
 - split 지점은 기본 50:50, 가장 오른쪽 leaf는 90:10.
   근거: OLTP에서 흔한 순차 PK 삽입 시 페이지를 꽉 채운다 (PG fillfactor 90, Oracle 90/10 split과 같은 발상).
 
@@ -428,6 +451,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - PageGuard 패턴으로 pin/unpin을 RAII로 관리.
 - 페이지 flush 경로에 "flush 허용 여부 판단" 훅을 둔다 (ha 모드의 flush 제약에 사용).
 - flush 시 파일 접근 trait에 현재 fencing 토큰을 전달한다.
+- 대량 flush(체크포인트, 복구 끝, relation flush)에서 dirty page가 256개 이상이면 정렬한 목록을 넷으로 나눠 스레드 네 개로 쓴다(r44). 연속한 블록의 묶음은 나누지 않고, 실패한 묶음은 dirty로 남기며, 모두 끝난 뒤 첫 오류를 돌려준다.
+  근거: O_DIRECT 쓰기는 스레드마다 한 번에 하나씩 나간다(개발 VM에서 흩어진 페이지 쓰기가 2.3배 빨라짐). PG는 OS 캐시와 writeback, PG 18은 io_workers가 이 일을 한다.
 - 백그라운드 writer 스레드가 dirty page를 미리 내려 세션 스레드의 eviction 쓰기를 줄인다.
 
 [체크포인트]
@@ -464,7 +489,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 테이블 lock 모드는 PG의 8가지(AccessShare ~ AccessExclusive)와 같은 충돌표를 쓴다.
 - 행 갱신 충돌 시 xmax 트랜잭션의 종료를 lock manager로 기다린 뒤 재시도한다 (PG의 튜플 lock 단계는 두지 않는다). 대기 순서의 공정성은 보장하지 않는다.
 - SAVEPOINT는 하위 트랜잭션 xid 없이 보상 undo로 구현한다 (r37, 아래 [Savepoint]).
-- now(), transaction_timestamp(), CURRENT_TIMESTAMP, LOCALTIMESTAMP(r34, 29단계)는 모두 트랜잭션 시작 시각이고 타입은 timestamp다 (timestamptz 없음, TimeZone은 UTC). statement_timestamp()/clock_timestamp()는 없다.
+- now(), transaction_timestamp(), CURRENT_TIMESTAMP(r34, 29단계)는 모두 트랜잭션 시작 시각이고 타입은 PG처럼 timestamptz다 (r44; 그 전에는 timestamp). LOCALTIMESTAMP는 timestamp다. timestamp 컬럼을 now()와 비교해도 그 컬럼의 인덱스를 쓴다(TimeZone이 UTC 고정이라 두 타입의 키가 같다). statement_timestamp()/clock_timestamp()는 없다.
 
 [Savepoint] (r37, 37단계; PG의 subtransaction(subxid + pg_subtrans), Oracle·InnoDB의 undo 기반 savepoint와 비교)
 - 하위 트랜잭션 xid를 두지 않는다. 트랜잭션은 xid 하나이고, savepoint는 "undo 목록의 위치"다 (Oracle·InnoDB 방식). 스냅샷, CLOG, 커밋 레코드, reader의 KnownXids, 가시성 규칙은 바뀌지 않는다.
@@ -485,26 +510,38 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - RELEASE [SAVEPOINT] x, ROLLBACK TO [SAVEPOINT] x: 블록 밖이면 25P01 ("RELEASE SAVEPOINT can only be used in transaction blocks", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"), 없는 이름은 3B001 savepoint "x" does not exist. ROLLBACK TO는 savepoint를 남기고 실패 상태를 해제한다. FailedInBlock에서 RELEASE는 25P02.
 
 [테이블 권한] (r42; PG의 ACL, Oracle의 객체 권한과 비교)
-- 저장: `sys_class.relowner`(역할 oid; 인덱스는 0이고 테이블 소유자를 따른다)와 시스템 테이블 `sys_privilege`(rel 9100: relid, grantee, privileges; (relid, grantee) unique 인덱스 9101). 테이블과 받은 역할마다 한 행이고 grantee 0은 PUBLIC, privileges는 PG의 ACL 글자(r a w d x).
+- 저장: `sys_class.relowner`(역할 oid; 인덱스는 0이고 테이블 소유자를 따른다)와 시스템 테이블 `sys_privilege`(rel 9100: relid, grantee, privileges; (relid, grantee) unique 인덱스 9101). 테이블과 받은 역할마다 한 행이고 grantee 0은 PUBLIC, privileges는 PG의 ACL 글자(r a w d D x).
   근거: 배열 타입이 없고, 역할별 검색(DROP ROLE)이 쉽다. Oracle OBJAUTH$와 비슷하다. PG는 pg_class.relacl 배열에 넣어 조회가 한 번 적다.
 - 규칙: superuser는 모든 것을, 소유자는 자기 테이블의 모든 것을 할 수 있고 행으로 저장하지 않는다(소유자에게서 REVOKE하면 WARNING만). 나머지는 자기 또는 PUBLIC이 받은 권한이 있어야 한다. 역할이 삭제된 세션에는 PUBLIC의 권한만 남는다.
-- `GRANT|REVOKE {SELECT|INSERT|UPDATE|DELETE|REFERENCES [, ...] | ALL [PRIVILEGES]} ON {[TABLE] t [, ...] | ALL TABLES IN SCHEMA public} TO|FROM {역할 | PUBLIC | CURRENT_USER} [, ...]`: 소유자와 superuser만. 컬럼 권한, WITH GRANT OPTION, 역할 멤버십, TRUNCATE·TRIGGER 권한은 0A000. 역할 이름 public은 예약(42939). 시스템 테이블에는 GRANT할 수 없다.
+- `GRANT|REVOKE {SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES [, ...] | ALL [PRIVILEGES]} ON {[TABLE] t [, ...] | ALL TABLES IN SCHEMA public} TO|FROM {역할 | PUBLIC | CURRENT_USER} [, ...]`: 소유자와 superuser만. 컬럼 권한, WITH GRANT OPTION, 역할 멤버십, TRIGGER 권한은 0A000. 뷰에는 테이블처럼 준다(r44). 역할 이름 public은 예약(42939). 시스템 테이블에는 GRANT할 수 없다.
 - `ALTER TABLE [IF EXISTS] t OWNER TO 역할`: 다른 역할에 넘기는 것은 superuser만(PG는 새 역할의 멤버). 새 소유자가 받아 둔 권한 행은 지운다.
 - 검사는 바인딩할 때 테이블 lock을 잡은 뒤 한다(42501 `permission denied for table t`). GRANT/REVOKE와 역할 변경은 카탈로그 세대를 올리므로 캐시된 prepared 계획도 다시 바인딩되며 검사된다: 실행마다 드는 비용이 없다. PG는 실행기 시작 때마다 검사한다.
   - SELECT와 COPY TO는 읽는 모든 테이블(서브쿼리, CTE 포함)에 SELECT, INSERT와 COPY FROM은 INSERT, UPDATE/DELETE는 그 권한에 더해 대상 테이블의 컬럼을 읽으면(WHERE, SET의 오른쪽) SELECT가 필요하다(PG와 같음). EXPLAIN도 같다. FK 생성은 부모 테이블의 REFERENCES가 필요하고, FK 검사 자체는 사용자 권한을 보지 않는다.
-  - DROP TABLE, TRUNCATE, ALTER TABLE, CREATE/DROP INDEX, DROP SEQUENCE는 소유자만(42501 `must be owner of table t`): lock 전에 한 번, lock을 잡은 뒤 다시 검사한다. VACUUM은 남의 테이블을 WARNING과 함께 건너뛴다(PG와 같음).
+  - TRUNCATE는 TRUNCATE 권한이 필요하다(r44; CASCADE로 딸려 오는 테이블도 각각). RESTART IDENTITY는 시퀀스의 소유자여야 한다(PG와 같음).
+  - DROP TABLE, ALTER TABLE, CREATE/DROP INDEX, DROP SEQUENCE는 소유자만(42501 `must be owner of table t`): lock 전에 한 번, lock을 잡은 뒤 다시 검사한다. VACUUM은 남의 테이블을 WARNING과 함께 건너뛴다(PG와 같음).
   - 시스템 테이블(sys_user 제외)과 뷰, SHOW TABLES/DESCRIBE는 누구나 읽는다. CREATE TABLE은 모든 사용자가 할 수 있다(스키마가 없다; PG 15+는 public 스키마 CREATE를 기본으로 막음).
 - DROP ROLE은 소유한 테이블이나 받은 권한이 있으면 2BP01로 거절하고 대상을 메시지에 적는다(다섯 개까지). 먼저 OWNER TO와 `REVOKE ALL ON ALL TABLES IN SCHEMA public`을 한다(DROP OWNED, REASSIGN OWNED 없음).
 - 역할 lock(LockTag::Role, pg_locks의 locktype과 대기 이벤트 `role`): 테이블 생성과 소유자 변경은 AccessShare, GRANT/REVOKE는 ShareRowExclusive(같은 행을 동시에 고치지 않음), DROP ROLE은 AccessExclusive. 기다린 뒤에는 최신 스냅샷으로 다시 확인해 없는 역할을 가리키는 행이 남지 않는다.
 
 [카탈로그 조회 뷰] (r34, 26단계)
-- 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes, owner(r42)), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password), tm_privileges(table_name, grantee, privilege; r42), tm_sequences(r43 [시퀀스와 IDENTITY]).
+- 자체 접두사 tm_의 뷰(pg_stat_*처럼 조회 시 계산): tm_tables(table_oid, table_name, system, column_count, size_bytes, owner(r42)), tm_columns(table_name, position, column_name, data_type, not_null, default_value), tm_indexes(index_oid, index_name, table_name, columns, is_unique, is_primary, size_bytes, predicate(r44); columns에 DESC·NULLS 표시), tm_views(r44: view_oid, view_name, owner, definition), tm_constraints(constraint_name, table_name, constraint_type, columns, definition), tm_users(user_oid, user_name, superuser, can_login, has_password, connection_limit, valid_until(r44)), tm_privileges(table_name, grantee, privilege; r42), tm_sequences(r43 [시퀀스와 IDENTITY]).
   sys_*는 저장 구조, tm_*는 사용자 인터페이스다 (Oracle의 obj$/col$ 대 DBA_/USER_ 뷰, PG의 pg_class + information_schema, MySQL의 information_schema). sys_tables 같은 이름은 sys_constraint/sys_index와 한 글자 차이라 피했다.
 - tm_users는 모두 읽을 수 있고 verifier가 없다 (sys_user는 superuser만; PG의 pg_roles 대 pg_authid).
 - 뷰는 문장의 MVCC 스냅샷으로 읽어 자기 트랜잭션의 미커밋 DDL이 보인다 (PG와 같음). size_bytes는 파일의 블록 수 × 8192 (읽지 못하면 NULL; 빈 공간은 계산하지 않음).
 - 뷰 이름은 예약어다: 같은 이름의 CREATE TABLE/INDEX는 42P07.
 - SHOW TABLES(사용자 테이블, 컬럼 table_name, 정렬), DESCRIBE/DESC t, SHOW COLUMNS FROM|IN t(column_name, data_type, not_null, default_value; 시스템 뷰도 됨). 바인더에서 tm_* 뷰와 같은 행의 상수 질의로 바인딩한다 (extended Describe와 reader 노드에서도 동작). 테이블에 AccessShare lock, 없으면 42P01, 태그 `SELECT n`. LIKE/LIMIT/FULL/FROM 형식과 EXPLAIN t는 0A000. 모델은 MySQL (PG는 psql의 \dt/\d, Oracle은 SQL*Plus DESCRIBE).
 - 스키마 한정 이름(information_schema.*, pg_catalog.*)은 없다: psql `\d`는 여전히 동작하지 않는다. GUI 도구 호환이 필요해지면 다시 본다 (r32).
+
+[뷰] (r44, 재개 지점 37번; PG의 pg_rewrite·pg_depend, Oracle의 VIEW$와 비교)
+- `CREATE [OR REPLACE] VIEW v [(컬럼)] AS 질의`, `DROP VIEW [IF EXISTS] v [, ...] [CASCADE]`. relkind v인 sys_class 행(파일 없음), 컬럼은 sys_attribute, 질의와 그것이 이름을 부르는 relation의 oid 목록은 시스템 테이블 `sys_view`(rel 2618: viewrelid, viewquery, viewuses).
+- 질의는 SQL 텍스트로 두고 쓰는 곳마다 다시 바인딩해 FROM의 서브쿼리처럼 펼친다. 그래서 바깥 조건이 뷰 안의 스캔까지 내려간다. 만들 때 `*`를 그때의 컬럼으로 풀어 적으므로 나중에 더한 컬럼은 뷰에 나타나지 않는다(PG와 같음).
+  근거: CHECK·DEFAULT와 같은 방식이라 식 직렬화 형식이 필요 없다(Oracle도 텍스트를 둔다). PG는 이름이 풀린 질의 트리를 저장해 이름 변경에도 견딘다.
+- 뷰 안의 테이블은 뷰 소유자의 권한으로 읽고, 뷰 자체에는 읽는 사용자의 SELECT가 필요하다(PG와 같음). 바깥의 CTE 이름은 뷰 안에서 보이지 않는다.
+- 읽기 전용이다: INSERT, UPDATE, DELETE, COPY FROM은 거절한다(PG는 단순한 뷰를 자동으로 갱신 가능하게 한다).
+- OR REPLACE는 PG처럼 있던 컬럼의 이름, 순서, 타입을 그대로 두고 뒤에 더하는 것만 허용한다. 자기 자신을 읽게 되는 정의는 만들 때 거절한다(PG는 읽을 때).
+- 뷰가 쓰는 테이블, 뷰, 시퀀스는 CASCADE 없이 지울 수 없다. DROP TABLE ... CASCADE는 다른 테이블의 외래 키도 지운다. ALTER TABLE 뒤에는 그 테이블을 쓰는 뷰를 다시 바인딩해 보고, 실패하거나 컬럼 타입이 달라지면 거절한다(DROP COLUMN ... CASCADE는 그 뷰를 지운다).
+  PG와 다른 점: 뷰가 쓰는 테이블이나 컬럼의 이름은 바꿀 수 없다. 대신 뷰의 결과 타입이 그대로면 조건에만 쓰인 컬럼의 타입은 바꿀 수 있다.
+- 범위 밖: materialized view, TEMPORARY, WITH CHECK OPTION, security_invoker, ALTER VIEW, 뷰의 OWNER TO. 정의는 뷰 tm_views로 본다.
 
 [문장 취소와 statement_timeout] (r34, 27단계; PG의 SIGINT/SIGALRM + CHECK_FOR_INTERRUPTS와 비교)
 - 세션마다 `Interrupt`(취소 플래그 + 문장 마감 시각)를 둔다. 오래 걸리는 코드가 안전 지점에서 폴링하고 57014("canceling statement due to user request" / "... due to statement timeout")로 실패하며, 오류는 다른 오류처럼 문장을 중단한다(블록은 실패 상태, 묵시적 트랜잭션은 롤백). 시그널과 타이머 스레드 없이 다른 스레드가 플래그를 세우고, 마감은 폴링 때 시계와 비교한다.
@@ -551,6 +588,11 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 문장은 참조하는 테이블을 카탈로그에서 찾은 뒤 lock을 잡고(SELECT는 AccessShare, DML은 RowExclusive), lock 후 다시 조회해 바뀌었으면 바인딩을 다시 한다.
 - RC의 UPDATE/DELETE는 대상 테이블 하나에 대해 EvalPlanQual을 한다: 최신 버전을 가져와 WHERE를 재평가하고, 통과하면 새 값을 다시 계산해 갱신한다.
 
+[조인과 IN 목록] (r44, 재개 지점 36번)
+- INNER, LEFT, RIGHT, FULL JOIN과 USING, NATURAL, 괄호로 묶은 조인. RIGHT와 FULL은 LEFT와 같은 두 노드(hash join, nested loop)가 짝을 찾은 오른쪽 행을 기억해 실행한다. FULL JOIN은 어떤 조건이든 된다(PG는 merge·hash가 안 되는 조건을 0A000으로 거절).
+- USING으로 합친 컬럼의 값은 왼쪽, RIGHT JOIN에서는 오른쪽, FULL JOIN에서는 둘의 COALESCE다.
+- `컬럼 IN (상수, ...)`은 값마다 인덱스 범위 하나를 쓴다. 한 스캔에는 목록 하나만 써서 범위가 곱해지지 않게 한다(PG 17+는 여럿을 쓴다). 정수 컬럼은 더 넓은 정수와 비교해도 인덱스를 쓴다.
+
 [EXPLAIN] (r35, 33단계)
 - `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`는 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(태그 EXPLAIN). 바인딩은 실행할 때와 같은 lock을 잡고 DML은 실행하지 않는다. prepared 문장(실행마다의 파라미터 값)과 reader 노드에서도 동작한다.
 - 형식은 PG 텍스트 형식(노드, 들여 쓴 세부, `->` 입력)이고 비용·행 추정은 없다: 통계 없는 규칙 기반 플래너라 계획은 규칙으로 정해진다(EXPLAIN은 왜 이겼는지가 아니라 어떤 규칙이 적용됐는지를 보인다). PG·Oracle은 추정 비용과 행을 보인다.
@@ -592,7 +634,9 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - ADD CONSTRAINT(CHECK, UNIQUE, PRIMARY KEY, FOREIGN KEY)는 테이블 lock 아래 기존 행을 검사하고, FK도 행마다 키 잠금을 잡지 않는다. NOT VALID는 없다.
 - 다시 쓰기는 TRUNCATE처럼 새 파일을 준다: 그보다 오래된 Snapshot Isolation 트랜잭션은 빈 테이블을 본다. PG의 다시 쓰는 ADD COLUMN도 같지만 PG의 DROP COLUMN은 그렇지 않다.
 - 카탈로그를 바꾼 트랜잭션은 자기 스냅샷으로 카탈로그를 읽으므로(r34), Snapshot Isolation에서 그 스냅샷이 테이블의 최신 커밋된 정의보다 오래되면 40001로 실패한다.
-- 범위 밖: ALTER COLUMN TYPE, RENAME CONSTRAINT, SET/DROP IDENTITY.
+- ALTER COLUMN TYPE [USING 식](r44): 값의 저장 형태와 인덱스 순서가 그대로면(예: varchar 늘리기, varchar → text) 카탈로그만 바꾸고, 아니면 테이블과 인덱스를 새 파일에 다시 쓴다. DEFAULT, IDENTITY 시퀀스의 타입, CHECK, 외래 키, 부분 인덱스의 조건을 새 타입으로 다시 확인한다.
+  PG와 다른 점: 여러 동작을 쓴 순서대로 하므로 뒤의 USING은 앞 동작의 결과를 본다(PG는 원래 행). CHECK는 텍스트로 다시 바인딩하므로 새 타입의 연산을 쓴다(PG는 옛 타입으로의 형 변환을 남긴다).
+- 범위 밖: RENAME CONSTRAINT, SET/DROP IDENTITY.
 
 [시퀀스와 IDENTITY] (r43, 재개 지점 35번; PG의 시퀀스 relation, Oracle의 SEQ$ + SGA 캐시와 비교)
 - 시퀀스는 relation 하나(relkind S, 페이지 하나)이고 nextval·setval은 트랜잭션 밖에서 제자리에서 바꾼다: 롤백해도 번호는 돌아오지 않고, 아무도 남의 커밋을 기다리지 않는다.
@@ -603,7 +647,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 휘발성 식은 정렬 뒤에 계산하고, 플래너가 밀어 넣거나 복사하지 않는다.
 - SERIAL/BIGSERIAL과 GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY는 컬럼이 소유하는 시퀀스를 만든다: 컬럼·테이블과 함께 지워지고 OWNER TO를 따라가며 TRUNCATE ... RESTART IDENTITY로 처음으로 돌아간다. IDENTITY는 sys_attribute.attidentity로 표시하고 시퀀스 권한이 필요 없다(SERIAL은 필요, PG와 같음).
 - 권한: GRANT ... ON SEQUENCE | ALL SEQUENCES IN SCHEMA public (USAGE, SELECT, UPDATE).
-- 범위 밖: ALTER SEQUENCE, OWNED BY, TEMPORARY, pg_get_serial_sequence, smallserial(smallint 타입 없음).
+- ALTER SEQUENCE(RESTART와 CREATE의 모든 옵션, OWNED BY), CREATE SEQUENCE ... OWNED BY, SMALLSERIAL(r44). ALTER SEQUENCE는 AccessExclusive를 잡고(PG는 ShareRowExclusive) OWNED BY만 바꾸는 것이 아니면 새 파일을 써서, 롤백하면 옛 상태로 돌아간다. sqlparser가 이 문장을 읽지 못해 `sql::sequence`가 직접 읽는다.
+- 범위 밖: TEMPORARY, pg_get_serial_sequence, ALTER SEQUENCE의 RENAME·OWNER TO·SET.
 
 [COPY] (r36, 35단계; PG copyfromparse.c·copyto.c와 비교)
 - 범위: `COPY t [(cols)] FROM STDIN`(text, CSV), `COPY t [(cols)] | (질의) TO STDOUT`, 서버 파일 `FROM|TO '/절대/경로'`(superuser만). binary 형식, PROGRAM, FORCE_QUOTE/FORCE_NULL/FORCE_NOT_NULL, HEADER MATCH, ON_ERROR, WHERE는 0A000. FREEZE는 받고 효과 없음, ENCODING은 UTF8만.
@@ -656,7 +701,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - autovacuum(r14): 스레드 하나가 naptime(기본 60초)마다 통계를 훑어 n_dead_tup > 50 + 0.2 × n_live_tup인 테이블을 vacuum한다 (PG autovacuum_vacuum_threshold/scale_factor 기본값). PG는 launcher와 여러 worker로 나뉜다.
   테이블 lock은 기다리지 않고 시도해 실패하면 다음 회차로 넘긴다. PG처럼 실행 중에 충돌 lock 요청이 오면 스스로 취소하는 기능은 없다 (DDL이 끝날 때까지 기다린다).
   삽입 기반 autovacuum(PG 13+)은 visibility map·freeze가 없어 두지 않는다. 설정값은 구조체로 받고 13단계에서 서버 설정으로 노출한다.
-- 통계 뷰 pg_stat_user_tables(relid, relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup, last_vacuum, last_autovacuum, vacuum_count, autovacuum_count)는 읽기 전용 가상 relation이다. 시각은 timestamp(UTC)로 낸다 (timestamptz 없음).
+- 통계 뷰 pg_stat_user_tables(relid, relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup, last_vacuum, last_autovacuum, vacuum_count, autovacuum_count)는 읽기 전용 가상 relation이다. 시각은 timestamp(UTC)로 낸다 (PG는 timestamptz).
 - pg_stat_user_tables.n_tup_hot_upd는 HOT 갱신 수다(n_tup_upd에도 포함, PG와 같음, r35).
 - 대기 이벤트 뷰 tm_wait_events(wait_event_type, wait_event, waits, total_us, max_us; 기동 뒤 누적, r35): Lock relation/transactionid/key(실제로 막힌 요청만), LWLock WALWrite(다른 세션의 WAL 쓰기를 기다림), IO WALSync(자기 WAL 쓰기+fdatasync), IO DataFileRead(버퍼 미스 읽기), IO DataFileWrite(세션이 직접 쓴 dirty victim, 그 앞의 WAL flush 포함). Oracle v$system_event 방식이다. PG는 pg_stat_activity의 현재 대기만 보여 주고 누적은 샘플링에 맡긴다.
 - vacuum은 heap의 죽은 튜플과 인덱스의 죽은 엔트리를 함께 정리하고, 빈 B+Tree 페이지를 삭제한다.
@@ -712,6 +757,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - HA: 전환 중 강제 종료, 노드 정지, reader 지연 상황에서의 정합성 검증
 - 특정 코드 지점에서 멈추거나 죽어야 하는 테스트(예: fencing 검사 직후 쓰기 직전의 정지)는 failpoint로 재현한다 (fail 크레이트 등, 테스트 빌드에서만 활성화).
 - B+Tree, 페이지 포맷 등은 proptest로 속성 기반 테스트.
+- [CI](r44): GitHub Actions(`.github/workflows/ci.yml`)가 push와 pull request마다 네 가지 완료 조건(build, test, clippy, fmt)을 돌린다. 도구 모음 버전은 개발에 쓰는 것으로 고정한다(새 clippy의 새 경고가 이유 없이 실패를 만들지 않게). 테스트의 시간 배율은 5다.
 
 [HA 개발 및 테스트 환경]
 - 공유 스토리지가 없으므로, HA 기능은 한 서버에서 여러 프로세스(writer, reader, standby)가 같은 디렉토리를 공유하는 방식으로 개발하고 테스트한다.
@@ -838,7 +884,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 따라가기: 체크섬과 prev_lsn 체인이 맞는 레코드는 writer가 flush를 알리기 전이라도 받아들인다. 알림이 없으면 50ms마다 WAL을 확인한다.
 - 채널: reader는 Start 대신 Attach{timeline, needed, name}을 보낸다. 역할이 다르므로 reader는 동기 대기 사본이 되지 않는다. writer는 flush 위치가 전진할 때와 유휴 시 Keepalive{flushed}를 보내고, reader는 매번 답하며 자기 위치가 바뀌면 스스로도 보고한다(10ms마다 확인, r28): Feedback{flushed: needed, replayed}.
   sender는 reader가 필요로 하는 가장 오래된 LSN의 세그먼트부터 지우지 않는다 (대기 사본의 hold와 같음). timeline이 다르거나 지워진 세그먼트가 필요한 reader는 거절한다. reader도 max_wal_senders 하나를 차지한다.
-- pg_stat_replication: reader는 state 'streaming', sync_state 'async', flush_lsn = replay_lsn인 행으로 보인다.
+- pg_stat_replication: reader는 state 'streaming', sync_state 'async', flush_lsn = replay_lsn인 행으로 보인다. 마지막 컬럼 role이 'standby'와 'reader'를 구분한다(r44; 시작 요청 전에는 NULL. PG에는 없는 컬럼이고 state의 값은 PG와 같게 둔다).
   한계: reader와 대기 사본을 구분하는 컬럼이나 state 값이 없다 (docs/notes.md 미결).
 - 서버: `tidemark server -D <공유 디렉토리> --role reader [--config <파일>] [-c name=value]...`. 디렉토리의 tidemark.conf는 writer의 것이므로 reader의 설정(port, primary_address, cluster_name, replication_secret_file)은 --config에서 읽는다. --config가 없으면 디렉토리의 파일을 읽고 다른 값은 -c로 덮어쓴다.
   --role은 writer(기본) | reader. 대기 사본은 여전히 control 파일로 정해진다. 대기 사본의 디렉토리에서 reader는 거절한다. primary_address가 없으면 경고와 함께 붙지 않은 채로 실행한다 (안전하지 않으므로 질의를 받지 않는다, r28).
@@ -939,7 +985,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 대기 사본의 클라이언트 접속(r20): 클라이언트 포트는 열되 startup 메시지 뒤 FATAL 57P03 "the database system is not accepting connections"(DETAIL "Hot standby mode is disabled.")로 거절한다.
   근거: PG의 hot_standby = off와 같은 동작이라 클라이언트와 모니터링 도구(pg_isready는 "rejecting")가 대기 사본을 구분할 수 있다. 읽기 질의(hot standby)는 3단계의 running-xacts와 스냅샷(21단계) 이후의 일이다.
 - 대기 사본 설정(r20): primary_address(`host:port`, 운영 노드의 복제 포트; PG primary_conninfo를 주소로 줄인 것), replication_secret_file(운영 노드와 같은 비밀), wal_receiver_timeout(기본 60s, 0이면 끔), wal_retrieve_retry_interval(기본 5s), cluster_name(시작 요청의 이름, 없으면 walreceiver — PG와 같음). 대기 사본에서 archive_mode와 max_wal_senders는 무시하고 로그만 남긴다 (대기 사본 아카이브는 이후, 연쇄 복제는 범위 밖). restartpoint 간격은 checkpoint_timeout.
-- pg_stat_replication(r21, 운영 노드): 연결된 대기 사본마다 한 행. 컬럼 pid(sender 번호; PG의 walsender 프로세스 pid 자리), application_name(시작 요청의 이름), client_addr, client_port, state(시작 요청 전 'startup', 이후 'streaming'), sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state('async').
+- pg_stat_replication(r21, 운영 노드): 연결된 대기 사본마다 한 행. 컬럼 pid(sender 번호; PG의 walsender 프로세스 pid 자리), application_name(시작 요청의 이름), client_addr, client_port, state(시작 요청 전 'startup', 이후 'streaming'), sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state('async'), role(r44, [reader 노드]).
   LSN 컬럼은 pg_lsn이 없어 text(`X/Y`, pg_current_wal_lsn()과 같은 형식)이고 'startup'에서는 NULL이다. write_lsn은 flush_lsn과 같다 (수신기가 append와 flush를 함께 보고). sender는 pg_stat_activity에 보이지 않는다(PG는 보임). sender가 없는 서버(대기 사본 포함)에서는 빈 뷰.
 - 뒤처진 대기 사본(r21): 실행 중인 대기 사본은 운영 노드가 "already been removed"로 거절해도 아카이브로 출처를 바꾸지 않고 wal_retrieve_retry_interval마다 재접속한다(로그는 오류가 바뀔 때 한 번). 아카이브 경로가 있으면 대기 사본을 재시작해 기동 재생이 아카이브에서 따라잡게 한다. 없으면 새 베이스 백업으로 다시 만든다. 대기 사본 쪽 아카이브는 이후 단계로 미룬다(r20).
   근거: PG startup 프로세스는 스트리밍과 restore_command를 번갈아 시도하지만, 수신기가 이어 붙이는 로컬 WAL 끝과 아카이브에서 복원한 세그먼트를 맞추는 상태 기계가 필요하다. 15단계 범위에서는 재시작으로 같은 결과를 얻는다.
@@ -953,10 +999,10 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - history를 따라 읽기: 세그먼트 번호마다 history에서 그 세그먼트 시작 이전에 시작한(분기 세그먼트를 포함하는) 가장 새로운 timeline의 파일을 읽는다 (PG XLogFileReadAnyTLI). 복구 reader, sender의 WAL 읽기, 체크포인트의 세그먼트 삭제가 같은 규칙을 쓴다.
   분기 세그먼트는 새 timeline 쪽 파일이 분기 LSN까지 옛 내용을 복사해 갖고 있다.
 - 복구 목표 timeline: `tidemark restore --target-timeline N|latest`(기본 latest, PG 12+와 같음). latest는 아카이브(와 로컬)의 history 중 백업의 timeline을 조상으로 갖고 그 timeline을 떠난 분기점이 백업의 체크포인트 뒤인 가장 새로운 timeline이다. 지정한 timeline이 그렇지 않으면 오류. 대기 사본도 기동 시 latest를 따른다.
-- 승격: `tidemark promote -D <dir>`가 데이터 디렉토리에 `promote` 파일을 만들고, control 파일의 복구 요청이 사라질 때까지(승격 완료, r23) 최대 60초 기다린 뒤 새 timeline을 출력한다 (pg_ctl promote -w). 대기 사본이 아닌 클러스터에는 오류. 대기 사본은 100ms마다 그 파일을 확인한다.
+- 승격: `tidemark promote -D <dir>`가 데이터 디렉토리에 `promote` 파일을 만들고, control 파일의 복구 요청이 사라질 때까지(승격 완료, r23) 최대 60초 기다린 뒤 새 timeline을 출력한다 (pg_ctl promote -w). 대기 사본이 아닌 클러스터에는 오류. 대기 사본은 10ms마다 그 파일을 확인하고, 명령도 10ms마다 control 파일을 확인한다(r44; 100ms 두 번이 0.5초 승격 중 약 0.1초였다). 서버가 데이터 디렉터리를 잠그고 있지 않으면 명령은 바로 실패한다.
   서버는 기동 시 남아 있던 promote 파일을 지운다 (PG와 같음, r23). 명령이 시간 초과로 끝나도 파일은 남기며 다음 기동이 지운다.
   근거(r23): 요청이 Standby에서 End로 바뀐 시점에는 control 파일의 timeline이 아직 옛 값이라 새 timeline을 출력할 수 없다.
-  근거: pid 파일이 없어 신호를 보낼 대상이 없다. 파일은 PG의 promote 신호 파일과 같은 역할이다. 원격 승격 명령은 18단계(witness, r16 인증)에서.
+  근거: 데이터 디렉터리 잠금(r44, [서버 실행])이 pid를 알려 주지만 신호 처리기가 할 수 있는 것은 플래그를 세우는 것뿐이라 어차피 확인을 반복해야 한다. 파일은 PG의 promote 신호 파일과 같은 역할이다. 원격 승격 명령은 18단계(witness, r16 인증)에서.
 - 승격 절차(같은 프로세스, r40으로 개정): 수신기 정지 → 로컬에 flush된 WAL 끝까지 재생 → control 파일의 복구 요청을 Standby에서 End(아카이브 경로 유지)로 한 번에 바꿈 → promote 파일 삭제 → 대기 사본 리스너 닫기 → 일반 기동 경로(아카이브 복구가 새 timeline, history, END_OF_RECOVERY 레코드와 control 파일 쓰기로 요청 삭제) → 클라이언트 포트, sender, archiver(설정대로) → checkpointer가 바로 체크포인트.
   r40: 승격 때 restartpoint와 재생한 페이지 쓰기를 하지 않는다. 재생한 페이지는 버리고(그 WAL은 로컬에 flush되어 있음), 기동이 control 파일의 체크포인트(마지막 restartpoint)부터 다시 재생한다. 근거: restartpoint는 마지막으로 재생한 체크포인트 레코드까지만 control 파일을 옮길 수 있어, 기동은 어차피 그 redo부터 다시 재생하고 같은 페이지를 다시 쓴다 (측정: 승격 약 1.4초 중 restartpoint 0.3~0.5초). 대가: 다시 재생할 WAL이 마지막 restartpoint부터라 checkpoint_timeout만큼까지 늘 수 있다(재생은 페이지 쓰기보다 훨씬 빠름).
   r40: 모든 기동은 재생에 쓴 버퍼 풀을 그대로 엔진의 풀로 쓴다(재생 뒤 flush 제어를 운영용으로 바꾸고 WAL을 붙임). 재생한 페이지는 종료 체크포인트(또는 아래 fast promotion 뒤 checkpointer)가 쓴다. 재생 중 페이지를 쓸 때의 일관 지점 규칙(backup_end)은 그대로다. 근거: 재생한 뒤 모든 페이지를 쓰고 같은 크기의 풀을 다시 만들 이유가 없다(PG startup process도 shared buffers에 재생).
@@ -977,7 +1023,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 공통 체크포인트: 대상 control 파일의 체크포인트 레코드가 F 이하에서 끝나면 그것, 아니면 레코드의 prev_lsn으로 거슬러 F 이하에서 끝나는 첫 체크포인트 레코드.
 - 대상 WAL은 공통 체크포인트의 **redo 지점**부터 끝까지 읽어 모든 블록 참조와 Smgr CREATE를 모은다 (PG는 체크포인트 레코드부터).
   근거: redo 지점과 F 사이에 바뀐 페이지는 F 뒤의 hint 비트 변경이 FPI를 남기지 않는다(hint FPI는 redo 이후 첫 변경에만). 대상에서만 커밋된 xid의 hint가 남은 페이지를 놓치지 않으려면 redo 지점부터 읽어야 한다.
-  대상에 그 WAL이 없으면(분기 뒤 체크포인트가 지움) 아무것도 바꾸지 않고 거절한다. PG도 같아 -c restore_command가 필요하다. 여기는 wal_keep_size류 보존이 없어 더 자주 생긴다(한계, --archive로 읽기는 이후).
+  대상에 그 WAL이 없으면(분기 뒤 체크포인트가 지움) 아무것도 바꾸지 않고 거절한다. PG도 같아 -c restore_command가 필요하다. 여기는 wal_keep_size류 보존이 없어 더 자주 생긴다.
+  대상에서 지워진 WAL은 `--archive`(없으면 대상의 기존 복구 요청)의 아카이브에서 읽는다(r44): 공통 체크포인트를 찾을 때와 그 redo부터 훑을 때. 로컬 세그먼트가 먼저이고, 데이터 디렉터리로 복사하지 않는다(대기 사본으로 기동할 때 같은 아카이브에서 가져온다). PG는 대상의 restore_command를 쓴다. 한계: 소스에 분기 세그먼트가 없으면 여전히 거절한다.
   대상 WAL이 F 이하에서 끝나면 복사 없이 Standby 요청만 기록한다 (대기 사본이 r22 규칙으로 새 timeline을 따라간다).
 - 크래시한 대상도 복구 없이 받는다: WAL-before-data라 디스크에 쓰인(찢어진 것 포함) 페이지는 모두 flush된 WAL에 있고, 그 페이지는 소스에서 다시 복사된다 (PG 13+는 single-user postgres로 크래시 복구를 먼저 돌린다).
 - 파일: rel/, wal/, control 파일만 다룬다. tidemark.conf, access.conf, 비밀 파일, TLS 키는 대상 것을 둔다 (PG는 소스의 설정 파일로 덮어써 자주 문제가 된다).

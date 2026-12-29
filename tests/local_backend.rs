@@ -153,3 +153,59 @@ fn list_returns_known_files_only() {
     be.remove(REL, FENCE).unwrap();
     assert_eq!(be.list().unwrap(), vec![wal, FileKey::Control]);
 }
+
+/// Relations that grow a page at a time get their space in larger pieces;
+/// nothing but the allocation tells.
+#[test]
+fn growing_relations_reserve_space_behind_their_end() {
+    use std::os::unix::fs::MetadataExt;
+    const PAGE: usize = 8192;
+    let dir = tempdir();
+    let allocated = |rel: u32| {
+        let m = std::fs::metadata(dir.path().join(format!("rel/{rel}"))).unwrap();
+        (m.len(), m.blocks() * 512)
+    };
+    let key = |rel| FileKey::Relation(RelFileId(rel));
+    let be = LocalDirBackend::open(dir.path()).unwrap();
+    be.create(key(1), FENCE).unwrap();
+    be.create(key(2), FENCE).unwrap();
+    be.create(key(3), FENCE).unwrap();
+    let grow = |be: &LocalDirBackend, rel, pages: std::ops::Range<usize>| {
+        for p in pages {
+            let page = filled(PAGE, p as u8);
+            be.write_at(key(rel), (p * PAGE) as u64, &page, FENCE)
+                .unwrap();
+        }
+    };
+    for p in 0..100 {
+        grow(&be, 1, p..p + 1);
+        grow(&be, 2, p..p + 1);
+    }
+    grow(&be, 3, 0..4);
+    for rel in [1, 2] {
+        let (len, space) = allocated(rel);
+        assert_eq!(len, 100 * PAGE as u64);
+        assert!(space > len, "nothing reserved: {space} bytes for {len}");
+        assert!(space <= 3 * len, "{space} bytes for {len}");
+    }
+    // A small file takes what it needs.
+    assert_eq!(allocated(3), (4 * PAGE as u64, 4 * PAGE as u64));
+
+    // The reserved space is not part of the file.
+    let mut buf = filled(PAGE, 0);
+    assert!(matches!(
+        be.read_at(key(1), 100 * PAGE as u64, &mut buf),
+        Err(StorageError::ShortRead { .. })
+    ));
+    // Cut, then grown again, also by another process's backend.
+    be.truncate(key(1), 50 * PAGE as u64, FENCE).unwrap();
+    grow(&be, 1, 50..60);
+    be.sync(key(1)).unwrap();
+    let be = LocalDirBackend::open(dir.path()).unwrap();
+    grow(&be, 1, 60..100);
+    assert_eq!(be.file_len(key(1)).unwrap(), 100 * PAGE as u64);
+    for p in 0..100 {
+        be.read_at(key(1), (p * PAGE) as u64, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == p as u8), "page {p}");
+    }
+}

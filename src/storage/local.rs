@@ -19,9 +19,11 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -34,6 +36,69 @@ const WAL_DIR: &str = "wal";
 const CONTROL_FILE: &str = "control";
 const SYSFS_DEV_BLOCK: &str = "/sys/dev/block";
 
+/// Space is reserved ahead of a relation file's end once it has this many
+/// bytes, as many as the file has, but at most [`MAX_RESERVE`].
+const MIN_RESERVE: u64 = 64 * 1024;
+const MAX_RESERVE: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+struct OpenFile {
+    file: File,
+    /// Writes that end at or before this offset need no new space: the
+    /// file's length when it was opened, or the end of what was reserved.
+    reserved: AtomicU64,
+}
+
+impl std::ops::Deref for OpenFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl OpenFile {
+    fn new(file: File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Ok(Self {
+            file,
+            reserved: AtomicU64::new(len),
+        })
+    }
+
+    /// Reserves space for a relation file that grows by the write at
+    /// `offset` ending at `end`.
+    ///
+    /// Relations grow a page at a time, several of them in turns. With
+    /// direct I/O the file system places each page as it comes, and a file
+    /// ends up in pieces of a few pages that no large read can make up for
+    /// (buffered files avoid it by delayed allocation). The reservation
+    /// does not change the file's length, so nothing else can tell.
+    fn reserve(&self, offset: u64, end: u64) {
+        if offset < MIN_RESERVE || end <= self.reserved.load(Ordering::Relaxed) {
+            return;
+        }
+        let len = offset.min(MAX_RESERVE).max(end - offset);
+        self.reserved.store(offset + len, Ordering::Relaxed);
+        let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+        else {
+            return;
+        };
+        // A failure (not supported, disk full) is ignored: the write that
+        // follows takes the space it needs, or reports what is wrong.
+        // SAFETY: fallocate takes no pointers, and the descriptor is open
+        // for as long as `self.file` is borrowed.
+        let _ = unsafe {
+            libc::fallocate(
+                self.file.as_raw_fd(),
+                libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            )
+        };
+    }
+}
+
 /// Backend storing files in a local directory with Direct I/O.
 #[derive(Debug)]
 pub struct LocalDirBackend {
@@ -41,7 +106,7 @@ pub struct LocalDirBackend {
     rel_dir: PathBuf,
     wal_dir: PathBuf,
     /// Open handles, so each I/O does not reopen the file.
-    files: Mutex<HashMap<FileKey, Arc<File>>>,
+    files: Mutex<HashMap<FileKey, Arc<OpenFile>>>,
 }
 
 impl LocalDirBackend {
@@ -97,7 +162,7 @@ impl LocalDirBackend {
         }
     }
 
-    fn handle(&self, file: FileKey) -> Result<Arc<File>> {
+    fn handle(&self, file: FileKey) -> Result<Arc<OpenFile>> {
         let mut files = self.files.lock();
         if let Some(f) = files.get(&file) {
             return Ok(Arc::clone(f));
@@ -106,6 +171,7 @@ impl LocalDirBackend {
         let f = Arc::new(
             direct_options()
                 .open(&path)
+                .and_then(OpenFile::new)
                 .map_err(|e| io_err("open", &path, e))?,
         );
         files.insert(file, Arc::clone(&f));
@@ -134,6 +200,9 @@ impl StorageBackend for LocalDirBackend {
         // Single mode: the fence token is intentionally not checked.
         check_io_alignment(offset, buf)?;
         let f = self.handle(file)?;
+        if matches!(file, FileKey::Relation(_)) {
+            f.reserve(offset, offset + buf.len() as u64);
+        }
         f.write_all_at(buf, offset)
             .map_err(|e| io_err("pwrite", &self.path(file), e))
     }
@@ -143,6 +212,7 @@ impl StorageBackend for LocalDirBackend {
         let f = direct_options()
             .create_new(true)
             .open(&path)
+            .and_then(OpenFile::new)
             .map_err(|e| io_err("create", &path, e))?;
         fsync_dir(self.parent_dir(file))?;
         self.files.lock().insert(file, Arc::new(f));
@@ -169,7 +239,10 @@ impl StorageBackend for LocalDirBackend {
         }
         let f = self.handle(file)?;
         f.set_len(len)
-            .map_err(|e| io_err("ftruncate", &self.path(file), e))
+            .map_err(|e| io_err("ftruncate", &self.path(file), e))?;
+        // Cutting the file gave up what was reserved behind its end.
+        f.reserved.store(len, Ordering::Relaxed);
+        Ok(())
     }
 
     fn file_len(&self, file: FileKey) -> Result<u64> {

@@ -27,6 +27,22 @@ pub enum JoinKind {
     Inner,
     /// Left outer join: unmatched left rows get NULLs on the right.
     Left,
+    /// Unmatched right rows get NULLs on the left.
+    Right,
+    /// Both.
+    Full,
+}
+
+impl JoinKind {
+    /// Whether unmatched left rows are kept.
+    pub fn keeps_left(self) -> bool {
+        matches!(self, JoinKind::Left | JoinKind::Full)
+    }
+
+    /// Whether unmatched right rows are kept.
+    pub fn keeps_right(self) -> bool {
+        matches!(self, JoinKind::Right | JoinKind::Full)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -450,9 +450,31 @@ impl BExpr {
 
 #[derive(Debug, Clone)]
 struct ScopeCol {
+    /// The FROM item's label; empty for a column merged by USING.
     table: String,
     name: String,
     ty: DataType,
+    /// Its value over the row FROM produces.
+    expr: Expr,
+    /// Replaced by a column merged by USING: found only by its qualified
+    /// name, and left out of `*`.
+    merged: bool,
+}
+
+/// The columns `(name, type)` of a FROM item labeled `label`, in row order.
+fn scope_of(label: &str, cols: impl Iterator<Item = (String, DataType)>) -> Scope {
+    Scope {
+        cols: cols
+            .enumerate()
+            .map(|(i, (name, ty))| ScopeCol {
+                table: label.to_owned(),
+                name,
+                ty,
+                expr: Expr::Column(i),
+                merged: false,
+            })
+            .collect(),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1563,23 +1585,14 @@ fn view_factor(
         v.columns.iter().map(|(n, _)| (*n).to_owned()).collect(),
         alias,
     )?;
-    let cols = v
-        .columns
-        .iter()
-        .zip(names)
-        .map(|(&(_, ty), name)| ScopeCol {
-            table: label.clone(),
-            name,
-            ty,
-        })
-        .collect();
+    let scope = scope_of(&label, names.into_iter().zip(v.columns.iter().map(|c| c.1)));
     let width = v.columns.len();
     let rows = v
         .rows
         .into_iter()
         .map(|r| r.into_iter().map(Expr::Const).collect())
         .collect();
-    Ok((Plan::Values { rows, width }, Scope { cols }))
+    Ok((Plan::Values { rows, width }, scope))
 }
 
 /// Numeric ordering of the number types for implicit promotion.
@@ -2278,58 +2291,21 @@ impl<'a> Binder<'a> {
     fn bind_from(&mut self, from: &[ast::TableWithJoins]) -> Result<(Plan, Scope)> {
         let mut acc: Option<(Plan, Scope)> = None;
         for twj in from {
-            let (mut plan, mut scope) = self.bind_factor(&twj.relation)?;
-            for j in &twj.joins {
-                let (rplan, rscope) = self.bind_factor(&j.relation)?;
-                let (kind, constraint) = match &j.join_operator {
-                    ast::JoinOperator::Join(c) | ast::JoinOperator::Inner(c) => {
-                        (JoinKind::Inner, Some(c))
-                    }
-                    ast::JoinOperator::Left(c) | ast::JoinOperator::LeftOuter(c) => {
-                        (JoinKind::Left, Some(c))
-                    }
-                    ast::JoinOperator::CrossJoin(ast::JoinConstraint::None) => {
-                        (JoinKind::Inner, None)
-                    }
-                    other => {
-                        return Err(SqlError::unsupported(format!("join type {other:?}")));
-                    }
-                };
-                let joined = merge_scopes(scope, rscope)?;
-                let on = match constraint {
-                    None | Some(ast::JoinConstraint::None) => None,
-                    Some(ast::JoinConstraint::On(e)) => {
-                        Some(self.bind_bool(e, &joined, Clause::On)?)
-                    }
-                    Some(other) => {
-                        return Err(SqlError::unsupported(format!("join constraint {other:?}")));
-                    }
-                };
-                if kind == JoinKind::Left && on.is_none() {
-                    return Err(err(
-                        code::SYNTAX_ERROR,
-                        "LEFT JOIN requires a join condition",
-                    ));
-                }
-                plan = Plan::NestedLoop {
-                    left: Box::new(plan),
-                    right: Box::new(rplan),
-                    kind,
-                    on,
-                };
-                scope = joined;
-            }
+            let (plan, scope) = self.bind_joins(twj)?;
             acc = Some(match acc {
                 None => (plan, scope),
-                Some((lp, ls)) => (
-                    Plan::NestedLoop {
-                        left: Box::new(lp),
-                        right: Box::new(plan),
-                        kind: JoinKind::Inner,
-                        on: None,
-                    },
-                    merge_scopes(ls, scope)?,
-                ),
+                Some((lp, ls)) => {
+                    let scope = merge_scopes(ls, lp.width(), scope)?;
+                    (
+                        Plan::NestedLoop {
+                            left: Box::new(lp),
+                            right: Box::new(plan),
+                            kind: JoinKind::Inner,
+                            on: None,
+                        },
+                        scope,
+                    )
+                }
             });
         }
         Ok(acc.unwrap_or((
@@ -2339,6 +2315,58 @@ impl<'a> Binder<'a> {
             },
             Scope::default(),
         )))
+    }
+
+    /// One FROM item with the joins that follow it.
+    fn bind_joins(&mut self, twj: &ast::TableWithJoins) -> Result<(Plan, Scope)> {
+        use ast::JoinOperator as J;
+        let (mut plan, mut scope) = self.bind_factor(&twj.relation)?;
+        for j in &twj.joins {
+            let (rplan, rscope) = self.bind_factor(&j.relation)?;
+            let (kind, constraint) = match &j.join_operator {
+                J::Join(c) | J::Inner(c) => (JoinKind::Inner, c),
+                J::Left(c) | J::LeftOuter(c) => (JoinKind::Left, c),
+                J::Right(c) | J::RightOuter(c) => (JoinKind::Right, c),
+                J::FullOuter(c) => (JoinKind::Full, c),
+                J::CrossJoin(c @ ast::JoinConstraint::None) => (JoinKind::Inner, c),
+                other => return Err(SqlError::unsupported(format!("join type {other:?}"))),
+            };
+            let width = plan.width();
+            let on;
+            (on, scope) = match constraint {
+                ast::JoinConstraint::On(e) => {
+                    let joined = merge_scopes(scope, width, rscope)?;
+                    (Some(self.bind_bool(e, &joined, Clause::On)?), joined)
+                }
+                ast::JoinConstraint::Using(names) => {
+                    let names = names.iter().map(object_name).collect::<Result<Vec<_>>>()?;
+                    join_using(scope, width, rscope, kind, &names)?
+                }
+                ast::JoinConstraint::Natural => {
+                    let names = natural_names(&scope, &rscope);
+                    join_using(scope, width, rscope, kind, &names)?
+                }
+                ast::JoinConstraint::UsingAlias(..) => {
+                    return Err(SqlError::unsupported("an alias of JOIN ... USING"));
+                }
+                ast::JoinConstraint::None if kind == JoinKind::Inner => {
+                    (None, merge_scopes(scope, width, rscope)?)
+                }
+                ast::JoinConstraint::None => {
+                    return Err(err(
+                        code::SYNTAX_ERROR,
+                        "an outer join requires a join condition",
+                    ));
+                }
+            };
+            plan = Plan::NestedLoop {
+                left: Box::new(plan),
+                right: Box::new(rplan),
+                kind,
+                on,
+            };
+        }
+        Ok((plan, scope))
     }
 
     fn bind_factor(&mut self, f: &ast::TableFactor) -> Result<(Plan, Scope)> {
@@ -2415,22 +2443,16 @@ impl<'a> Binder<'a> {
                     table.columns.iter().map(|c| c.name.clone()).collect(),
                     alias.as_ref(),
                 )?;
-                let cols = table
-                    .columns
-                    .iter()
-                    .zip(names)
-                    .map(|(c, name)| ScopeCol {
-                        table: label.clone(),
-                        name,
-                        ty: c.ty,
-                    })
-                    .collect();
+                let scope = scope_of(
+                    &label,
+                    names.into_iter().zip(table.columns.iter().map(|c| c.ty)),
+                );
                 Ok((
                     Plan::Scan {
                         table,
                         filter: None,
                     },
-                    Scope { cols },
+                    scope,
                 ))
             }
             ast::TableFactor::Derived {
@@ -2444,6 +2466,10 @@ impl<'a> Binder<'a> {
                 // no label: their columns are referenced unqualified.
                 derived("", alias.as_ref(), plan, &columns)
             }
+            ast::TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } => self.bind_joins(table_with_joins),
             other => Err(SqlError::unsupported(format!("FROM item {other}"))),
         }
     }
@@ -2871,8 +2897,8 @@ impl<'a> Binder<'a> {
         top: bool,
     ) -> Result<Vec<Item>> {
         let mut items = Vec::new();
-        let col_item = |i: usize, c: &ScopeCol| Item {
-            expr: BExpr::known(Expr::Column(i), c.ty),
+        let col_item = |c: &ScopeCol| Item {
+            expr: BExpr::known(c.expr.clone(), c.ty),
             name: c.name.clone(),
             ast: None,
             signal: false,
@@ -2919,9 +2945,7 @@ impl<'a> Binder<'a> {
                         ));
                     }
                     self.reads_target |= self.outer.is_empty();
-                    for (i, c) in scope.cols.iter().enumerate() {
-                        items.push(col_item(i, c));
-                    }
+                    items.extend(scope.cols.iter().filter(|c| !c.merged).map(col_item));
                 }
                 ast::SelectItem::QualifiedWildcard(
                     ast::SelectItemQualifiedWildcardKind::ObjectName(n),
@@ -2929,11 +2953,11 @@ impl<'a> Binder<'a> {
                 ) if wildcard_plain(o) => {
                     let t = object_name(n)?;
                     let mut any = false;
-                    for (i, c) in scope.cols.iter().enumerate() {
+                    for c in &scope.cols {
                         if c.table == t {
                             any = true;
                             self.reads_target |= self.outer.is_empty();
-                            items.push(col_item(i, c));
+                            items.push(col_item(c));
                         }
                     }
                     if !any {
@@ -3297,7 +3321,7 @@ impl<'a> Binder<'a> {
             },
             ast::Expr::Identifier(i) => {
                 let name = ident(i);
-                if scope.cols.iter().any(|c| c.name == name) {
+                if scope.cols.iter().any(|c| c.name == name && !c.merged) {
                     return Ok(None);
                 }
                 Ok(items.iter().position(|it| it.name == name))
@@ -3354,8 +3378,12 @@ impl<'a> Binder<'a> {
         match e {
             Expr::Column(c) if *c >= WIN_MARK => Ok(e.clone()),
             Expr::Column(c) if *c >= AGG_MARK => Ok(Expr::Column(groups.len() + c - AGG_MARK)),
-            Expr::Column(c) => {
-                let col = &scope.cols[*c];
+            Expr::Column(_) => {
+                let col = scope
+                    .cols
+                    .iter()
+                    .find(|s| s.expr == *e && !s.table.is_empty())
+                    .ok_or_else(|| SqlError::internal("column outside the scope"))?;
                 Err(err(
                     code::GROUPING_ERROR,
                     format!(
@@ -3609,16 +3637,7 @@ impl<'a> Binder<'a> {
 
     /// Binds a CHECK expression over the columns of a table.
     pub fn bind_check(&mut self, table: &str, columns: &[Column], e: &ast::Expr) -> Result<Expr> {
-        let scope = Scope {
-            cols: columns
-                .iter()
-                .map(|c| ScopeCol {
-                    table: table.to_owned(),
-                    name: c.name.clone(),
-                    ty: c.ty,
-                })
-                .collect(),
-        };
+        let scope = scope_of(table, columns.iter().map(|c| (c.name.clone(), c.ty)));
         let b = self.bind_expr(e, &scope, Clause::Check)?;
         to_bool(b, "CHECK")
     }
@@ -3656,17 +3675,7 @@ impl<'a> Binder<'a> {
     }
 
     fn table_scope(table: &RelationInfo, label: &str) -> Scope {
-        Scope {
-            cols: table
-                .columns
-                .iter()
-                .map(|c| ScopeCol {
-                    table: label.to_owned(),
-                    name: c.name.clone(),
-                    ty: c.ty,
-                })
-                .collect(),
-        }
+        scope_of(label, table.columns.iter().map(|c| (c.name.clone(), c.ty)))
     }
 
     /// RETURNING over the target table's row.
@@ -3848,8 +3857,9 @@ impl<'a> Binder<'a> {
             }
             ast::OnConflictAction::DoUpdate(u) => {
                 self.require(table, Privileges::UPDATE)?;
-                let mut both = scope.clone();
-                both.cols.extend(Self::table_scope(table, "excluded").cols);
+                let width = scope.cols.len();
+                let both =
+                    merge_scopes(scope.clone(), width, Self::table_scope(table, "excluded"))?;
                 Some(DoUpdate {
                     assignments: self.bind_assignments(table, &u.assignments, &both)?,
                     filter: match &u.selection {
@@ -3971,7 +3981,7 @@ impl<'a> Binder<'a> {
         let full = parts.join(".");
         if let Some(i) = find_column(scope, table, name, &full)? {
             self.reads_target |= self.outer.is_empty();
-            return Ok(BExpr::known(Expr::Column(i), scope.cols[i].ty));
+            return Ok(BExpr::known(scope.cols[i].expr.clone(), scope.cols[i].ty));
         }
         // An enclosing query's column (innermost first): the subqueries in
         // between each get it as a parameter (PostgreSQL's PARAM_EXEC).
@@ -3980,7 +3990,7 @@ impl<'a> Binder<'a> {
             if let Some(i) = find_column(outer, table, name, &full)? {
                 let ty = outer.cols[i].ty;
                 self.reads_target |= level == 0;
-                let mut e = Expr::Column(i);
+                let mut e = outer.cols[i].expr.clone();
                 for q in &mut self.outer[level..] {
                     let k = match q.params.iter().position(|p| *p == e) {
                         Some(k) => k,
@@ -5050,7 +5060,7 @@ fn find_column(
         .cols
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.name == name && table.is_none_or(|t| &c.table == t))
+        .filter(|(_, c)| c.name == name && table.map_or(!c.merged, |t| &c.table == t))
         .map(|(i, _)| i)
         .collect();
     match hits.as_slice() {
@@ -5080,19 +5090,13 @@ fn derived(
         columns.iter().map(|c| c.name.clone()).collect(),
         alias,
     )?;
-    let cols = columns
-        .iter()
-        .zip(names)
-        .map(|(c, name)| ScopeCol {
-            table: label.clone(),
-            name,
-            ty: c.ty,
-        })
-        .collect();
-    Ok((plan, Scope { cols }))
+    let scope = scope_of(&label, names.into_iter().zip(columns.iter().map(|c| c.ty)));
+    Ok((plan, scope))
 }
 
-fn merge_scopes(mut a: Scope, b: Scope) -> Result<Scope> {
+/// The columns of a join: those of `a`, whose rows are `width` wide, then
+/// those of `b`.
+fn merge_scopes(mut a: Scope, width: usize, b: Scope) -> Result<Scope> {
     for c in &b.cols {
         if !c.table.is_empty() && a.cols.iter().any(|x| x.table == c.table) {
             return Err(err(
@@ -5101,8 +5105,90 @@ fn merge_scopes(mut a: Scope, b: Scope) -> Result<Scope> {
             ));
         }
     }
-    a.cols.extend(b.cols);
+    a.cols.extend(b.cols.into_iter().map(|c| ScopeCol {
+        expr: c.expr.map_columns(&|i| i + width),
+        ..c
+    }));
     Ok(a)
+}
+
+/// The names two sides of a NATURAL join share, in the left side's order.
+fn natural_names(l: &Scope, r: &Scope) -> Vec<String> {
+    l.cols
+        .iter()
+        .filter(|c| !c.merged && r.cols.iter().any(|x| !x.merged && x.name == c.name))
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// `JOIN ... USING (names)`: the join condition and the joined columns. As
+/// in PostgreSQL, each named column comes first and once: the left side's,
+/// the right side's in a right join, and whichever is not NULL in a full
+/// join.
+fn join_using(
+    l: Scope,
+    width: usize,
+    r: Scope,
+    kind: JoinKind,
+    names: &[String],
+) -> Result<(Option<Expr>, Scope)> {
+    let split = l.cols.len();
+    let mut joined = merge_scopes(l, width, r)?;
+    let mut merged: Vec<ScopeCol> = Vec::new();
+    let mut on: Option<Expr> = None;
+    for name in names {
+        if merged.iter().any(|m| m.name == *name) {
+            return Err(err(
+                code::DUPLICATE_COLUMN,
+                format!("column name \"{name}\" appears more than once in USING clause"),
+            ));
+        }
+        let find = |from: usize, to: usize, side: &str| {
+            let mut hits = (from..to).filter(|&i| {
+                let c = &joined.cols[i];
+                !c.merged && c.name == *name
+            });
+            match (hits.next(), hits.next()) {
+                (Some(i), None) => Ok(i),
+                (None, _) => Err(err(
+                    code::UNDEFINED_COLUMN,
+                    format!(
+                        "column \"{name}\" specified in USING clause does not exist in {side} table"
+                    ),
+                )),
+                _ => Err(err(
+                    code::AMBIGUOUS_COLUMN,
+                    format!("common column name \"{name}\" appears more than once in {side} table"),
+                )),
+            }
+        };
+        let li = find(0, split, "left")?;
+        let ri = find(split, joined.cols.len(), "right")?;
+        let side = |i: usize| BExpr::known(joined.cols[i].expr.clone(), joined.cols[i].ty);
+        let eq = binary(&ast::BinaryOperator::Eq, side(li), side(ri))?.expr;
+        let ty = known(&common_type(&[&side(li).ty, &side(ri).ty], "JOIN/USING")?)?;
+        on = Some(match on {
+            None => eq,
+            Some(o) => Expr::And(Box::new(o), Box::new(eq)),
+        });
+        let value = |i: usize| coerce(side(i), ty, Coercion::Implicit);
+        let expr = match kind {
+            JoinKind::Inner | JoinKind::Left => value(li)?,
+            JoinKind::Right => value(ri)?,
+            JoinKind::Full => Expr::Coalesce(vec![value(li)?, value(ri)?]),
+        };
+        merged.push(ScopeCol {
+            table: String::new(),
+            name: name.clone(),
+            ty,
+            expr,
+            merged: false,
+        });
+        joined.cols[li].merged = true;
+        joined.cols[ri].merged = true;
+    }
+    merged.append(&mut joined.cols);
+    Ok((on, Scope { cols: merged }))
 }
 
 /// Whether an ORDER BY entry is descending and puts NULLs first.

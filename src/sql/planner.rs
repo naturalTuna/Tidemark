@@ -1,8 +1,9 @@
 //! Rule-based planner (DESIGN r11): rewrites the binder's logical plan.
 //!
 //! 1. Push-down: WHERE and ON conjuncts move as close to the scans as is
-//!    valid (through inner joins; into the preserved side of a left join
-//!    only from WHERE, into the nullable side only from ON).
+//!    valid (through inner joins; into the preserved side of an outer join
+//!    only from WHERE, into the nullable side only from ON; neither side of
+//!    a full join).
 //! 2. Scans whose filter has an equality or range condition on the leading
 //!    column(s) of an index become index scans (the whole filter is still
 //!    rechecked on each row).
@@ -198,6 +199,24 @@ fn push(plan: Plan, preds: Vec<Expr>) -> Plan {
                             _ => keep_on.push(p),
                         }
                     }
+                }
+                JoinKind::Right => {
+                    for p in preds {
+                        match side(&p, lw) {
+                            Side::Right => to_right.push(shift_left(&p, lw)),
+                            _ => above.push(p),
+                        }
+                    }
+                    for p in on_preds {
+                        match side(&p, lw) {
+                            Side::Left => to_left.push(p),
+                            _ => keep_on.push(p),
+                        }
+                    }
+                }
+                JoinKind::Full => {
+                    above = preds;
+                    keep_on = on_preds;
                 }
             }
             let join = Plan::NestedLoop {

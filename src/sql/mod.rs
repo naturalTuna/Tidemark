@@ -40,6 +40,8 @@ mod func_tests;
 #[cfg(test)]
 mod hot_tests;
 #[cfg(test)]
+mod join_tests;
+#[cfg(test)]
 mod lock_tests;
 #[cfg(test)]
 mod prepared_tests;

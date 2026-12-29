@@ -390,10 +390,50 @@ fn joined(left: &[Value], right: &[Value]) -> Row {
     r
 }
 
+/// The right input of a join, with which of its rows have matched (kept
+/// only for a join that returns the others at the end).
+struct Inner {
+    rows: Vec<Row>,
+    matched: Vec<bool>,
+    left_width: usize,
+    /// The next row to look at once the left input has ended.
+    pos: usize,
+}
+
+impl Inner {
+    fn new(rows: Vec<Row>, kind: JoinKind, left_width: usize) -> Self {
+        let kept = if kind.keeps_right() { rows.len() } else { 0 };
+        Self {
+            rows,
+            matched: vec![false; kept],
+            left_width,
+            pos: 0,
+        }
+    }
+
+    fn mark(&mut self, i: usize) {
+        if let Some(m) = self.matched.get_mut(i) {
+            *m = true;
+        }
+    }
+
+    /// The next row nothing matched, with NULLs on the left.
+    fn next_unmatched(&mut self) -> Option<Row> {
+        while let Some(&m) = self.matched.get(self.pos) {
+            self.pos += 1;
+            if !m {
+                let nulls = vec![Value::Null; self.left_width];
+                return Some(joined(&nulls, &self.rows[self.pos - 1]));
+            }
+        }
+        None
+    }
+}
+
 /// Nested loop join over the materialized right input.
 struct NestedLoop {
     left: Box<dyn Operator>,
-    right: Vec<Row>,
+    right: Inner,
     right_width: usize,
     kind: JoinKind,
     on: Option<Expr>,
@@ -414,22 +454,23 @@ impl Operator for NestedLoop {
                         self.matched = false;
                         continue;
                     }
-                    None => return Ok(None),
+                    None => return Ok(self.right.next_unmatched()),
                 }
             };
-            while self.pos < self.right.len() {
+            while self.pos < self.right.rows.len() {
                 if self.pos.is_multiple_of(CHECK_EVERY) {
                     self.env.check()?;
                 }
-                let row = joined(l, &self.right[self.pos]);
+                let row = joined(l, &self.right.rows[self.pos]);
                 self.pos += 1;
                 if passes(&self.on, &row)? {
                     self.matched = true;
+                    self.right.mark(self.pos - 1);
                     return Ok(Some(row));
                 }
             }
             let l = self.current.take().unwrap_or_default();
-            if self.kind == JoinKind::Left && !self.matched {
+            if self.kind.keeps_left() && !self.matched {
                 return Ok(Some(joined(&l, &vec![Value::Null; self.right_width])));
             }
         }
@@ -439,7 +480,9 @@ impl Operator for NestedLoop {
 /// Hash join: builds on the right input, probes with the left.
 struct HashJoin {
     left: Box<dyn Operator>,
-    table: HashMap<Vec<u8>, Vec<Row>>,
+    right: Inner,
+    /// The positions in `right` of the rows with each key.
+    table: HashMap<Vec<u8>, Vec<usize>>,
     right_width: usize,
     kind: JoinKind,
     left_keys: Vec<Expr>,
@@ -451,24 +494,30 @@ impl HashJoin {
     fn new(
         left: Box<dyn Operator>,
         mut right: Box<dyn Operator>,
-        right_width: usize,
+        (left_width, right_width): (usize, usize),
         kind: JoinKind,
         left_keys: Vec<Expr>,
         right_keys: &[Expr],
         residual: Option<Expr>,
     ) -> Result<Self> {
-        let mut table: HashMap<Vec<u8>, Vec<Row>> = HashMap::new();
+        let mut rows = Vec::new();
+        let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         while let Some(r) = right.next()? {
             let k = eval_all(right_keys, &r)?;
-            if k.iter().any(Value::is_null) {
-                continue; // NULL never equals anything
+            // NULL never equals anything.
+            let null = k.iter().any(Value::is_null);
+            if !null {
+                let mut key = Vec::new();
+                group_key(&k, &mut key);
+                table.entry(key).or_default().push(rows.len());
             }
-            let mut key = Vec::new();
-            group_key(&k, &mut key);
-            table.entry(key).or_default().push(r);
+            if !null || kind.keeps_right() {
+                rows.push(r);
+            }
         }
         Ok(Self {
             left,
+            right: Inner::new(rows, kind, left_width),
             table,
             right_width,
             kind,
@@ -486,23 +535,22 @@ impl Operator for HashJoin {
                 return Ok(Some(r));
             }
             let Some(l) = self.left.next()? else {
-                return Ok(None);
+                return Ok(self.right.next_unmatched());
             };
             let k = eval_all(&self.left_keys, &l)?;
             let mut out = Vec::new();
             if !k.iter().any(Value::is_null) {
                 let mut key = Vec::new();
                 group_key(&k, &mut key);
-                if let Some(matches) = self.table.get(&key) {
-                    for r in matches {
-                        let row = joined(&l, r);
-                        if passes(&self.residual, &row)? {
-                            out.push(row);
-                        }
+                for &i in self.table.get(&key).into_iter().flatten() {
+                    let row = joined(&l, &self.right.rows[i]);
+                    if passes(&self.residual, &row)? {
+                        self.right.mark(i);
+                        out.push(row);
                     }
                 }
             }
-            if out.is_empty() && self.kind == JoinKind::Left {
+            if out.is_empty() && self.kind.keeps_left() {
                 out.push(joined(&l, &vec![Value::Null; self.right_width]));
             }
             self.pending = out.into_iter();
@@ -1231,7 +1279,7 @@ fn build_with(
             let mut r = build_with(right, env, ins.as_deref_mut())?;
             Box::new(NestedLoop {
                 left: build_with(left, env, ins.as_deref_mut())?,
-                right: collect(r.as_mut())?,
+                right: Inner::new(collect(r.as_mut())?, *kind, left.width()),
                 right_width: right.width(),
                 kind: *kind,
                 on: on.clone(),
@@ -1251,7 +1299,7 @@ fn build_with(
         } => Box::new(HashJoin::new(
             build_with(left, env, ins.as_deref_mut())?,
             build_with(right, env, ins.as_deref_mut())?,
-            right.width(),
+            (left.width(), right.width()),
             *kind,
             left_keys.clone(),
             right_keys,

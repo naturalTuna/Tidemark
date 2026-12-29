@@ -393,6 +393,8 @@ fn node_with<'p>(
             match kind {
                 JoinKind::Inner => "Nested Loop",
                 JoinKind::Left => "Nested Loop Left Join",
+                JoinKind::Right => "Nested Loop Right Join",
+                JoinKind::Full => "Nested Loop Full Join",
             }
             .to_owned()
         }
@@ -418,6 +420,8 @@ fn node_with<'p>(
             match kind {
                 JoinKind::Inner => "Hash Join",
                 JoinKind::Left => "Hash Left Join",
+                JoinKind::Right => "Hash Right Join",
+                JoinKind::Full => "Hash Full Join",
             }
             .to_owned()
         }

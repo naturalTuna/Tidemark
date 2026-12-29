@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-29 (pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-29 (순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -394,6 +394,24 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    성능: 점 조회(simple, 1 클라이언트)의 트랜잭션당 서버 CPU는 전 97.5, 후 94.6 µs로 차이를 볼 수 없다(회차 편차가 더 큼).
    전체 테스트 795개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), 실물 psql 테스트 4개, clippy, fmt 통과.
    다음 추천: (1) 순차 스캔 미리 읽기(재기동 뒤 첫 전체 스캔이 느림), (2) JDBC·psycopg·GUI 도구 실물 확인과 빠진 함수, (3) 4 vCPU 8 클라이언트 점 조회 격차.
+41. (완료, 2026-12-29) 순차 읽기 미리 읽기. 설계 메모는 `docs/notes.md`(DESIGN 반영 전). 데이터 디렉터리 형식은 그대로다.
+   - 순서대로 읽는 작업(순차 스캔, VACUUM, CREATE INDEX, 외래 키 검사)이 앞의 페이지를 1, 2, 4 … 64개(512KB)씩 요청 하나로 읽는다. 별도 스레드 없음. 미리 읽기가 고정하는 프레임은 풀의 1/8까지, 깨진 페이지는 실제로 읽을 때 보고한다. reader 노드도 같다.
+   - relation 파일은 64KB부터 지금 크기만큼(최대 4MB) 미리 공간을 잡는다(`fallocate(KEEP_SIZE)`, 파일 길이는 그대로). 전에는 25MB 테이블이 807조각이라 큰 읽기가 여러 요청으로 쪼개졌다.
+   - 측정(`bench/cold.sh`, 20만 행 25MB, 재기동 직후): `docs/BENCHMARK.md` 8절. count(*) 약 2.6초 → 0.16~0.28초(OS 캐시를 비운 PG 0.24~0.26초), VACUUM 2.6~3.6초 → 0.22초, CREATE INDEX 4.0~4.5초 → 1.7~1.9초.
+   남은 한계: CREATE INDEX는 PG(0.34초)의 5배 이상. 남은 시간은 읽기가 아니라 삽입과 8KB씩 늘리는 쓰기로 보인다(프로파일 안 함). 큰 스캔이 버퍼 풀을 밀어낸다(PG의 ring buffer 없음).
+42. (완료, 2026-12-29) 실제 드라이버 확인과 빠진 기능. 대상: psycopg 3.2.9, psycopg2, asyncpg 0.30, SQLAlchemy 2.0.41, pgjdbc.
+   - 세션: READ ONLY 트랜잭션, `SET SESSION CHARACTERISTICS`, `default_transaction_read_only`, DEALLOCATE, DISCARD, 실패한 블록을 확장 프로토콜로 끝내기(JDBC·asyncpg의 ROLLBACK).
+   - 확장 프로토콜의 오류를 Sync를 기다리지 않고 바로 보낸다. 전에는 Flush만 보내고 기다리는 클라이언트(asyncpg)가 오류마다 멈췄다.
+   - 매개변수: Describe가 문장에서 추론한 타입을 알려 주고 그 타입의 binary 값을 받는다. binary 배열 매개변수.
+   - SQL: `schema.table.column`, current_setting, pg_settings, to_regtype·to_regnamespace, pg_is_in_recovery, array_agg, select 목록의 집합 반환 함수(generate_series, unnest, generate_subscripts, `_pg_expandarray`), 비트 연산 `& | #`.
+   동작 확인: psycopg 3·psycopg2의 기본 기능(COPY, pipeline 포함), SQLAlchemy의 create_all·DML·drop_all과 테이블·외래 키·PK·CHECK 조회, asyncpg의 접속·매개변수·executemany, JDBC의 prepared·batch·savepoint·fetchSize·COPY와 DatabaseMetaData 대부분(getTables, getColumns, getPrimaryKeys, getIndexInfo, 외래 키).
+   남은 한계:
+   - **JDBC는 JVM 시간대가 UTC가 아니면 접속하지 못한다**(`-Duser.timezone=UTC` 필요). TimeZone은 UTC로 고정이라는 결정 때문이며 결정이 필요하다.
+   - **배열·json 타입이 없어** asyncpg의 배열 매개변수와 SQLAlchemy의 get_columns·get_indexes·reflect가 안 된다. 배열이 text로 가므로 드라이버가 목록으로 받지 못한다. 결정이 필요하다.
+   - 없음: DECLARE CURSOR(psycopg의 named cursor), set_config, has_table_privilege, txid_current, to_char, pg_advisory_lock, LISTEN, pg_get_serial_sequence, JDBC의 getTypeInfo·getSQLKeywords·수정 가능한 ResultSet.
+   - Django와 GUI 도구(DBeaver 등)는 확인하지 않았다.
+   전체 테스트 815개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), 실물 psql 테스트 4개, clippy, fmt 통과.
+   다음 추천: (1) TimeZone과 배열 타입 결정, (2) DECLARE CURSOR·set_config·has_table_privilege·to_char·advisory lock, (3) 4 vCPU 8 클라이언트 점 조회 격차.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -414,7 +432,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 
 기능 한계(SQL·운영):
 - 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, LATERAL 없음. (INTERSECT/EXCEPT는 재개 지점 34번, 윈도 함수는 35번에서 해소)
-- pg_catalog는 psql `\d` 계열과 기본 information_schema까지(재개 지점 40번). GUI 도구와 ORM은 실물로 확인하지 않았고 pg_dump는 되지 않는다.
+- pg_catalog는 psql `\d` 계열과 기본 information_schema까지(재개 지점 40번). 드라이버와 ORM은 재개 지점 42번의 범위까지. GUI 도구는 실물로 확인하지 않았고 pg_dump는 되지 않는다.
 - SASLprep, VALID UNTIL, 접속 수 제한 없음. 권한은 테이블 단위만(컬럼 권한, WITH GRANT OPTION, 역할 멤버십 없음). (테이블 권한 GRANT는 재개 지점 32번, pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
 
 빌드·배포(사용자 지적, 2026-12-16):

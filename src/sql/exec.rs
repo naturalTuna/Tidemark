@@ -15,13 +15,14 @@ use super::expr::{
     BinOp, Expr, SubKind, SubPlan, SubResult, compare, compare_nulls_last, in_set, is_true,
 };
 use super::lock_rows::LockRows;
-use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, SortKey, tid_value};
+use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey, tid_value};
 use super::window::Window;
 use crate::access::btree::{BTree, ScanCursor};
 use crate::access::heap::HeapFile;
 use crate::access::tuple::{Tid, TupleDesc, deform_tuple};
 use crate::access::visibility::Me;
 use crate::buffer::BufferPool;
+use crate::catalog::{Catalog, IndexInfo, RelationInfo};
 use crate::interrupt::Interrupt;
 use crate::storage::page::BlockNumber;
 use crate::txn::{RowLocker, Snapshot, TransactionManager};
@@ -220,6 +221,10 @@ pub struct IndexScan {
     cursor: Option<ScanCursor>,
     /// What is left of the leaf read last.
     entries: std::vec::IntoIter<(Vec<u8>, Tid)>,
+    /// If the rows must come in the order of the index: to compute a row's
+    /// key.
+    keyed: Option<(Arc<RelationInfo>, Arc<IndexInfo>)>,
+    backward: bool,
     seen: SeenTids,
 }
 
@@ -247,25 +252,36 @@ impl SeenTids {
 }
 
 impl IndexScan {
-    pub fn new(
-        heap: HeapFile,
-        desc: TupleDesc,
-        tree: BTree,
-        ranges: Vec<KeyRange>,
-        filter: Option<Expr>,
-        env: Arc<ExecEnv>,
-    ) -> Self {
-        Self {
-            heap,
-            desc,
-            env,
+    /// Opens `plan`, a [`Plan::IndexScan`].
+    fn open(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Self> {
+        let Plan::IndexScan {
+            table,
+            index,
+            ranges,
+            order,
             filter,
-            tree,
+        } = plan
+        else {
+            return Err(SqlError::internal("not an index scan"));
+        };
+        let mut ranges = ranges.clone();
+        let backward = *order == ScanOrder::Backward;
+        if backward {
+            ranges.reverse();
+        }
+        Ok(Self {
+            heap: HeapFile::open(table.rel, env.pool.clone())?,
+            desc: table.desc(),
+            env: env.clone(),
+            filter: filter.clone(),
+            tree: index.open_tree(&env.pool),
             ranges: ranges.into_iter(),
             cursor: None,
             entries: Vec::new().into_iter(),
+            keyed: (*order != ScanOrder::Any).then(|| (table.clone(), index.clone())),
+            backward,
             seen: SeenTids::default(),
-        }
+        })
     }
 
     /// The next index entry in the ranges.
@@ -285,12 +301,17 @@ impl IndexScan {
                 self.cursor = None;
                 return Ok(None);
             };
-            self.cursor = Some(ScanCursor::new(lower, upper, false, false));
+            self.cursor = Some(ScanCursor::new(
+                lower,
+                upper,
+                self.keyed.is_some(),
+                self.backward,
+            ));
         }
     }
 
     pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
-        while let Some((_, tid)) = self.next_entry()? {
+        while let Some((key, tid)) = self.next_entry()? {
             let env = &self.env;
             env.check()?;
             let Some((tid, t)) =
@@ -301,10 +322,17 @@ impl IndexScan {
             };
             // Entries under several keys may lead to one version of a HOT
             // chain (an index built over the chain; see `create_index`).
-            if !self.seen.insert(tid) {
+            // It is returned once, and where the order matters at the place
+            // of its own key.
+            if self.keyed.is_none() && !self.seen.insert(tid) {
                 continue;
             }
             let row = deform_tuple(&self.desc, &t)?;
+            if let Some((table, index)) = &self.keyed
+                && Catalog::index_key(table, index, &row)? != key
+            {
+                continue;
+            }
             if passes(&self.filter, &row)? {
                 return Ok(Some((tid, row)));
             }
@@ -346,22 +374,7 @@ pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
                 env.clone(),
             )?))
         }
-        Plan::IndexScan {
-            table,
-            index,
-            ranges,
-            filter,
-        } => {
-            let heap = HeapFile::open(table.rel, env.pool.clone())?;
-            Ok(TableScan::Index(Box::new(IndexScan::new(
-                heap,
-                table.desc(),
-                index.open_tree(&env.pool),
-                ranges.clone(),
-                filter.clone(),
-                env.clone(),
-            ))))
-        }
+        Plan::IndexScan { .. } => Ok(TableScan::Index(Box::new(IndexScan::open(plan, env)?))),
         _ => Err(SqlError::internal("not a table scan")),
     }
 }

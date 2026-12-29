@@ -21,7 +21,7 @@ use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
 use super::expr::{Expr, SubKind, SubPlan, SubResult};
 use super::plan::{
-    AggCall, AggFunc, Frame, FrameBound, JoinKind, Plan, SortKey, WindowCall, WindowFunc,
+    AggCall, AggFunc, Frame, FrameBound, JoinKind, Plan, ScanOrder, SortKey, WindowCall, WindowFunc,
 };
 use super::planner;
 use crate::types::Value;
@@ -347,6 +347,7 @@ fn node_with<'p>(
         Plan::IndexScan {
             table,
             index,
+            order,
             filter,
             ..
         } => {
@@ -360,7 +361,11 @@ fn node_with<'p>(
                     details.push(format!("Filter: {}", conj(&rest, &l)));
                 }
             }
-            format!("Index Scan using {} on {}", index.name, table.name)
+            let back = match order {
+                ScanOrder::Backward => " Backward",
+                ScanOrder::Any | ScanOrder::Forward => "",
+            };
+            format!("Index Scan{back} using {} on {}", index.name, table.name)
         }
         Plan::Values { rows, width } => {
             if rows.len() == 1 && *width == 0 {

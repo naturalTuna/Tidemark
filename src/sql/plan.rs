@@ -25,6 +25,17 @@ pub struct OutCol {
 /// The lower and upper bound (encoded key prefixes) of a range of an index.
 pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
+/// Whether something above an index scan relies on the order of its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanOrder {
+    /// Nothing does.
+    Any,
+    /// The rows must come in the order of the index.
+    Forward,
+    /// In the reverse order.
+    Backward,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
@@ -259,6 +270,7 @@ pub enum Plan {
         table: Arc<RelationInfo>,
         index: Arc<IndexInfo>,
         ranges: Vec<KeyRange>,
+        order: ScanOrder,
         filter: Option<Expr>,
     },
     /// Constant rows (VALUES, or one empty row for SELECT without FROM).

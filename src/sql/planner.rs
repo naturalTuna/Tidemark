@@ -7,14 +7,17 @@
 //! 2. Scans whose filter has an equality or range condition on the leading
 //!    column(s) of an index, or an IN list on one, become index scans (the whole filter is still
 //!    rechecked on each row).
-//! 3. Joins with an equality between the two sides become hash joins.
+//! 3. A sort goes away if an index scan gives its order: the scan chosen for
+//!    the condition, or, if there is no condition left to filter by and only
+//!    the first rows are wanted (LIMIT), one of an index in that order.
+//! 4. Joins with an equality between the two sides become hash joins.
 
 use std::ops::Bound;
 use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{BinOp, Expr, SubPlan};
-use super::plan::{JoinKind, KeyRange, Plan};
+use super::plan::{JoinKind, KeyRange, Plan, ScanOrder, SortKey};
 use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::catalog::{CatalogError, IndexInfo, RelationInfo, RowTest};
 use crate::types::{DataType, Value};
@@ -423,12 +426,13 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             };
             match filter
                 .as_ref()
-                .and_then(|f| choose_index(&table, &candidates, f))
+                .and_then(|f| choose_index(&table, &candidates, f, None))
             {
-                Some((pos, ranges)) => Plan::IndexScan {
+                Some((pos, ranges, _)) => Plan::IndexScan {
                     table,
                     index: Arc::new(candidates.swap_remove(pos)),
                     ranges,
+                    order: ScanOrder::Any,
                     filter,
                 },
                 None => Plan::Scan { table, filter },
@@ -508,10 +512,7 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             group_by,
             aggs,
         },
-        Plan::Sort { input, keys } => Plan::Sort {
-            input: boxed(*input, indexes)?,
-            keys,
-        },
+        Plan::Sort { input, keys } => sorted(*input, keys, false, indexes)?,
         Plan::Distinct { input } => Plan::Distinct {
             input: boxed(*input, indexes)?,
         },
@@ -520,7 +521,10 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             limit,
             offset,
         } => Plan::Limit {
-            input: boxed(*input, indexes)?,
+            input: Box::new(match limit {
+                Some(_) => first_rows(*input, indexes)?,
+                None => physical(*input, indexes)?,
+            }),
             limit,
             offset,
         },
@@ -583,6 +587,149 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
         },
         leaf @ (Plan::IndexScan { .. } | Plan::Values { .. } | Plan::WorkTable { .. }) => leaf,
     })
+}
+
+/// [`physical`] for the input of a LIMIT, which may not be read to its end.
+fn first_rows(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
+    Ok(match plan {
+        Plan::Project { input, exprs } => Plan::Project {
+            input: Box::new(first_rows(*input, indexes)?),
+            exprs,
+        },
+        Plan::LockRows {
+            input,
+            table,
+            indexes: keys,
+            filter,
+            exprs,
+            wait,
+        } => Plan::LockRows {
+            input: Box::new(first_rows(*input, indexes)?),
+            table,
+            indexes: keys,
+            filter,
+            exprs,
+            wait,
+        },
+        Plan::Sort { input, keys } => sorted(*input, keys, true, indexes)?,
+        other => physical(other, indexes)?,
+    })
+}
+
+/// `input` in the order of `keys`: by an index scan if one gives it, or
+/// sorted. `limited`: only the first rows may be wanted.
+fn sorted(
+    input: Plan,
+    keys: Vec<SortKey>,
+    limited: bool,
+    indexes: &mut IndexLookup<'_>,
+) -> Result<Plan> {
+    if let Some(p) = in_index_order(&input, &keys, limited, indexes)? {
+        return Ok(p);
+    }
+    Ok(Plan::Sort {
+        input: boxed(input, indexes)?,
+        keys,
+    })
+}
+
+/// The physical plan of `plan` (a scan of one table under projections and
+/// filters) if an index scan returns its rows in the order of `keys`.
+fn in_index_order(
+    plan: &Plan,
+    keys: &[SortKey],
+    limited: bool,
+    indexes: &mut IndexLookup<'_>,
+) -> Result<Option<Plan>> {
+    Ok(match plan {
+        Plan::Project { input, exprs } => {
+            let keys: Vec<SortKey> = keys
+                .iter()
+                .map(|k| SortKey {
+                    expr: inline(&k.expr, exprs),
+                    ..k.clone()
+                })
+                .collect();
+            in_index_order(input, &keys, limited, indexes)?.map(|p| Plan::Project {
+                input: Box::new(p),
+                exprs: exprs.clone(),
+            })
+        }
+        Plan::TidScan { input } => in_index_order(input, keys, limited, indexes)?
+            .map(|p| Plan::TidScan { input: Box::new(p) }),
+        // A condition no index serves: how many rows it drops is unknown.
+        Plan::Filter { input, pred } => {
+            in_index_order(input, keys, false, indexes)?.map(|p| Plan::Filter {
+                input: Box::new(p),
+                pred: pred.clone(),
+            })
+        }
+        Plan::Scan { table, filter } => {
+            let Some(want) = keys.iter().map(OrderColumn::of).collect::<Option<Vec<_>>>() else {
+                return Ok(None);
+            };
+            let mut candidates = indexes(table)?;
+            let choice = match filter {
+                Some(f) => choose_index(table, &candidates, f, Some(&want)),
+                None => None,
+            };
+            let choice = match choice {
+                Some((pos, ranges, Some(order))) => Some((pos, ranges, order)),
+                Some(_) => None,
+                None if limited => ordered_index(table, &candidates, filter.as_ref(), &want),
+                None => None,
+            };
+            choice.map(|(pos, ranges, order)| Plan::IndexScan {
+                table: table.clone(),
+                index: Arc::new(candidates.swap_remove(pos)),
+                ranges,
+                order,
+                filter: filter.clone(),
+            })
+        }
+        _ => None,
+    })
+}
+
+/// A sort key that is a column of a table.
+struct OrderColumn {
+    col: usize,
+    desc: bool,
+    nulls_first: bool,
+}
+
+impl OrderColumn {
+    fn of(k: &SortKey) -> Option<Self> {
+        match k.expr {
+            Expr::Column(col) => Some(Self {
+                col,
+                desc: k.desc,
+                nulls_first: k.nulls_first,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The smallest index that gives the order `want` and bounds its keys by
+/// every condition in `filter`, for a scan of the first rows.
+fn ordered_index(
+    table: &RelationInfo,
+    indexes: &[IndexInfo],
+    filter: Option<&Expr>,
+    want: &[OrderColumn],
+) -> Option<(usize, Vec<KeyRange>, ScanOrder)> {
+    let conds = Conditions::new(table, filter);
+    indexes
+        .iter()
+        .enumerate()
+        .filter(|(_, idx)| usable(idx, &conds.preds))
+        .filter(|(_, idx)| filter.is_none_or(|f| index_quals(table, idx, f).1.is_empty()))
+        .filter_map(|(pos, idx)| {
+            let order = conds.index_order(idx, want)?;
+            Some((pos, conds.bounds(table, idx)?.ranges, order))
+        })
+        .min_by_key(|(pos, ..)| indexes[*pos].columns.len())
 }
 
 /// `l = r` with one side over the left input and the other over the right:
@@ -795,13 +942,27 @@ pub fn index_quals(
             used.push(rest.remove(i));
             continue;
         }
+        let mut bounds: Vec<usize> = ranges;
+        bounds.extend((0..rest.len()).filter(|&i| not_null_column(&rest[i]) == Some(col)));
+        bounds.sort_unstable();
         let at = used.len();
-        for i in ranges.into_iter().rev() {
+        for i in bounds.into_iter().rev() {
             used.insert(at, rest.remove(i));
         }
         break;
     }
     (used, rest)
+}
+
+/// The column of `column IS NOT NULL`.
+fn not_null_column(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::IsNull { arg, negated: true } => match **arg {
+            Expr::Column(c) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The smallest key greater than every key starting with `prefix`.
@@ -832,29 +993,98 @@ fn encode(types: &[DataType], order: &[KeyOrder], values: &[Value]) -> Option<Ve
     Some(k)
 }
 
-/// The position of the chosen index in the candidates, and its key ranges.
-type IndexChoice = (usize, Vec<KeyRange>);
+/// The position of the chosen index in the candidates, its key ranges, and
+/// how to scan it for the order asked for (`None` if it does not give it).
+type IndexChoice = (usize, Vec<KeyRange>, Option<ScanOrder>);
 
-/// Picks the index with the most leading columns fixed by equalities
-/// (rather one without an IN among them, then one with a range on the next
-/// column) and builds its key ranges. An IN gives a range for each of its
-/// values; only one is used, so that they do not multiply. A partial index
-/// all of whose rows may be wanted serves without a condition on its columns,
-/// and is better than another as good: it has fewer entries.
-fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> Option<IndexChoice> {
-    let mut preds = Vec::new();
-    conjunct_refs(filter, &mut preds);
-    let conds: Vec<Cond> = preds
-        .iter()
-        .filter_map(|p| index_cond(p))
-        .filter(|k| k.fits(table.columns[k.col].ty))
-        .collect();
-    let mut best: Option<((usize, bool, bool, bool), IndexChoice)> = None;
-    for (pos, idx) in indexes.iter().enumerate() {
-        if !usable(idx, &preds) {
-            continue;
+/// The conjuncts of a scan's filter.
+struct Conditions<'a> {
+    preds: Vec<&'a Expr>,
+    /// Those an index on their column can serve.
+    conds: Vec<Cond<'a>>,
+}
+
+/// The part of an index that conditions leave to scan.
+struct IndexBounds {
+    /// How many leading columns are fixed by equalities.
+    eqs: usize,
+    /// Whether one of them is by an IN.
+    listed: bool,
+    /// Whether the next column has a range.
+    ranged: bool,
+    ranges: Vec<KeyRange>,
+}
+
+impl<'a> Conditions<'a> {
+    fn new(table: &RelationInfo, filter: Option<&'a Expr>) -> Self {
+        let mut preds = Vec::new();
+        if let Some(f) = filter {
+            conjunct_refs(f, &mut preds);
         }
-        let partial = idx.predicate.is_some();
+        let conds = preds
+            .iter()
+            .filter_map(|p| index_cond(p))
+            .filter(|k| k.fits(table.columns[k.col].ty))
+            .collect();
+        Self { preds, conds }
+    }
+
+    /// Whether the rows that pass have one value in the column.
+    fn constant(&self, col: usize) -> bool {
+        let fixes = |k: &Cond<'_>| k.col == col && k.op == BinOp::Eq && !k.list;
+        self.conds.iter().any(fixes)
+    }
+
+    /// Whether the rows that pass have no NULL in the column. (That it is
+    /// declared NOT NULL says nothing about the rows an older snapshot
+    /// sees.)
+    fn not_null(&self, col: usize) -> bool {
+        self.conds.iter().any(|k| k.col == col)
+            || self.preds.iter().any(|p| not_null_column(p) == Some(col))
+    }
+
+    /// The direction in which a scan of `idx` returns the rows that pass in
+    /// the order `want`, if one does. A column with only one value does not
+    /// matter to the order, on either side.
+    fn index_order(&self, idx: &IndexInfo, want: &[OrderColumn]) -> Option<ScanOrder> {
+        let mut direction = None;
+        let mut seen: Vec<usize> = Vec::new();
+        let mut columns = idx.columns.iter().enumerate();
+        for w in want {
+            if self.constant(w.col) || seen.contains(&w.col) {
+                continue;
+            }
+            let at = loop {
+                let (i, &c) = columns.next()?;
+                let c = usize::from(c) - 1;
+                if c == w.col {
+                    break i;
+                }
+                if !self.constant(c) && !seen.contains(&c) {
+                    return None;
+                }
+            };
+            seen.push(w.col);
+            let o = idx.order.get(at).copied().unwrap_or_default();
+            let no_nulls = self.not_null(w.col);
+            let this = if o.desc == w.desc && (no_nulls || o.nulls_first == w.nulls_first) {
+                ScanOrder::Forward
+            } else if o.desc != w.desc && (no_nulls || o.nulls_first != w.nulls_first) {
+                ScanOrder::Backward
+            } else {
+                return None;
+            };
+            if *direction.get_or_insert(this) != this {
+                return None;
+            }
+        }
+        Some(direction.unwrap_or(ScanOrder::Forward))
+    }
+
+    /// The key ranges of `idx` that hold the rows that pass. An IN gives a
+    /// range for each of its values; only one is used, so that they do not
+    /// multiply.
+    fn bounds(&self, table: &RelationInfo, idx: &IndexInfo) -> Option<IndexBounds> {
         let cols: Vec<usize> = idx.columns.iter().map(|&c| usize::from(c) - 1).collect();
         let mut types = Vec::new();
         // The values of the leading columns, one set per range.
@@ -864,7 +1094,8 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
         let mut known = true;
         for &c in &cols {
             // A known value first: it can bound the scan.
-            let Some(eq) = conds
+            let Some(eq) = self
+                .conds
                 .iter()
                 .filter(|k| k.col == c && k.op == BinOp::Eq && !(k.list && listed))
                 .max_by_key(|k| (!k.list, k.known()))
@@ -900,7 +1131,7 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
         let next: Vec<&Cond> = match cols.get(eqs) {
             Some(&next) => {
                 types.push(key_type(table.columns[next].ty));
-                conds
+                self.conds
                     .iter()
                     .filter(|k| k.col == next && k.op != BinOp::Eq)
                     .collect()
@@ -908,17 +1139,19 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
             None => Vec::new(),
         };
         let mut ranged = !next.is_empty();
+        // Every condition on the column is false or NULL for a NULL.
+        let not_null = cols
+            .get(eqs)
+            .filter(|&&c| self.not_null(c))
+            .map(|_| idx.order.get(eqs).copied().unwrap_or_default());
         // Bounds to set when the subquery runs: a full scan of the index
         // until then (the filter rechecks every row).
         let mut ranges = vec![(Bound::Unbounded, Bound::Unbounded)];
         if known {
-            let Some(mut keyed) = fixed
+            let mut keyed = fixed
                 .into_iter()
                 .map(|f| Some((encode(&types[..eqs], &idx.order, &f)?, f)))
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
+                .collect::<Option<Vec<_>>>()?;
             keyed.sort_by(|a, b| a.0.cmp(&b.0));
             keyed.dedup_by(|a, b| a.0 == b.0);
             ranges.clear();
@@ -954,18 +1187,60 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
                     }
                 }
                 ranged &= bounded;
+                if let Some(order) = not_null {
+                    let mut fence = prefix.clone();
+                    fence.push(order.null_fence());
+                    if order.nulls_first {
+                        lower = tighter_lower(lower, Bound::Included(fence));
+                    } else {
+                        upper = tighter_upper(upper, Bound::Excluded(fence));
+                    }
+                }
                 ranges.push((lower, upper));
             }
         }
-        if eqs == 0 && !ranged && !partial {
+        Some(IndexBounds {
+            eqs,
+            listed,
+            ranged,
+            ranges,
+        })
+    }
+}
+
+/// Picks the index with the most leading columns fixed by equalities
+/// (rather one without an IN among them, then one with a range on the next
+/// column, then one that gives the order `want`). A partial index all of
+/// whose rows may be wanted serves without a condition on its columns, and is
+/// better than another as good: it has fewer entries.
+fn choose_index(
+    table: &RelationInfo,
+    indexes: &[IndexInfo],
+    filter: &Expr,
+    want: Option<&[OrderColumn]>,
+) -> Option<IndexChoice> {
+    let conds = Conditions::new(table, Some(filter));
+    let mut best = None;
+    let mut best_score = None;
+    for (pos, idx) in indexes.iter().enumerate() {
+        if !usable(idx, &conds.preds) {
             continue;
         }
-        let score = (eqs, !listed, ranged, partial);
-        if best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, (pos, ranges)));
+        let partial = idx.predicate.is_some();
+        let Some(b) = conds.bounds(table, idx) else {
+            continue;
+        };
+        if b.eqs == 0 && !b.ranged && !partial {
+            continue;
+        }
+        let order = want.and_then(|w| conds.index_order(idx, w));
+        let score = (b.eqs, !b.listed, b.ranged, order.is_some(), partial);
+        if best_score.is_none_or(|s| score > s) {
+            best_score = Some(score);
+            best = Some((pos, b.ranges, order));
         }
     }
-    best.map(|(_, c)| c)
+    best
 }
 
 /// Sets the key bounds of the index scans in `plan` (not in its
@@ -978,10 +1253,11 @@ pub fn bind_index_bounds(plan: &mut Plan) {
         index,
         ranges,
         filter: Some(f),
+        ..
     } = plan
-        && let Some((_, r)) = choose_index(table, std::slice::from_ref(index), f)
+        && let Some(b) = Conditions::new(table, Some(f)).bounds(table, index)
     {
-        *ranges = r;
+        *ranges = b.ranges;
     }
     for i in plan.inputs_mut() {
         bind_index_bounds(i);

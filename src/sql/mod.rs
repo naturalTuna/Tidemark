@@ -47,6 +47,8 @@ mod join_tests;
 #[cfg(test)]
 mod lock_tests;
 #[cfg(test)]
+mod order_tests;
+#[cfg(test)]
 mod prepared_tests;
 #[cfg(test)]
 mod savepoint_tests;

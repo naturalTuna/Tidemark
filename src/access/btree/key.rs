@@ -93,6 +93,15 @@ pub struct KeyOrder {
     pub nulls_first: bool,
 }
 
+impl KeyOrder {
+    /// The byte that parts the keys with a value in this column from those
+    /// with NULL: the latter are below it under NULLS FIRST, and not below
+    /// it under NULLS LAST.
+    pub fn null_fence(self) -> u8 {
+        if self.nulls_first { NOT_NULL } else { NULL }
+    }
+}
+
 /// Appends the encoding of `values` (one per attribute in `attrs`), all
 /// ascending.
 pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Result<()> {

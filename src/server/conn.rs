@@ -822,6 +822,9 @@ impl Conn {
                 }
                 if !session.interrupt().is_terminated() {
                     self.error(&e)?;
+                    // Now: a client may wait for it before it sends Sync,
+                    // and a Flush after the error is skipped.
+                    self.flush()?;
                 }
                 skipping = true;
             }

@@ -1669,6 +1669,12 @@ fn arrays_can_be_sent_in_binary() {
     let good = ints(&[Some(2), None, Some(5), Some(70)]);
     let r = extended(&mut c, sql, vec![1007], vec![Some(good.clone().into())]);
     assert_eq!(r[2], "D 2");
+    let oids: Vec<u8> = [1i32, 0, 26, 1, 1, 4, 8]
+        .iter()
+        .flat_map(|n| n.to_be_bytes())
+        .collect();
+    let r = extended(&mut c, sql, vec![1028], vec![Some(oids.into())]);
+    assert_eq!(r[2], "D 1");
     let empty: Vec<u8> = [0i32, 0, 23].iter().flat_map(|n| n.to_be_bytes()).collect();
     let r = extended(&mut c, sql, vec![1007], vec![Some(empty.into())]);
     assert_eq!(r[2], "D 0");
@@ -1716,6 +1722,7 @@ fn describe_infers_parameter_types() {
         ),
         ("SELECT * FROM t WHERE $1 IS NULL OR id = $1", "t [23]"),
         ("SELECT id FROM t WHERE b = ANY ($1::int8[])", "t [1016]"),
+        ("SELECT id FROM t WHERE id = ANY ($1::oid[])", "t [1028]"),
         ("SELECT id + $1 FROM t WHERE v LIKE $2", "t [23, 25]"),
         (
             "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.b = $1)",
@@ -1766,4 +1773,20 @@ fn describe_infers_parameter_types() {
     let r = describe(&mut c, "SELECT nope FROM t WHERE id = $1", vec![]);
     assert!(r.starts_with("E 42703"), "{r}");
     assert_eq!(show(&c.query("COMMIT")), ["C ROLLBACK", "Z I"]);
+}
+
+/// asyncpg sends Flush, not Sync, and waits for the answer.
+#[test]
+fn an_error_is_sent_before_sync() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    c.send(F::Parse(Parse::new(None, "SELECT nope".into(), vec![])));
+    c.send(F::Describe(Describe::new(b'S', None)));
+    c.send(F::Flush(pgwire::messages::extendedquery::Flush::new()));
+    let before = [c.recv().unwrap(), c.recv().unwrap()];
+    assert_eq!(show(&before), ["1", "t []"]);
+    let e = show(&[c.recv().expect("the error without a Sync")]);
+    assert!(e[0].starts_with("E 42703"), "{e:?}");
+    c.send(F::Sync(SyncMsg::new()));
+    assert_eq!(show(&c.until_ready()), ["Z I"]);
 }

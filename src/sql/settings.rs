@@ -1,6 +1,7 @@
 //! Session settings for SET / SHOW / RESET (DESIGN r15): a fixed list of
 //! PostgreSQL parameters. Settings take effect immediately and are not
-//! undone by ROLLBACK (unlike PostgreSQL).
+//! undone by ROLLBACK (unlike PostgreSQL). SET LOCAL lasts until the
+//! transaction ends.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -100,34 +101,66 @@ pub fn is_reported(name: &str) -> bool {
     )
 }
 
+/// The parameters SET, SHOW and RESET know, as SHOW ALL describes them.
+const PARAMETERS: &[(&str, &str)] = &[
+    (
+        "application_name",
+        "Name of the client application, shown in pg_stat_activity.",
+    ),
+    ("client_encoding", "Character encoding of the client."),
+    ("DateStyle", "Display format of dates and times."),
+    (
+        "deadlock_timeout",
+        "Time a lock wait lasts before deadlocks are looked for.",
+    ),
+    (
+        "default_transaction_isolation",
+        "Isolation level of new transactions.",
+    ),
+    (
+        "extra_float_digits",
+        "Accepted for clients; floats always print their shortest exact form.",
+    ),
+    (
+        "idle_in_transaction_session_timeout",
+        "Time a session may be idle in a transaction before it is closed (0: no limit).",
+    ),
+    (
+        "integer_datetimes",
+        "Whether dates and times are stored as integers.",
+    ),
+    ("IntervalStyle", "Display format of intervals."),
+    ("is_superuser", "Whether the user is a superuser."),
+    ("lock_timeout", "Longest wait for a lock (0: no limit)."),
+    ("max_connections", "Most connections at a time."),
+    ("search_path", "Accepted for clients; there are no schemas."),
+    ("server_encoding", "Character encoding of the database."),
+    (
+        "server_version",
+        "The PostgreSQL version the server behaves as.",
+    ),
+    (
+        "standard_conforming_strings",
+        "Whether backslashes in '...' are ordinary characters.",
+    ),
+    (
+        "statement_timeout",
+        "Longest time a statement may run (0: no limit).",
+    ),
+    ("TimeZone", "Time zone of the session."),
+    (
+        "transaction_isolation",
+        "Isolation level of the current transaction.",
+    ),
+];
+
 /// The canonical spelling of parameter `name` (case-insensitive), or
 /// 42704.
 pub fn canonical_name(name: &str) -> Result<&'static str> {
-    const NAMES: &[&str] = &[
-        "application_name",
-        "client_encoding",
-        "DateStyle",
-        "deadlock_timeout",
-        "default_transaction_isolation",
-        "extra_float_digits",
-        "idle_in_transaction_session_timeout",
-        "integer_datetimes",
-        "IntervalStyle",
-        "is_superuser",
-        "lock_timeout",
-        "max_connections",
-        "search_path",
-        "server_encoding",
-        "server_version",
-        "standard_conforming_strings",
-        "statement_timeout",
-        "TimeZone",
-        "transaction_isolation",
-    ];
-    NAMES
+    PARAMETERS
         .iter()
+        .map(|(n, _)| *n)
         .find(|n| n.eq_ignore_ascii_case(name))
-        .copied()
         .ok_or_else(|| {
             SqlError::new(
                 code::UNDEFINED_OBJECT,
@@ -203,7 +236,109 @@ fn parse_ms(name: &str, v: &str) -> Result<Duration> {
         .ok_or_else(|| invalid(name, v))
 }
 
+/// The settings of a transaction that ran SET LOCAL.
+#[derive(Debug)]
+pub struct LocalSettings {
+    /// What the session goes back to when the transaction ends.
+    base: Settings,
+    /// In the order they were set.
+    overrides: Vec<Override>,
+}
+
+#[derive(Debug)]
+struct Override {
+    name: &'static str,
+    value: Option<String>,
+    /// The number of savepoints open when it was set.
+    depth: usize,
+}
+
+impl LocalSettings {
+    pub fn new(base: Settings) -> Self {
+        Self {
+            base,
+            overrides: Vec::new(),
+        }
+    }
+
+    pub fn into_base(self) -> Settings {
+        self.base
+    }
+
+    /// The settings in effect.
+    fn effective(&self, defaults: &Settings) -> Result<Settings> {
+        let mut s = self.base.clone();
+        for o in &self.overrides {
+            s.set(o.name, o.value.as_deref(), defaults)?;
+        }
+        Ok(s)
+    }
+
+    /// SET LOCAL with `depth` savepoints open.
+    pub fn set_local(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        depth: usize,
+        defaults: &Settings,
+    ) -> Result<Settings> {
+        // Checked first: an invalid value must not stay.
+        let name = self.base.clone().set(name, value, defaults)?;
+        self.overrides.push(Override {
+            name,
+            value: value.map(str::to_owned),
+            depth,
+        });
+        self.effective(defaults)
+    }
+
+    /// SET or RESET, which also ends what SET LOCAL did to the parameter.
+    pub fn set(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        defaults: &Settings,
+    ) -> Result<Settings> {
+        let name = self.base.set(name, value, defaults)?;
+        self.overrides.retain(|o| o.name != name);
+        self.effective(defaults)
+    }
+
+    /// Undoes the SET LOCALs since the savepoint that ROLLBACK TO went back
+    /// to; `depth` savepoints are open, with that one.
+    pub fn roll_back(&mut self, depth: usize, defaults: &Settings) -> Result<Settings> {
+        self.overrides.retain(|o| o.depth < depth);
+        self.effective(defaults)
+    }
+
+    /// RELEASE left `depth` savepoints open.
+    pub fn release(&mut self, depth: usize) {
+        for o in &mut self.overrides {
+            o.depth = o.depth.min(depth);
+        }
+    }
+
+    pub fn adopt(&mut self, defaults: &Settings) {
+        self.base.adopt(defaults);
+    }
+}
+
 impl Settings {
+    /// The name, value and description of every parameter (SHOW ALL).
+    pub fn show_all(
+        &self,
+        current_isolation: Option<Isolation>,
+        max_connections: usize,
+    ) -> Result<Vec<[String; 3]>> {
+        PARAMETERS
+            .iter()
+            .map(|(n, description)| {
+                let (n, v) = self.show(n, current_isolation, max_connections)?;
+                Ok([n.to_owned(), v, (*description).to_owned()])
+            })
+            .collect()
+    }
+
     /// SET `name` = `value` (`None`: DEFAULT / RESET to `defaults`).
     /// Returns the parameter's canonical name.
     pub fn set(

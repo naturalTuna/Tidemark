@@ -37,7 +37,7 @@ use super::params::{self, CachedPlan, ParamType, PlanCache};
 use super::plan::{OutCol, Plan};
 use super::planner;
 use super::sequence::{self, SessionSequences};
-use super::settings::{self, ServerSetting, Settings};
+use super::settings::{self, LocalSettings, ServerSetting, Settings};
 use super::sysviews;
 use super::writer::{TableWriter, Writer};
 use crate::access::btree::BTree;
@@ -127,6 +127,7 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             | Utility::SetTransaction(_)
             | Utility::Set { .. }
             | Utility::Show(_)
+            | Utility::ShowAll
             | Utility::Reset(_) => return None,
             Utility::CreateTable { .. } => "CREATE TABLE",
             Utility::DropTable { .. } => "DROP TABLE",
@@ -361,6 +362,8 @@ impl Database {
             cancel_key,
             params: RefCell::new(None),
             sequences: Arc::default(),
+            local: None,
+            reports: Vec::new(),
         }
     }
 
@@ -457,11 +460,11 @@ fn bool_result(column: String, v: bool) -> QueryResult {
     }
 }
 
-fn text_columns(names: impl IntoIterator<Item = String>) -> Vec<OutCol> {
+fn text_columns<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Vec<OutCol> {
     names
         .into_iter()
         .map(|name| OutCol {
-            name,
+            name: name.into(),
             ty: crate::types::DataType::Text,
         })
         .collect()
@@ -540,6 +543,8 @@ enum State {
     Failed(Option<Box<Transaction>>),
 }
 
+const SHOW_ALL_COLUMNS: [&str; 3] = ["name", "setting", "description"];
+
 const FAILED_BLOCK: &str =
     "current transaction is aborted, commands ignored until end of transaction block";
 
@@ -549,6 +554,10 @@ pub struct Session {
     db: Arc<Database>,
     state: State,
     settings: Settings,
+    /// While a transaction with SET LOCAL is open.
+    local: Option<LocalSettings>,
+    /// Parameters to report to the client that no result carries.
+    reports: Vec<(String, String)>,
     /// The database's `generation` that `settings` follows.
     generation: u64,
     user: String,
@@ -671,6 +680,12 @@ impl Session {
     /// Ends the message group: commits its implicit transaction if `ok`,
     /// else rolls it back. An explicit block stays as it is.
     pub fn end_group(&mut self, ok: bool) -> Result<()> {
+        let r = self.end_implicit(ok);
+        self.end_local()?;
+        r
+    }
+
+    fn end_implicit(&mut self, ok: bool) -> Result<()> {
         self.group = None;
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Implicit(t) if ok => {
@@ -745,7 +760,11 @@ impl Session {
         let generation = self.db.generation.load(Ordering::SeqCst);
         if generation != self.generation {
             self.generation = generation;
-            self.settings.adopt(&self.db.default_settings());
+            let defaults = self.db.default_settings();
+            self.settings.adopt(&defaults);
+            if let Some(l) = &mut self.local {
+                l.adopt(&defaults);
+            }
         }
         // From here to end_statement a cancel request applies.
         self.interrupt.begin();
@@ -828,6 +847,73 @@ impl Session {
         t
     }
 
+    /// SET, or SET LOCAL with `local` savepoints open.
+    fn set(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        local: Option<usize>,
+        defaults: &Settings,
+    ) -> Result<()> {
+        match (&mut self.local, local) {
+            (None, None) => {
+                self.settings.set(name, value, defaults)?;
+            }
+            (Some(l), None) => self.settings = l.set(name, value, defaults)?,
+            (l, Some(depth)) => {
+                let new = match l {
+                    Some(l) => l.set_local(name, value, depth, defaults)?,
+                    None => {
+                        let mut new = LocalSettings::new(self.settings.clone());
+                        let s = new.set_local(name, value, depth, defaults)?;
+                        *l = Some(new);
+                        s
+                    }
+                };
+                self.settings = new;
+            }
+        }
+        self.show_application_name();
+        Ok(())
+    }
+
+    fn show_application_name(&self) {
+        let app = self.settings.application_name.clone();
+        self.db
+            .activity
+            .update(self.pid, |b| b.application_name = app);
+    }
+
+    /// Goes from the settings SET LOCAL made to `to`, telling the client
+    /// about the parameters it follows.
+    fn leave_local(&mut self, to: Settings) -> Result<()> {
+        for name in ["application_name", "DateStyle"] {
+            let (n, v) = to.show(name, None, 0)?;
+            if self.settings.show(name, None, 0)?.1 != v {
+                self.reports.push((n.to_owned(), v));
+            }
+        }
+        self.settings = to;
+        self.show_application_name();
+        Ok(())
+    }
+
+    /// Ends what SET LOCAL did, once no transaction is open.
+    fn end_local(&mut self) -> Result<()> {
+        if matches!(self.state, State::Idle)
+            && let Some(l) = self.local.take()
+        {
+            self.leave_local(l.into_base())?;
+        }
+        Ok(())
+    }
+
+    /// Parameters that changed other than by a statement's result, to be
+    /// reported before ReadyForQuery.
+    pub fn take_reports(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.reports)
+    }
+
     /// SET, SHOW, and RESET (`txn`: the open block's transaction, which
     /// picks up a new lock_timeout at once).
     fn session_command(
@@ -837,12 +923,21 @@ impl Session {
     ) -> Result<QueryResult> {
         let defaults = self.db.default_settings();
         let r = match u {
-            Utility::Set { name, value } => {
-                let name = self.settings.set(name, value.as_deref(), &defaults)?;
-                let app = self.settings.application_name.clone();
-                self.db
-                    .activity
-                    .update(self.pid, |b| b.application_name = app);
+            Utility::Set {
+                name,
+                value,
+                local: true,
+            } if txn.is_none() => {
+                self.settings
+                    .clone()
+                    .set(name, value.as_deref(), &defaults)?;
+                QueryResult::tag("SET")
+                    .with_notice("WARNING: SET LOCAL can only be used in transaction blocks")
+            }
+            Utility::Set { name, value, local } => {
+                let depth = txn.as_ref().map_or(0, |t| t.savepoint_depth());
+                self.set(name, value.as_deref(), local.then_some(depth), &defaults)?;
+                let name = settings::canonical_name(name)?;
                 let mut r = QueryResult::tag("SET");
                 if settings::is_reported(name) {
                     let (n, v) = self.settings.show(name, None, 0)?;
@@ -854,7 +949,8 @@ impl Session {
                 let mut r = QueryResult::tag("RESET");
                 match name {
                     Some(n) => {
-                        let name = self.settings.set(n, None, &defaults)?;
+                        self.set(n, None, None, &defaults)?;
+                        let name = settings::canonical_name(n)?;
                         if settings::is_reported(name) {
                             let (n, v) = self.settings.show(name, None, 0)?;
                             r.reports.push((n.to_owned(), v));
@@ -862,6 +958,7 @@ impl Session {
                     }
                     None => {
                         self.settings = defaults;
+                        self.local = None;
                         self.db
                             .activity
                             .update(self.pid, |b| b.application_name = String::new());
@@ -881,6 +978,19 @@ impl Session {
                         ty: crate::types::DataType::Text,
                     }],
                     rows: vec![vec![Value::Text(v)]],
+                    ..QueryResult::tag("SHOW")
+                }
+            }
+            Utility::ShowAll => {
+                let iso = txn.as_ref().map(|t| t.isolation());
+                let rows = self.settings.show_all(iso, self.db.max_connections())?;
+                QueryResult {
+                    copy_out: None,
+                    columns: text_columns(SHOW_ALL_COLUMNS),
+                    rows: rows
+                        .into_iter()
+                        .map(|r| r.into_iter().map(Value::Text).collect())
+                        .collect(),
                     ..QueryResult::tag("SHOW")
                 }
             }
@@ -966,6 +1076,9 @@ impl Session {
                     name: n.to_ascii_lowercase(),
                     ty: crate::types::DataType::Text,
                 }]));
+            }
+            Kind::Utility(Utility::ShowAll) => {
+                return Ok(Some(text_columns(SHOW_ALL_COLUMNS)));
             }
             Kind::Utility(Utility::SwitchWal { columns }) => {
                 return Ok(Some(text_columns(columns)));
@@ -1096,6 +1209,7 @@ impl Session {
         self.interrupt.arm(self.settings.statement_timeout);
         let mut r = self.run_statement(stmt, input);
         self.interrupt.disarm();
+        self.end_local()?;
         if let Ok(q) = &mut r {
             q.notices.extend(self.interrupt.take_warnings());
         }
@@ -1197,6 +1311,13 @@ impl Session {
     }
 
     fn run_kind(&mut self, kind: Kind<'_>) -> Result<QueryResult> {
+        if matches!(self.state, State::Idle)
+            && matches!(kind, Kind::Utility(Utility::Set { local: true, .. }))
+            && self.group.is_some_and(|g| g.multi)
+        {
+            // It applies to the implicit transaction of the message.
+            self.state = State::Implicit(Box::new(self.begin(None)));
+        }
         let state = std::mem::replace(&mut self.state, State::Idle);
         let (state, kind) = match (state, kind) {
             (State::Implicit(t), kind) => return self.run_implicit(t, kind),
@@ -1314,6 +1435,9 @@ impl Session {
             }
             (State::Block(mut t), Kind::Utility(Utility::Release(name))) => {
                 let r = t.release_savepoint(&name);
+                if let Some(l) = &mut self.local {
+                    l.release(t.savepoint_depth());
+                }
                 self.state = State::Block(t);
                 match r {
                     Ok(()) => Ok(QueryResult::tag("RELEASE")),
@@ -1371,7 +1495,12 @@ impl Session {
                 .with_notice("WARNING: SET TRANSACTION can only be used in transaction blocks")),
             (
                 State::Block(mut t),
-                Kind::Utility(u @ (Utility::Set { .. } | Utility::Show(_) | Utility::Reset(_))),
+                Kind::Utility(
+                    u @ (Utility::Set { .. }
+                    | Utility::Show(_)
+                    | Utility::ShowAll
+                    | Utility::Reset(_)),
+                ),
             ) => {
                 let r = self.session_command(Some(&mut t), &u);
                 self.state = State::Block(t);
@@ -1382,7 +1511,12 @@ impl Session {
             }
             (
                 State::Idle,
-                Kind::Utility(u @ (Utility::Set { .. } | Utility::Show(_) | Utility::Reset(_))),
+                Kind::Utility(
+                    u @ (Utility::Set { .. }
+                    | Utility::Show(_)
+                    | Utility::ShowAll
+                    | Utility::Reset(_)),
+                ),
             ) => self.session_command(None, &u),
             (State::Block(t), Kind::Utility(Utility::Vacuum { .. })) => {
                 self.state = State::Block(t);
@@ -1777,6 +1911,12 @@ impl Session {
     fn rollback_to(&mut self, mut t: Box<Transaction>, name: &str) -> Result<QueryResult> {
         match crate::access::undo::rollback_to_savepoint(self.db.catalog.pool(), &mut t, name) {
             Ok(()) => {
+                let depth = t.savepoint_depth();
+                if let Some(l) = &mut self.local {
+                    let to = l.roll_back(depth, &self.db.default_settings())?;
+                    self.leave_local(to)?;
+                    t.set_policy(self.policy());
+                }
                 self.state = State::Block(t);
                 Ok(QueryResult::tag("ROLLBACK"))
             }
@@ -2201,6 +2341,7 @@ impl Session {
             | Utility::BaseBackup { .. }
             | Utility::Set { .. }
             | Utility::Show(_)
+            | Utility::ShowAll
             | Utility::Reset(_) => Err(SqlError::internal(
                 "transaction control or VACUUM inside a statement",
             )),

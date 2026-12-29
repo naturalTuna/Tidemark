@@ -261,7 +261,10 @@ impl Conn {
         self.send(B::ErrorResponse(ErrorResponse::new(fields)))
     }
 
-    fn ready(&mut self, session: &Session) -> Result<()> {
+    fn ready(&mut self, session: &mut Session) -> Result<()> {
+        for (n, v) in session.take_reports() {
+            self.send(B::ParameterStatus(ParameterStatus::new(n, v)))?;
+        }
         let status = match session.status() {
             'T' => TransactionStatus::Transaction,
             'E' => TransactionStatus::Error,
@@ -664,7 +667,7 @@ impl Conn {
             pid,
             SecretKey::I32(session.cancel_key()),
         )))?;
-        self.ready(&session)?;
+        self.ready(&mut session)?;
         Ok(Some(session))
     }
 

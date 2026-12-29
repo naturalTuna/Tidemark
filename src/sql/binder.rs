@@ -251,12 +251,14 @@ pub enum Utility {
     Vacuum {
         table: Option<String>,
     },
-    /// SET name = value (`None`: DEFAULT).
+    /// SET [LOCAL] name = value (`None`: DEFAULT).
     Set {
+        local: bool,
         name: String,
         value: Option<String>,
     },
     Show(String),
+    ShowAll,
     /// RESET name, or RESET ALL (`None`).
     Reset(Option<String>),
     /// `SELECT pg_switch_wal()` or `SELECT ... FROM pg_switch_wal()`;
@@ -1081,19 +1083,13 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             hivevar: false,
             variable,
             values,
-        }) => {
-            if matches!(scope, Some(ast::ContextModifier::Local)) {
-                return Err(SqlError::unsupported("SET LOCAL"));
-            }
-            Utility::Set {
-                name: object_name(variable)?,
-                value: set_value(values)?,
-            }
-        }
-        S::Set(ast::Set::SetTimeZone {
-            local: false,
-            value,
         }) => Utility::Set {
+            local: matches!(scope, Some(ast::ContextModifier::Local)),
+            name: object_name(variable)?,
+            value: set_value(values)?,
+        },
+        S::Set(ast::Set::SetTimeZone { local, value }) => Utility::Set {
+            local: *local,
             name: "TimeZone".to_owned(),
             value: set_value(std::slice::from_ref(value))?,
         },
@@ -1105,7 +1101,9 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             let name = match words.join(" ").as_str() {
                 "transaction isolation level" => "transaction_isolation".to_owned(),
                 "time zone" => "TimeZone".to_owned(),
-                "all" => return Err(SqlError::unsupported("SHOW ALL")),
+                "all" => {
+                    return Ok(Kind::Utility(Utility::ShowAll));
+                }
                 _ if variable.len() == 1 => ident(&variable[0]),
                 _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
             };

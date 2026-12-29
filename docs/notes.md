@@ -118,6 +118,42 @@ buffer manager, listed here in case DESIGN should name it.
 - Not done: a spread checkpoint (PG's checkpoint_completion_target). A
   normal checkpoint now writes in a shorter, heavier burst.
 
+### Joins, types and session details (resume point 36)
+
+Decided by recommendation (2026-12-29) in a batch the user approved, to
+move into DESIGN when the user says so. It replaces these lines there:
+"SET LOCAL은 0A000" (r15), ALTER SEQUENCE, OWNED BY and smallserial being
+out of scope (r43), and timestamptz not existing.
+
+- Joins: a scope column holds its value as an expression over the joined
+  row. A column merged by USING is the left one, the right one in a RIGHT
+  JOIN, COALESCE of both in a FULL JOIN. RIGHT and FULL are run by the
+  same two nodes as LEFT, which remember the matched right rows.
+  FULL JOIN on any condition works (PostgreSQL: 0A000 unless merge- or
+  hash-joinable).
+- IN lists: one key range per value; at most one list bounds a scan, so
+  ranges do not multiply. PostgreSQL 17+ uses several.
+- smallint, date, timestamptz, uuid, bytea keep PostgreSQL's OIDs, text
+  and binary formats. date is days and timestamptz microseconds since
+  2000-01-01. TimeZone stays fixed to UTC, so timestamptz prints `+00`,
+  and casts between timestamp and timestamptz keep the number.
+- A date converts to timestamp and timestamptz implicitly, timestamp to
+  timestamptz too, back by assignment, as in PostgreSQL. `now()` and
+  `current_timestamp` stay `timestamp` (r34): open whether they become
+  timestamptz now that the type exists (PostgreSQL's type; it would
+  change the result type clients see).
+- Index keys: uuid as its bytes; bytea with 0x00 as 0x00 0xFF and the end
+  as 0x00 0x01, which keeps prefixes first.
+- gen_random_uuid() is version 4 from /dev/urandom, and volatile like
+  nextval(). A CTE that calls it can be referenced once.
+- ALTER SEQUENCE takes AccessExclusive (PostgreSQL ShareRowExclusive) and
+  writes a new file unless only OWNED BY changes, so ROLLBACK restores
+  the old state. sqlparser does not parse it: `sql::sequence` does, and
+  carries it in an AlterTable node of a kind the dialect never gives.
+- SET LOCAL ends with the transaction, and ROLLBACK TO undoes those since
+  the savepoint. Plain SET stays non-transactional (r15). A changed
+  application_name or DateStyle is reported before ReadyForQuery.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

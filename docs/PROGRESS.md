@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-29 (윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-29 (조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -327,9 +327,21 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    검증: PG 18의 답을 고정한 비교 테스트(`window_tests.rs`, `alter_tests.rs`, `sequence_tests.rs`). 실제 서버에 ALTER TABLE과 `nextval`을 걸어 두고 `kill -9`와 복구를 42회 반복(2회 실행, 확인된 ALTER 문장 46개, 시퀀스 값 752개): 컬럼은 마지막 ALTER의 앞 또는 뒤 상태였고 행 수는 그대로였으며, 시퀀스 값은 되풀이되지 않았다. 제약은 따로 40회 반복(ADD/DROP CONSTRAINT 352개): 복구 뒤 통째로 있거나 없었고, 있으면 위반 행을 거절했다. 프로세스 종료만 본 것이고 전원 차단은 시험하지 않았다.
    동작이 바뀐 것: 중복 행 위의 CREATE UNIQUE INDEX는 이제 PG 문구(`could not create unique index`, 23505)로 실패한다.
    테스트 수정: `statement_timeout_and_pg_sleep`이 전체 테스트 중 1회 실패했다. timeout까지 여유가 40ms뿐이었고 단독 69회는 모두 통과했다. 부하 중 지연으로 추정하고(실패 순간의 지연은 재지 못함) 여유를 900ms로 넓혔다. `concurrent_user_changes`도 1회 실패했다. 둘째 스레드가 50ms 안에 시작한다고 가정한 테스트였다(80ms 늦추면 같은 값으로 실패, 대기를 확인하고 진행하면 365회 모두 통과). 같은 방식의 테스트 5곳이 이제 잠금 대기가 보일 때까지 기다린다.
-   남은 한계: 윈도 입력은 전부 메모리, 시작이 움직이는 프레임은 행마다 다시 계산. RANGE offset·GROUPS·EXCLUDE 없음. 기본값 있는 ADD COLUMN과 DROP COLUMN은 테이블을 다시 쓰고, 그보다 오래된 Snapshot Isolation 트랜잭션은 빈 테이블을 본다(DROP COLUMN은 PG와 다름). ALTER COLUMN TYPE, NOT VALID, ALTER SEQUENCE, OWNED BY, smallserial 없음. 시퀀스 함수를 부르는 CTE는 한 번만 참조할 수 있다.
+   남은 한계: 윈도 입력은 전부 메모리, 시작이 움직이는 프레임은 행마다 다시 계산. RANGE offset·GROUPS·EXCLUDE 없음. 기본값 있는 ADD COLUMN과 DROP COLUMN은 테이블을 다시 쓰고, 그보다 오래된 Snapshot Isolation 트랜잭션은 빈 테이블을 본다(DROP COLUMN은 PG와 다름). ALTER COLUMN TYPE, NOT VALID 없음(ALTER SEQUENCE, OWNED BY, smallserial은 36번에서 해소). 시퀀스 함수를 부르는 CTE는 한 번만 참조할 수 있다.
    전체 테스트 728개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) pg_catalog/information_schema 일부와 `pg_get_serial_sequence`(도구·ORM 접속), (2) 기본 설정에서 PG와 지연 분포 비교, (3) RIGHT/FULL JOIN과 USING, (4) ALTER COLUMN TYPE.
+
+36. (완료, 2026-12-29) 빨리 끝나는 SQL 기능 10단위. 세부 규칙은 docs/notes.md "Joins, types and session details (resume point 36)"(DESIGN 반영 대기). 데이터 디렉터리 형식은 그대로다.
+   - 조인: `RIGHT`/`FULL JOIN`, `USING`, `NATURAL`, 괄호로 묶은 조인. FULL JOIN은 어떤 조건이든 된다(PG는 merge·hash가 안 되는 조건을 거절).
+   - `IN (상수, ...)`이 인덱스를 쓴다(값마다 범위 하나, 인덱스마다 목록 하나). 정수 컬럼은 더 넓은 정수와 비교해도 인덱스를 쓴다.
+   - 타입: `SMALLINT`/`SMALLSERIAL`, `DATE`(`date ± 정수`, `date - date`, `current_date`), `TIMESTAMPTZ`(UTC 고정, 입력의 `+09`·`Z` 등을 변환), `UUID`(`gen_random_uuid()`), `BYTEA`(hex·escape 입력, `encode`/`decode`, `||`, `substring`). 모두 인덱스 키, 바이너리 프로토콜, COPY 텍스트에서 쓸 수 있다.
+   - `ALTER SEQUENCE`(RESTART와 CREATE의 모든 옵션, `OWNED BY`)와 `CREATE SEQUENCE ... OWNED BY`. 트랜잭션을 롤백하면 되돌아간다.
+   - `SET LOCAL`(savepoint 롤백 포함), `SHOW ALL`.
+   검증: PG 18.3의 답을 고정한 비교 테스트(`join_tests.rs`, `type_tests.rs`, `sequence_tests.rs`); 뺀 문장은 PG와 다른 것뿐이다(아래 한계). 부하·크래시 반복은 따로 하지 않았다.
+   원인 미확인: 전체 검사 중 `commits_wait_for_the_standby_as_the_replication_mode_asks`가 1회 실패했다(얼린 대기 사본을 기다려야 할 커밋이 sync_timeout보다 일찍 끝남, tests/standby.rs). `kill -STOP`이 스레드가 다 멈추기 전에 돌아오는 것은 측정했다(771회 중 765회, 최대 44ms). 그러나 같은 상황을 124회 반복해도 이른 커밋은 없어서 이것이 원인인지는 모른다. 테스트는 이제 다 멈춘 것을 확인하고 진행하며, 실패하면 두 서버의 로그를 출력한다.
+   남은 한계: `date`·`timestamp`의 infinity, `today` 같은 입력, 시간대 이름(UTC·GMT 제외), `12:00 PM`·`1200` 같은 시각 표기, `AT TIME ZONE`, interval 없음. `now()`는 여전히 `timestamp`(r34)라 `date_trunc(text, date)`는 timestamptz, `now()`는 timestamp로 나온다. `uuid`의 min/max 없음(PG 18도 없음). bytea와 정수의 변환, bytea의 LIKE·string_agg·reverse 없음. 배열 없음. `ALTER SEQUENCE`의 RENAME·OWNER TO·SET 없음.
+   전체 테스트 744개(vCPU 0,1; fencing은 `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
+   다음 추천(묶음 2, 승인 대기): CHAR(n), ALTER COLUMN TYPE, CREATE/DROP VIEW, 인덱스 DESC, 부분 인덱스, VALID UNTIL·접속 수 제한, TRUNCATE 권한, pg_stat_replication에서 reader 구분, GitHub Actions CI.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -666,7 +678,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 크래시 당시 진행 중이던 CREATE의 파일은 고아로 남는다 (PG와 같은 한계).
 - unique 오류 후 트랜잭션은 abort해야 한다 (넣은 heap 행이 남음). (37번에서 완화) savepoint가 있으면 ROLLBACK TO로 되돌리고 블록을 이어 간다.
 - (9단계에서 해소) SQL DDL.
-- SQL 미지원: RIGHT/FULL JOIN, USING/NATURAL. (윈도 함수·ALTER TABLE·시퀀스는 재개 지점 35번에서 해소, 서브쿼리·CTE·UNION·EXPLAIN은 r35, RETURNING은 재개 지점 34번에서 해소)
+- SQL: `USING (...) AS 별칭` 없음, 한 인덱스에 IN 목록 둘 이상은 쓰지 않음. (RIGHT/FULL JOIN, USING/NATURAL은 재개 지점 36번에서 해소, 윈도 함수·ALTER TABLE·시퀀스는 재개 지점 35번에서 해소, 서브쿼리·CTE·UNION·EXPLAIN은 r35, RETURNING은 재개 지점 34번에서 해소)
 - 제약: (ALTER TABLE ADD/DROP CONSTRAINT는 재개 지점 35번에서 해소) CHECK/DEFAULT는 문장마다 텍스트를 다시 파싱·바인딩한다 (캐시 없음). 이름 길이 63바이트 절단 없음. UNIQUE NULLS NOT DISTINCT 미지원.
 - 열 목록 없는 `INSERT INTO t SELECT * FROM 더 좁은 테이블`은 PG와 달리 오류 (VALUES와 명시적 select 목록은 PG처럼 앞 컬럼만 채움).
 - FK: NO ACTION도 행 단위 즉시 검사 (PG는 문장 끝 검사라 `UPDATE p SET id = id + 1`처럼 키를 밀어내는 문장이 PG에서는 되고 여기서는 실패할 수 있음, r13). 자식 쪽 검사도 행 단위라 한 INSERT 안에서 뒤 행을 참조하는 앞 행은 실패. MATCH FULL, DEFERRABLE 없음. 자식 인덱스가 없으면 부모 삭제마다 자식 전체 스캔.
@@ -681,16 +693,15 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 인덱스 스캔은 시작할 때 범위의 TID를 모두 모은다. hash join/집계/정렬/nested loop의 내부 입력은 전부 메모리 (r11).
 - 결과는 문장 단위로 모두 모은 뒤 반환한다 (extended의 max_rows도 다 실행한 결과를 나눠 보냄).
 - NOTICE/WARNING은 문자열 목록을 서버가 NoticeResponse로 바꾼다 (SQLSTATE는 01000/00000 고정).
-- 플래너는 Project/Aggregate 위의 조건을 내려보내지 않는다. 인덱스 선택은 `컬럼 op 상수` 형태만 (IN, IS NULL, 타입 변환된 컬럼 제외).
-- UPDATE는 HOT 없이 모든 인덱스에 새 엔트리를 넣는다.
+- 플래너는 Project/Aggregate 위의 조건을 내려보내지 않는다. 인덱스 선택은 `컬럼 op 상수`와 `컬럼 IN (상수, ...)`(인덱스마다 목록 하나, 재개 지점 36번)만. IS NULL과 타입 변환된 컬럼은 제외하되, 정수 컬럼을 더 넓은 정수와 비교하는 것은 된다.
+- (해소, 2026-12-16) HOT 갱신(DESIGN r35). 인덱스 키가 바뀌거나 같은 페이지에 자리가 없으면 모든 인덱스에 새 엔트리를 넣는다.
 - lock manager는 전역 mutex 하나 (PG는 16 파티션). 행 갱신 대기는 공정성 보장 없음 (r7).
-- CLOG 잘라내기 없음.
 - 크래시 한 번마다 인덱스 엔트리 없는 미커밋 heap 행이 남을 수 있음 (보이지 않음, vacuum 대상).
 - TOAST 없음 (튜플은 한 페이지 이내).
 - smgr DROP 레코드 없음.
 - 복제 모드(r24): 동기 대상은 따라잡은 대기 사본 중 아무나 하나(이름별 우선순위 없음). 커밋 대기는 문장 취소·statement_timeout으로 멈출 수 있다(27번, 커밋은 로컬에 남고 WARNING). 기다리던 중 운영 노드가 죽으면 그 커밋은 재기동 뒤 로컬에 커밋되어 있다(PG와 같음). 강등된 동안의 커밋은 대기 사본에 없을 수 있다. replication_mode는 재시작해야 바뀐다.
 - fencing(r25, 18번 단위 3까지): 검사는 StorageBackend를 지나는 쓰기만 본다 — 아카이브 디렉터리와 베이스 백업 디렉터리 쓰기는 검사하지 않는다(옛 운영 노드의 아카이브는 r17의 내용 비교가 검출). 대기 사본은 lease 없이 쓴다(받은 WAL의 재생). lease 없이는 종료 체크포인트도 쓰지 못해, witness가 죽은 채 lease가 만료된 운영 노드의 정상 종료는 abort로 끝난다(다음 기동이 복구). ha 모드에서는 수동 승격이 없다(`tidemark promote` 거절, promote 파일 무시): 전환은 운영 노드의 정상 종료로 한다. 따라서 sync 대기 사본이 붙은 운영 노드는 설정 변경을 위한 재시작도 전환이 된다. 대기 사본의 heartbeat 주기는 1초 고정이다. witness가 재시작하면 sync 목록과 resign을 잊어, leader가 다시 갱신할 때까지 자동 승격이 없다. 강등 확인을 기다리는 커밋은 witness에 닿지 못하면 lease 만료(다음 쓰기의 abort)까지 풀리지 않는다.
-- 전환(r22, r23): 수동만(자동 전환과 fencing은 18단계). pg_rewind 없음: 크래시한 옛 운영 노드와 분기점을 넘은 대기 사본은 새 베이스 백업으로 만든다. 실행 중 primary_address 변경 없음(재시작). 운영 노드의 종료는 연결된 대기 사본만 기다린다. replay_lsn 피드백은 메시지에 답할 때만 가서 한가한 운영 노드에서는 keepalive 주기만큼 늦다.
+- 전환(r22, r23): 수동만(자동 전환과 fencing은 18단계). 크래시한 옛 운영 노드와 분기점을 넘은 대기 사본은 `tidemark rewind`(38번)나 새 베이스 백업으로 만든다. 실행 중 primary_address 변경 없음(재시작). 운영 노드의 종료는 연결된 대기 사본만 기다린다. replay_lsn 피드백은 메시지에 답할 때만 가서 한가한 운영 노드에서는 keepalive 주기만큼 늦다.
 - 백업·PITR(r16): 베이스 백업은 서버 쪽 디렉터리에만 쓴다(네트워크 백업은 15단계 이후), 한 번에 하나. pg_current_wal_lsn()·pg_switch_wal()은 pg_lsn이 없어 text. `SELECT tidemark_base_backup('x')`는 PG의 레코드 한 컬럼 대신 세 컬럼. 아카이브 복구 중 세그먼트는 아카이브를 우선한다. 아카이브 정리(오래된 세그먼트 삭제)는 운영자가 한다. `--archive` 없이 복원한 두 클러스터는 같은 timeline이 될 수 있다 (같은 아카이브에 쓰면 r17로 검출만 함).
 - WAL: insert lock 하나, flush 시 버퍼 복사, 메모리 버퍼 상한 없음.
 - 버퍼 풀 크기 검사는 세션당 16 pin 추정에 기댄다 (측정한 상한 아님; B+Tree insert는 레벨당 약 2개 pin).
@@ -699,6 +710,6 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 복제(r19~r21): async만 (sync는 17단계). 전송은 암호화하지 않는다. 슬롯 없음: 끊긴 대기 사본의 세그먼트는 보존하지 않고, 실행 중인 대기 사본은 아카이브로 출처를 바꾸지 않는다(재시작 필요). 대기 사본은 읽기 질의를 받지 않는다(hot standby는 3단계). 대기 사본 쪽 아카이브·연쇄 복제 없음. restartpoint 동안 재생이 멈춘다. pg_stat_replication의 LSN은 text이고 sender는 pg_stat_activity에 없다.
 - 서버(r15, r33, r34, r36): TLS는 ssl = on일 때만, 클라이언트 포트만(36번). 프로토콜 3.0만. 인증은 trust/SCRAM(25번). 문장 취소·statement_timeout은 27번에서 해소. COPY는 35번(r36 [COPY]: binary·PROGRAM 없음, 행 단위 삽입). pg_catalog·information_schema 없음(tm_* 뷰와 SHOW TABLES/DESCRIBE만, psql `\d`와 JDBC 메타데이터 조회 불가). prepared 문장은 바인딩 결과를 재사용(30번). 파라미터 타입은 추론하지 않음(ParameterDescription은 지정 없으면 text). 완료된 포털 재실행은 EmptyQueryResponse. 남은 행이 정확히 max_rows면 PG와 달리 바로 CommandComplete.
 - `listen_addresses='*'`는 0.0.0.0만 받는다 (IPV6_V6ONLY를 설정할 수 없어 [::] bind가 실패, 로그만 남김). startup의 알 수 없는 파라미터는 FATAL 42704. database/user 이름은 검사하지 않음.
-- SET은 롤백되지 않음, SET LOCAL과 SHOW ALL 없음. pg_locks의 FK 키 잠금은 locktype 'key'(PG에 없음). pg_stat_activity에 backend_type 등 없음. 내장 세션(db.session())도 목록에 보인다.
+- SET은 롤백되지 않음(SET LOCAL과 SHOW ALL은 재개 지점 36번에서 해소). pg_locks의 FK 키 잠금은 locktype 'key'(PG에 없음). pg_stat_activity에 backend_type 등 없음. 내장 세션(db.session())도 목록에 보인다.
 - 종료 시 실행 중인 문장은 끝날 때까지 최대 5초 기다리고, 그 뒤에는 남겨 둔 채 체크포인트 후 종료 (미완료 트랜잭션은 다음 기동 시 복구가 abort).
 - 커밋 `f6fbe37`은 컴파일되지 않는 tests/psql.rs를 담았다 (검사 실패를 확인하지 않고 커밋; 다음 커밋 `ce2a1ab`이 수정).

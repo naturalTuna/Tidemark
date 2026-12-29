@@ -520,6 +520,11 @@ impl Transaction {
         });
     }
 
+    /// How many savepoints are open.
+    pub fn savepoint_depth(&self) -> usize {
+        self.savepoints.len()
+    }
+
     /// Position of the newest savepoint named `name`.
     fn find_savepoint(&self, name: &str) -> Result<usize> {
         self.savepoints

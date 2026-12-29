@@ -50,6 +50,8 @@ mod savepoint_tests;
 #[cfg(test)]
 mod sequence_tests;
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod subquery_tests;
 #[cfg(test)]
 mod tests;

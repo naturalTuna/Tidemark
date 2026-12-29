@@ -1616,10 +1616,6 @@ fn set_show_reset() {
     assert_eq!(fails(&mut s, "SET nope = 1").code, code::UNDEFINED_OBJECT);
     assert_eq!(fails(&mut s, "SHOW nope").code, code::UNDEFINED_OBJECT);
     assert_eq!(
-        fails(&mut s, "SET LOCAL lock_timeout = 1").code,
-        code::FEATURE_NOT_SUPPORTED
-    );
-    assert_eq!(
         fails(&mut s, "SET client_encoding = 'LATIN1'").code,
         code::INVALID_PARAMETER_VALUE
     );

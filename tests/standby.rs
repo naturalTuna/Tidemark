@@ -1186,6 +1186,22 @@ fn signal(s: &Server, sig: &str) {
             .unwrap()
             .success()
     );
+    if sig == "-STOP" {
+        // kill returns before the threads have all stopped.
+        let tasks = format!("/proc/{pid}/task");
+        let deadline = Instant::now() + common::DEADLINE;
+        let stopped = |stat: String| {
+            let state = stat.rsplit(')').next().unwrap_or_default();
+            state.trim_start().starts_with('T')
+        };
+        while !std::fs::read_dir(&tasks).unwrap().all(|t| {
+            // A thread may end in between.
+            std::fs::read_to_string(t.unwrap().path().join("stat")).map_or(true, stopped)
+        }) {
+            assert!(Instant::now() < deadline, "process {pid} does not stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 /// How many times the server has logged that replication degraded to
@@ -1273,7 +1289,13 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
     signal(&standby, "-STOP");
     let slow = Instant::now();
     insert(&mut c, 110..120);
-    assert!(slow.elapsed() >= common::scaled(Duration::from_millis(1900)));
+    let waited = slow.elapsed();
+    assert!(
+        waited >= common::scaled(Duration::from_millis(1900)),
+        "the commit returned after {waited:?}; primary:\n{}\nstandby:\n{}",
+        primary.log_text(),
+        standby.log_text()
+    );
     primary.wait_log("within sync_timeout; replication is degraded to async");
     let before = degradations(&primary);
     insert(&mut c, 120..130);

@@ -54,6 +54,7 @@ pub type TimestampMicros = i64;
 /// A column data type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DataType {
+    Int2,
     Int4,
     Int8,
     Bool,
@@ -69,6 +70,7 @@ pub enum DataType {
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DataType::Int2 => f.write_str("smallint"),
             DataType::Int4 => f.write_str("integer"),
             DataType::Int8 => f.write_str("bigint"),
             DataType::Bool => f.write_str("boolean"),
@@ -87,6 +89,7 @@ impl fmt::Display for DataType {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
+    Int2(i16),
     Int4(i32),
     Int8(i64),
     Bool(bool),
@@ -104,6 +107,7 @@ impl Value {
     fn kind(&self) -> &'static str {
         match self {
             Value::Null => "null",
+            Value::Int2(_) => "int2",
             Value::Int4(_) => "int4",
             Value::Int8(_) => "int8",
             Value::Bool(_) => "bool",
@@ -121,6 +125,7 @@ impl DataType {
         match self {
             DataType::Bool => 16,
             DataType::Int8 => 20,
+            DataType::Int2 => 21,
             DataType::Int4 => 23,
             DataType::Text => 25,
             DataType::Float8 => 701,
@@ -134,6 +139,7 @@ impl DataType {
     pub fn fixed_len(&self) -> Option<usize> {
         match self {
             DataType::Bool => Some(1),
+            DataType::Int2 => Some(2),
             DataType::Int4 => Some(4),
             DataType::Int8 | DataType::Float8 | DataType::Timestamp => Some(8),
             DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) => None,
@@ -145,6 +151,7 @@ impl DataType {
     pub fn validate(&self, v: &Value) -> Result<()> {
         match (self, v) {
             (_, Value::Null)
+            | (DataType::Int2, Value::Int2(_))
             | (DataType::Int4, Value::Int4(_))
             | (DataType::Int8, Value::Int8(_))
             | (DataType::Bool, Value::Bool(_))
@@ -202,6 +209,7 @@ impl DataType {
                     found: "null",
                 });
             }
+            Value::Int2(x) => out.extend_from_slice(&x.to_le_bytes()),
             Value::Int4(x) => out.extend_from_slice(&x.to_le_bytes()),
             Value::Int8(x) | Value::Timestamp(x) => out.extend_from_slice(&x.to_le_bytes()),
             Value::Bool(b) => out.push(u8::from(*b)),
@@ -227,6 +235,7 @@ impl DataType {
                     1 => Value::Bool(true),
                     _ => return Err(TypeError::Corrupt("bool byte")),
                 },
+                DataType::Int2 => Value::Int2(i16::from_le_bytes([b[0], b[1]])),
                 DataType::Int4 => Value::Int4(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
                 DataType::Int8 => Value::Int8(i64::from_le_bytes(arr8(b))),
                 DataType::Float8 => Value::Float8(f64::from_bits(u64::from_le_bytes(arr8(b)))),
@@ -259,6 +268,7 @@ mod tests {
     fn oids_match_postgres() {
         assert_eq!(DataType::Bool.oid(), 16);
         assert_eq!(DataType::Int8.oid(), 20);
+        assert_eq!(DataType::Int2.oid(), 21);
         assert_eq!(DataType::Int4.oid(), 23);
         assert_eq!(DataType::Text.oid(), 25);
         assert_eq!(DataType::Float8.oid(), 701);
@@ -335,6 +345,7 @@ mod tests {
 
     fn typed_value() -> impl Strategy<Value = (DataType, Value)> {
         prop_oneof![
+            any::<i16>().prop_map(|x| (DataType::Int2, Value::Int2(x))),
             any::<i32>().prop_map(|x| (DataType::Int4, Value::Int4(x))),
             any::<i64>().prop_map(|x| (DataType::Int8, Value::Int8(x))),
             any::<bool>().prop_map(|x| (DataType::Bool, Value::Bool(x))),

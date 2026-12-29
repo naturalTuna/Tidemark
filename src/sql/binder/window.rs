@@ -192,7 +192,7 @@ impl Binder<'_> {
             )
         };
         let int4 = |b: BExpr| match b.ty {
-            Ty::Known(DataType::Int4) | Ty::Unknown => {
+            Ty::Known(DataType::Int2 | DataType::Int4) | Ty::Unknown => {
                 coerce(b, DataType::Int4, Coercion::Implicit)
             }
             _ => Err(no_func()),

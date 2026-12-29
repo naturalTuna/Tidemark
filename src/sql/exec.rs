@@ -70,6 +70,10 @@ pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
     for v in vals {
         match v {
             Value::Null => out.push(0),
+            Value::Int2(x) => {
+                out.push(8);
+                out.extend_from_slice(&x.to_le_bytes());
+            }
             Value::Int4(x) => {
                 out.push(1);
                 out.extend_from_slice(&x.to_le_bytes());
@@ -623,6 +627,7 @@ fn float_add(a: f64, b: f64) -> Result<f64> {
 
 fn as_numeric(v: Value) -> Result<Numeric> {
     match v {
+        Value::Int2(x) => Ok(Numeric::from_i64(i64::from(x))),
         Value::Int4(x) => Ok(Numeric::from_i64(i64::from(x))),
         Value::Int8(x) => Ok(Numeric::from_i64(x)),
         Value::Numeric(n) => Ok(n),
@@ -638,6 +643,7 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
         Acc::Count(n) => *n += 1,
         Acc::SumInt(s) => {
             let x = match v {
+                Value::Int2(x) => i64::from(x),
                 Value::Int4(x) => i64::from(x),
                 Value::Int8(x) => x,
                 _ => return Err(SqlError::internal("sum of a non-integer")),

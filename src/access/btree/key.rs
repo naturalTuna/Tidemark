@@ -6,7 +6,7 @@
 //!
 //! | type                 | encoding                                          |
 //! |----------------------|---------------------------------------------------|
-//! | INT4/INT8/TIMESTAMP  | big-endian with the sign bit flipped              |
+//! | INT2/4/8, TIMESTAMP  | big-endian with the sign bit flipped              |
 //! | BOOL                 | `0x00` / `0x01`                                   |
 //! | FLOAT8               | -0 → 0 and NaN → one NaN, then: positive → flip   |
 //! |                      | sign bit, negative → flip all bits (NaN greatest) |
@@ -40,6 +40,7 @@ pub const TID_LEN: usize = 6;
 
 const SIGN64: u64 = 1 << 63;
 const SIGN32: u32 = 1 << 31;
+const SIGN16: u16 = 1 << 15;
 const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 
 /// NUMERIC class bytes, in sort order.
@@ -88,6 +89,7 @@ pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Re
         }
         match v {
             Value::Null => {}
+            Value::Int2(x) => out.extend_from_slice(&((*x as u16) ^ SIGN16).to_be_bytes()),
             Value::Int4(x) => out.extend_from_slice(&((*x as u32) ^ SIGN32).to_be_bytes()),
             Value::Int8(x) | Value::Timestamp(x) => {
                 out.extend_from_slice(&((*x as u64) ^ SIGN64).to_be_bytes());
@@ -122,6 +124,11 @@ pub fn decode_key(attrs: &[DataType], buf: &[u8]) -> Result<(Vec<Value>, usize)>
         }
         let rest = &buf[pos..];
         let (v, used) = match ty {
+            DataType::Int2 => {
+                let b = rest.get(..2).ok_or(KeyError::Truncated)?;
+                let u = u16::from_be_bytes([b[0], b[1]]) ^ SIGN16;
+                (Value::Int2(u as i16), 2)
+            }
             DataType::Int4 => {
                 let b = rest.get(..4).ok_or(KeyError::Truncated)?;
                 let u = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) ^ SIGN32;
@@ -280,6 +287,7 @@ mod tests {
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::Null, _) => Ordering::Greater,
             (_, Value::Null) => Ordering::Less,
+            (Value::Int2(x), Value::Int2(y)) => x.cmp(y),
             (Value::Int4(x), Value::Int4(y)) => x.cmp(y),
             (Value::Int8(x), Value::Int8(y)) | (Value::Timestamp(x), Value::Timestamp(y)) => {
                 x.cmp(y)
@@ -439,6 +447,7 @@ mod tests {
 
     fn scalar(ty: DataType) -> BoxedStrategy<Value> {
         let v: BoxedStrategy<Value> = match ty {
+            DataType::Int2 => any::<i16>().prop_map(Value::Int2).boxed(),
             DataType::Int4 => any::<i32>().prop_map(Value::Int4).boxed(),
             DataType::Int8 => any::<i64>().prop_map(Value::Int8).boxed(),
             DataType::Timestamp => any::<i64>().prop_map(Value::Timestamp).boxed(),
@@ -472,6 +481,7 @@ mod tests {
     fn schema() -> impl Strategy<Value = Vec<DataType>> {
         prop::collection::vec(
             prop_oneof![
+                Just(DataType::Int2),
                 Just(DataType::Int4),
                 Just(DataType::Int8),
                 Just(DataType::Timestamp),

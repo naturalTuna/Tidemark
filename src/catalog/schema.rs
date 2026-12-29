@@ -348,6 +348,7 @@ pub fn oid_to_type(oid: i32, typmod: i32) -> Result<DataType> {
     Ok(match oid {
         16 => DataType::Bool,
         20 => DataType::Int8,
+        21 => DataType::Int2,
         23 => DataType::Int4,
         25 => DataType::Text,
         701 => DataType::Float8,
@@ -413,6 +414,7 @@ mod tests {
     fn type_oids_roundtrip() {
         for ty in [
             DataType::Bool,
+            DataType::Int2,
             DataType::Int4,
             DataType::Int8,
             DataType::Float8,

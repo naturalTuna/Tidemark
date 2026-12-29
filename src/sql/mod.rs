@@ -54,6 +54,8 @@ mod subquery_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod type_tests;
+#[cfg(test)]
 mod window_tests;
 
 pub use autovacuum::{Autovacuum, AutovacuumConfig};

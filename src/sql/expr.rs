@@ -284,6 +284,7 @@ fn div_zero() -> SqlError {
 /// above all other floats, as in PostgreSQL). `None` for mixed types.
 pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     Some(match (a, b) {
+        (Value::Int2(x), Value::Int2(y)) => x.cmp(y),
         (Value::Int4(x), Value::Int4(y)) => x.cmp(y),
         (Value::Int8(x), Value::Int8(y)) | (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
@@ -328,6 +329,19 @@ pub(super) fn float_result(r: f64, a: f64, b: f64, zero_ok: bool) -> Result<Valu
 
 pub(super) fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
     Ok(match (a, b) {
+        (Value::Int2(x), Value::Int2(y)) => Value::Int2(
+            match op {
+                BinOp::Add => x.checked_add(*y),
+                BinOp::Sub => x.checked_sub(*y),
+                BinOp::Mul => x.checked_mul(*y),
+                BinOp::Div if *y == 0 => return Err(div_zero()),
+                BinOp::Div => x.checked_div(*y),
+                BinOp::Mod if *y == 0 => return Err(div_zero()),
+                BinOp::Mod => Some(x.checked_rem(*y).unwrap_or(0)),
+                _ => None,
+            }
+            .ok_or_else(|| overflow("smallint"))?,
+        ),
         (Value::Int4(x), Value::Int4(y)) => Value::Int4(
             match op {
                 BinOp::Add => x.checked_add(*y),
@@ -426,6 +440,26 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
         (v, DataType::Text | DataType::Varchar(_)) => {
             let s = format_value(&v).unwrap_or_default();
             cast(Value::Text(s), to, mode)?
+        }
+        (Value::Int2(x), DataType::Int2) => Value::Int2(x),
+        // Every other cast of a smallint is that of the same integer.
+        (Value::Int2(x), to) => cast(Value::Int4(i32::from(x)), to, mode)?,
+        (Value::Int4(x), DataType::Int2) => {
+            Value::Int2(i16::try_from(x).map_err(|_| overflow("smallint"))?)
+        }
+        (Value::Int8(x), DataType::Int2) => {
+            Value::Int2(i16::try_from(x).map_err(|_| overflow("smallint"))?)
+        }
+        (Value::Float8(x), DataType::Int2) => {
+            let r = x.round_ties_even();
+            if r.is_nan() || !(-32768.0..32768.0).contains(&r) {
+                return Err(overflow("smallint"));
+            }
+            Value::Int2(r as i16)
+        }
+        (Value::Numeric(n), DataType::Int2) => {
+            let x = numeric_to_int(&n, "smallint")?;
+            Value::Int2(i16::try_from(x).map_err(|_| overflow("smallint"))?)
         }
         (Value::Int4(x), DataType::Int4) => Value::Int4(x),
         (Value::Int4(x), DataType::Int8) => Value::Int8(i64::from(x)),
@@ -549,6 +583,7 @@ impl Expr {
                 .ok_or_else(|| SqlError::internal("column index out of range"))?,
             Expr::Neg(a) => match a.eval(row)? {
                 Value::Null => Value::Null,
+                Value::Int2(x) => Value::Int2(x.checked_neg().ok_or_else(|| overflow("smallint"))?),
                 Value::Int4(x) => Value::Int4(x.checked_neg().ok_or_else(|| overflow("integer"))?),
                 Value::Int8(x) => Value::Int8(x.checked_neg().ok_or_else(|| overflow("bigint"))?),
                 Value::Float8(x) => Value::Float8(-x),
@@ -673,6 +708,9 @@ impl Expr {
                     return Ok(Value::Null);
                 }
                 match (func, vals.as_slice()) {
+                    (Func::Abs, [Value::Int2(x)]) => {
+                        Value::Int2(x.checked_abs().ok_or_else(|| overflow("smallint"))?)
+                    }
                     (Func::Abs, [Value::Int4(x)]) => {
                         Value::Int4(x.checked_abs().ok_or_else(|| overflow("integer"))?)
                     }

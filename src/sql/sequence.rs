@@ -238,12 +238,10 @@ pub fn definition(options: &[ast::SequenceOptions], ty: SequenceType) -> Result<
     for o in options {
         match o {
             O::DataType(t) => {
-                ty = match (t, data_type(t)) {
-                    (ast::DataType::SmallInt(None) | ast::DataType::Int2(None), _) => {
-                        SequenceType::SmallInt
-                    }
-                    (_, Ok(DataType::Int4)) => SequenceType::Integer,
-                    (_, Ok(DataType::Int8)) => SequenceType::BigInt,
+                ty = match data_type(t) {
+                    Ok(DataType::Int2) => SequenceType::SmallInt,
+                    Ok(DataType::Int4) => SequenceType::Integer,
+                    Ok(DataType::Int8) => SequenceType::BigInt,
                     _ => {
                         return Err(invalid(
                             "sequence type must be smallint, integer, or bigint".to_owned(),

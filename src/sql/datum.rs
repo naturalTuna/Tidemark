@@ -9,6 +9,7 @@ use crate::types::{DataType, Numeric, TimestampMicros, Value};
 pub fn format_value(v: &Value) -> Option<String> {
     Some(match v {
         Value::Null => return None,
+        Value::Int2(x) => x.to_string(),
         Value::Int4(x) => x.to_string(),
         Value::Int8(x) => x.to_string(),
         Value::Bool(b) => if *b { "t" } else { "f" }.to_owned(),
@@ -293,6 +294,13 @@ pub fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
 /// for string literals and casts from text).
 pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
     Ok(match ty {
+        DataType::Int2 => match parse_int(s) {
+            None => return Err(invalid("smallint", s)),
+            Some(v) => Value::Int2(
+                v.and_then(|v| i16::try_from(v).ok())
+                    .ok_or_else(|| out_of_range("smallint", s))?,
+            ),
+        },
         DataType::Int4 => match parse_int(s) {
             None => return Err(invalid("integer", s)),
             Some(Some(v)) => Value::Int4(i32::try_from(v).map_err(|_| out_of_range("integer", s))?),

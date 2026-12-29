@@ -19,6 +19,7 @@ pub struct Sig {
 }
 
 const T: DataType = DataType::Text;
+const I2: DataType = DataType::Int2;
 const I4: DataType = DataType::Int4;
 const I8: DataType = DataType::Int8;
 const F8: DataType = DataType::Float8;
@@ -77,6 +78,7 @@ const SIGS: &[Sig] = &[
     sig("mod", &[I4, I4], I4, Func::Mod),
     sig("mod", &[I8, I8], I8, Func::Mod),
     sig("mod", &[NUM, NUM], NUM, Func::Mod),
+    sig("mod", &[I2, I2], I2, Func::Mod),
     sig("sqrt", &[F8], F8, Func::Sqrt),
     sig("power", &[F8, F8], F8, Func::Power),
     sig("pow", &[F8, F8], F8, Func::Power),
@@ -95,6 +97,7 @@ fn same(a: DataType, b: DataType) -> bool {
 
 fn widens(from: DataType, to: DataType) -> bool {
     let rank = |t| match t {
+        DataType::Int2 => Some(0),
         DataType::Int4 => Some(1),
         DataType::Int8 => Some(2),
         DataType::Numeric(_) => Some(3),
@@ -342,7 +345,7 @@ fn logarithm(x: f64, f: fn(f64) -> f64) -> Result<Value> {
 
 /// Evaluates `f` (not one of those evaluated in `Expr::eval`).
 pub fn call(f: Func, args: &[Value]) -> Result<Value> {
-    use Value::{Float8, Int4, Int8, Numeric as Num, Text};
+    use Value::{Float8, Int2, Int4, Int8, Numeric as Num, Text};
     let text = |s: &str| Ok(Text(s.to_owned()));
     match (f, args) {
         (Func::Greatest | Func::Least, vals) => {
@@ -429,7 +432,7 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         })),
         (Func::Sign, [Num(n)]) if n.is_nan() => Ok(Num(n.clone())),
         (Func::Sign, [Num(n)]) => Ok(Num(Numeric::from_i64(n.cmp(&Numeric::zero()) as i64))),
-        (Func::Mod, [a @ (Int4(_) | Int8(_) | Num(_)), b]) => {
+        (Func::Mod, [a @ (Int2(_) | Int4(_) | Int8(_) | Num(_)), b]) => {
             super::expr::arith(super::expr::BinOp::Mod, a, b)
         }
         (Func::Sqrt, [Float8(x)]) if *x < 0.0 => Err(error(

@@ -560,6 +560,8 @@ fn equi_key(p: &Expr, lw: usize) -> Option<(Expr, Expr)> {
 /// run ([`bind_index_bounds`]) if a value is known only then.
 struct Cond<'a> {
     col: usize,
+    /// The condition is on the column converted to this wider integer type.
+    widened: Option<DataType>,
     /// `Eq` for IN.
     op: BinOp,
     list: bool,
@@ -576,6 +578,15 @@ enum CondValues<'a> {
 }
 
 impl Cond<'_> {
+    /// Whether an index on the column, of type `ty`, serves the condition.
+    fn fits(&self, ty: DataType) -> bool {
+        match self.widened {
+            None => true,
+            Some(DataType::Int8) => matches!(ty, DataType::Int2 | DataType::Int4),
+            Some(_) => ty == DataType::Int2,
+        }
+    }
+
     fn known(&self) -> bool {
         !matches!(self.values, CondValues::RunTime)
     }
@@ -599,6 +610,39 @@ fn run_time_value(e: &Expr) -> bool {
     }
 }
 
+/// A column, or an integer column converted to compare it with a value of a
+/// wider type (`smallint_col = 5`). Whether the column is an integer is for
+/// the caller to check ([`Cond::fits`]).
+fn index_column(e: &Expr) -> Option<(usize, Option<DataType>)> {
+    match e {
+        Expr::Column(c) => Some((*c, None)),
+        Expr::Cast {
+            arg,
+            to: to @ (DataType::Int4 | DataType::Int8),
+            ..
+        } => match **arg {
+            Expr::Column(c) => Some((c, Some(*to))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An index bound as a value of the column's type: `None` if an integer is
+/// out of its range.
+fn as_column_type(ty: DataType, v: &Value) -> Option<Value> {
+    let int = match v {
+        Value::Int4(x) => i64::from(*x),
+        Value::Int8(x) => *x,
+        _ => return Some(v.clone()),
+    };
+    match ty {
+        DataType::Int2 => i16::try_from(int).ok().map(Value::Int2),
+        DataType::Int4 => i32::try_from(int).ok().map(Value::Int4),
+        _ => Some(v.clone()),
+    }
+}
+
 fn index_cond(p: &Expr) -> Option<Cond<'_>> {
     if let Expr::InList {
         arg,
@@ -606,9 +650,7 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
         negated: false,
     } = p
     {
-        let Expr::Column(col) = **arg else {
-            return None;
-        };
+        let (col, widened) = index_column(arg)?;
         let mut known = Vec::with_capacity(list.len());
         let mut run_time = false;
         for e in list {
@@ -621,6 +663,7 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
         }
         return Some(Cond {
             col,
+            widened,
             op: BinOp::Eq,
             list: true,
             values: if run_time {
@@ -639,9 +682,9 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
     ) {
         return None;
     }
-    let (col, op, value) = match (l.as_ref(), r.as_ref()) {
-        (Expr::Column(c), v) => (*c, *op, v),
-        (v, Expr::Column(c)) => (*c, op.commute(), v),
+    let ((col, widened), op, value) = match (index_column(l), index_column(r)) {
+        (Some(c), None) => (c, *op, r.as_ref()),
+        (None, Some(c)) => (c, op.commute(), l.as_ref()),
         _ => return None,
     };
     let values = match value {
@@ -651,6 +694,7 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
     };
     Some(Cond {
         col,
+        widened,
         op,
         list: false,
         values,
@@ -660,14 +704,21 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
 /// Splits an index scan's `filter` into the conjuncts that bound the index
 /// keys (as `choose_index` uses them: an equality on each leading column,
 /// then ranges on the next) and the rest, for EXPLAIN.
-pub fn index_quals(index: &IndexInfo, filter: &Expr) -> (Vec<Expr>, Vec<Expr>) {
+pub fn index_quals(
+    table: &RelationInfo,
+    index: &IndexInfo,
+    filter: &Expr,
+) -> (Vec<Expr>, Vec<Expr>) {
     let mut rest = Vec::new();
     conjuncts(filter.clone(), &mut rest);
     let mut used = Vec::new();
     let mut listed = false;
     for &c in &index.columns {
         let col = usize::from(c) - 1;
-        let conds: Vec<Option<Cond>> = rest.iter().map(index_cond).collect();
+        let conds: Vec<Option<Cond>> = rest
+            .iter()
+            .map(|p| index_cond(p).filter(|k| k.fits(table.columns[k.col].ty)))
+            .collect();
         let here = |i: &usize| conds[*i].as_ref().is_some_and(|c| c.col == col);
         let list = |i: &usize| conds[*i].as_ref().is_some_and(|c| c.list);
         let (eqs, ranges): (Vec<usize>, Vec<usize>) = (0..rest.len())
@@ -729,7 +780,11 @@ type IndexChoice = (usize, Vec<KeyRange>);
 fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> Option<IndexChoice> {
     let mut preds = Vec::new();
     conjunct_refs(filter, &mut preds);
-    let conds: Vec<Cond> = preds.iter().filter_map(|p| index_cond(p)).collect();
+    let conds: Vec<Cond> = preds
+        .iter()
+        .filter_map(|p| index_cond(p))
+        .filter(|k| k.fits(table.columns[k.col].ty))
+        .collect();
     let mut best: Option<((usize, bool, bool), IndexChoice)> = None;
     for (pos, idx) in indexes.iter().enumerate() {
         let cols: Vec<usize> = idx.columns.iter().map(|&c| usize::from(c) - 1).collect();
@@ -751,20 +806,26 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
             listed |= eq.list;
             types.push(key_type(table.columns[c].ty));
             match &eq.values {
-                CondValues::One(v) => fixed.iter_mut().for_each(|f| f.push((*v).clone())),
-                CondValues::Many(vs) => {
+                CondValues::RunTime => known = false,
+                values => {
+                    let vs = match values {
+                        CondValues::Many(vs) => vs.as_slice(),
+                        CondValues::One(v) => std::slice::from_ref(v),
+                        CondValues::RunTime => &[],
+                    };
+                    // A value the column's type cannot hold matches no row.
                     fixed = vs
                         .iter()
+                        .filter_map(|v| as_column_type(table.columns[c].ty, v))
                         .flat_map(|v| {
-                            fixed.iter().map(|f| {
+                            fixed.iter().map(move |f| {
                                 let mut f = f.clone();
-                                f.push((*v).clone());
+                                f.push(v.clone());
                                 f
                             })
                         })
                         .collect();
                 }
-                CondValues::RunTime => known = false,
             }
         }
         let eqs = types.len();
@@ -806,7 +867,8 @@ fn choose_index(table: &RelationInfo, indexes: &[IndexInfo], filter: &Expr) -> O
                         continue;
                     };
                     let mut v = values.clone();
-                    v.push(value.clone());
+                    let ty = types[eqs];
+                    v.push(as_column_type(ty, value).unwrap_or_else(|| value.clone()));
                     let Some(key) = encode(&types, &v) else {
                         continue;
                     };

@@ -34,8 +34,7 @@ pub enum ParamType {
     /// unknown-typed literal.
     Unknown,
     Known(DataType),
-    /// int2 and float4: decoded from binary, cast to int4 / float8.
-    Int2,
+    /// Decoded from binary, cast to float8.
     Float4,
 }
 
@@ -44,7 +43,7 @@ impl ParamType {
         match oid {
             16 => ParamType::Known(DataType::Bool),
             20 => ParamType::Known(DataType::Int8),
-            21 => ParamType::Int2,
+            21 => ParamType::Known(DataType::Int2),
             23 => ParamType::Known(DataType::Int4),
             25 => ParamType::Known(DataType::Text),
             700 => ParamType::Float4,
@@ -67,7 +66,6 @@ impl ParamType {
             ParamType::Unknown => None,
             ParamType::Known(DataType::Varchar(_)) => Some(DataType::Text),
             ParamType::Known(t) => Some(t),
-            ParamType::Int2 => Some(DataType::Int4),
             ParamType::Float4 => Some(DataType::Float8),
         }
     }
@@ -115,10 +113,12 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
     };
     let fixed = |n: usize| -> Result<&[u8]> { (b.len() == n).then_some(b).ok_or_else(bad) };
     Ok(match ty {
-        ParamType::Int2 => i16::from_be_bytes(fixed(2)?.try_into().map_err(|_| bad())?).to_string(),
         ParamType::Float4 => {
             let f = f32::from_be_bytes(fixed(4)?.try_into().map_err(|_| bad())?);
             format_float8(f64::from(f))
+        }
+        ParamType::Known(DataType::Int2) => {
+            i16::from_be_bytes(fixed(2)?.try_into().map_err(|_| bad())?).to_string()
         }
         ParamType::Known(DataType::Int4) => {
             i32::from_be_bytes(fixed(4)?.try_into().map_err(|_| bad())?).to_string()

@@ -576,6 +576,7 @@ fn target_columns(table: &RelationInfo, names: &[String]) -> Result<Vec<usize>> 
 pub fn data_type(t: &ast::DataType) -> Result<DataType> {
     use ast::DataType as T;
     Ok(match t {
+        T::SmallInt(None) | T::Int2(None) => DataType::Int2,
         T::Int(None) | T::Integer(None) | T::Int4(None) => DataType::Int4,
         T::BigInt(None) | T::Int8(None) => DataType::Int8,
         T::Bool | T::Boolean => DataType::Bool,
@@ -850,7 +851,7 @@ pub(super) fn column_def(
     Ok((col, sequence))
 }
 
-/// The column type SERIAL and BIGSERIAL stand for.
+/// The column type SERIAL, SMALLSERIAL and BIGSERIAL stand for.
 fn serial_type(t: &ast::DataType) -> Option<DataType> {
     let ast::DataType::Custom(name, args) = t else {
         return None;
@@ -859,6 +860,7 @@ fn serial_type(t: &ast::DataType) -> Option<DataType> {
         return None;
     }
     match object_name(name).ok()?.as_str() {
+        "smallserial" | "serial2" => Some(DataType::Int2),
         "serial" | "serial4" => Some(DataType::Int4),
         "bigserial" | "serial8" => Some(DataType::Int8),
         _ => None,
@@ -868,6 +870,7 @@ fn serial_type(t: &ast::DataType) -> Option<DataType> {
 /// The type of the sequence of an identity column of type `t`.
 pub(super) fn sequence_type(t: DataType) -> Result<SequenceType> {
     match t {
+        DataType::Int2 => Ok(SequenceType::SmallInt),
         DataType::Int4 => Ok(SequenceType::Integer),
         DataType::Int8 => Ok(SequenceType::BigInt),
         _ => Err(err(
@@ -1598,6 +1601,7 @@ fn view_factor(
 /// Numeric ordering of the number types for implicit promotion.
 fn numeric_rank(t: DataType) -> Option<u8> {
     match t {
+        DataType::Int2 => Some(0),
         DataType::Int4 => Some(1),
         DataType::Int8 => Some(2),
         DataType::Numeric(_) => Some(3),
@@ -2978,7 +2982,7 @@ impl<'a> Binder<'a> {
         let b = self.bind_expr(arg, scope, Clause::Select)?;
         if !matches!(
             b.ty,
-            Ty::Unknown | Ty::Known(DataType::Int4 | DataType::Int8)
+            Ty::Unknown | Ty::Known(DataType::Int2 | DataType::Int4 | DataType::Int8)
         ) {
             return Err(err(
                 code::UNDEFINED_FUNCTION,
@@ -4686,9 +4690,12 @@ impl<'a> Binder<'a> {
                 // implicitly to numeric (not float8), the second is int4.
                 let first = match &args[0].ty {
                     Ty::Unknown => true,
-                    Ty::Known(t) => matches!(numeric_rank(*t), Some(1..=3)),
+                    Ty::Known(t) => matches!(numeric_rank(*t), Some(0..=3)),
                 };
-                let second = matches!(&args[1].ty, Ty::Unknown | Ty::Known(DataType::Int4));
+                let second = matches!(
+                    &args[1].ty,
+                    Ty::Unknown | Ty::Known(DataType::Int2 | DataType::Int4)
+                );
                 if !(first && second) {
                     return Err(no_func(&args));
                 }
@@ -4926,14 +4933,14 @@ impl<'a> Binder<'a> {
             let (func, ty) = match name {
                 "count" => (AggFunc::Count, DataType::Int8),
                 "sum" => match arg_ty {
-                    DataType::Int4 => (AggFunc::Sum, DataType::Int8),
+                    DataType::Int2 | DataType::Int4 => (AggFunc::Sum, DataType::Int8),
                     DataType::Float8 => (AggFunc::Sum, DataType::Float8),
                     DataType::Int8 | DataType::Numeric(_) => (AggFunc::Sum, NUMERIC),
                     _ => return Err(no_func()),
                 },
                 "avg" => match arg_ty {
                     DataType::Float8 => (AggFunc::Avg, DataType::Float8),
-                    DataType::Int4 | DataType::Int8 | DataType::Numeric(_) => {
+                    DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric(_) => {
                         (AggFunc::Avg, NUMERIC)
                     }
                     _ => return Err(no_func()),
@@ -5312,6 +5319,7 @@ fn column_name(e: &ast::Expr) -> String {
 /// PostgreSQL's internal type name (as used for column names of casts).
 fn data_type_name(t: &ast::DataType) -> Option<&'static str> {
     Some(match data_type(t).ok()? {
+        DataType::Int2 => "int2",
         DataType::Int4 => "int4",
         DataType::Int8 => "int8",
         DataType::Bool => "bool",
@@ -5473,7 +5481,7 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         true
     } else {
         match ty {
-            DataType::Int4 | DataType::Int8 | DataType::Numeric(_) => true,
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric(_) => true,
             DataType::Float8 => bop != BinOp::Mod,
             _ => false,
         }

@@ -352,7 +352,7 @@ fn node_with<'p>(
         } => {
             let l = labels(plan, q);
             if let Some(f) = filter {
-                let (cond, rest) = planner::index_quals(index, f);
+                let (cond, rest) = planner::index_quals(table, index, f);
                 if !cond.is_empty() {
                     details.push(format!("Index Cond: {}", conj(&cond, &l)));
                 }
@@ -706,7 +706,7 @@ fn and_list(parts: Vec<String>) -> String {
 fn constant(v: &Value) -> String {
     match v {
         Value::Null => "NULL".to_owned(),
-        Value::Int4(_) | Value::Int8(_) | Value::Bool(_) | Value::Numeric(_) => {
+        Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Bool(_) | Value::Numeric(_) => {
             format_value(v).unwrap_or_default()
         }
         _ => {

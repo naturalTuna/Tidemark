@@ -336,7 +336,7 @@ pub fn sys_tables() -> [SysTable; 7] {
 /// (type OID, typmod) of a data type, as stored in sys_attribute.
 pub fn type_to_oid(ty: DataType) -> (i32, i32) {
     let typmod = match ty {
-        DataType::Varchar(Some(n)) => n as i32,
+        DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => n as i32,
         DataType::Numeric(Some((p, s))) => crate::types::numeric::typmod_encode(p, s),
         _ => -1,
     };
@@ -354,6 +354,7 @@ pub fn oid_to_type(oid: i32, typmod: i32) -> Result<DataType> {
         23 => DataType::Int4,
         25 => DataType::Text,
         701 => DataType::Float8,
+        1042 => DataType::Char((typmod >= 0).then_some(typmod as u32)),
         1043 => DataType::Varchar((typmod >= 0).then_some(typmod as u32)),
         1082 => DataType::Date,
         1114 => DataType::Timestamp,
@@ -429,6 +430,8 @@ mod tests {
             DataType::TimestampTz,
             DataType::Text,
             DataType::Varchar(None),
+            DataType::Char(None),
+            DataType::Char(Some(3)),
             DataType::Varchar(Some(30)),
             DataType::Numeric(None),
             DataType::Numeric(Some((10, 2))),

@@ -111,6 +111,12 @@ pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
+            Value::Bpchar(s) => {
+                let s = crate::types::unpadded(s);
+                out.push(13);
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
             Value::Uuid(u) => {
                 out.push(11);
                 out.extend_from_slice(u);

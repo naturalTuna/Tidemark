@@ -52,6 +52,7 @@ impl ParamType {
             25 => ParamType::Known(DataType::Text),
             700 => ParamType::Float4,
             701 => ParamType::Known(DataType::Float8),
+            1042 => ParamType::Known(DataType::Char(None)),
             1043 => ParamType::Known(DataType::Varchar(None)),
             1082 => ParamType::Known(DataType::Date),
             1114 => ParamType::Known(DataType::Timestamp),
@@ -154,13 +155,14 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
         }
         ParamType::Known(DataType::Uuid) => format_uuid(fixed(16)?.try_into().map_err(|_| bad())?),
         ParamType::Known(DataType::Bytea) => format_bytea(b),
-        ParamType::Known(DataType::Text | DataType::Varchar(_)) => String::from_utf8(b.to_vec())
-            .map_err(|_| {
+        ParamType::Known(DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => {
+            String::from_utf8(b.to_vec()).map_err(|_| {
                 SqlError::new(
                     code::CHARACTER_NOT_IN_REPERTOIRE,
                     "invalid byte sequence for encoding \"UTF8\"",
                 )
-            })?,
+            })?
+        }
         ParamType::Unknown => {
             return Err(SqlError::unsupported(
                 "binary format for a parameter of unspecified type",
@@ -243,7 +245,12 @@ fn value(values: &[Value], i: usize) -> Result<Value> {
 /// instead of being copied first, as `cast` would need.
 fn cast_param(values: &[Value], i: usize, to: DataType, mode: CastMode) -> Result<Value> {
     match values.get(i) {
-        Some(Value::Text(s)) if !matches!(to, DataType::Text | DataType::Varchar(_)) => {
+        Some(Value::Text(s))
+            if !matches!(
+                to,
+                DataType::Text | DataType::Varchar(_) | DataType::Char(_)
+            ) =>
+        {
             parse_value(to, s)
         }
         _ => cast(value(values, i)?, to, mode),

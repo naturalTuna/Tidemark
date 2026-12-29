@@ -23,6 +23,9 @@ pub enum TypeError {
     #[error("value too long for type character varying({max})")]
     StringTooLong { max: u32 },
 
+    #[error("value of {found} characters does not fill type character({len})")]
+    BadCharLength { len: u32, found: usize },
+
     #[error("invalid byte sequence for encoding \"UTF8\": 0x00")]
     NulInText,
 
@@ -69,6 +72,9 @@ pub enum DataType {
     Text,
     /// `VARCHAR(n)` limits the length in characters; `None` is unlimited.
     Varchar(Option<u32>),
+    /// `CHAR(n)`: always `n` characters, padded with spaces that comparisons
+    /// ignore. `None` (PostgreSQL's `bpchar`) is any length.
+    Char(Option<u32>),
     /// `NUMERIC(precision, scale)`; `None` is unconstrained.
     Numeric(Option<(i32, i32)>),
     Uuid,
@@ -89,6 +95,8 @@ impl fmt::Display for DataType {
             DataType::Text => f.write_str("text"),
             DataType::Varchar(None) => f.write_str("character varying"),
             DataType::Varchar(Some(n)) => write!(f, "character varying({n})"),
+            DataType::Char(None) => f.write_str("bpchar"),
+            DataType::Char(Some(n)) => write!(f, "character({n})"),
             DataType::Uuid => f.write_str("uuid"),
             DataType::Bytea => f.write_str("bytea"),
             DataType::Numeric(None) => f.write_str("numeric"),
@@ -110,9 +118,16 @@ pub enum Value {
     Timestamp(TimestampMicros),
     TimestampTz(TimestampMicros),
     Text(String),
+    /// Of a `Char` column, with its padding (see [`unpadded`]).
+    Bpchar(String),
     Numeric(Numeric),
     Uuid([u8; 16]),
     Bytea(Vec<u8>),
+}
+
+/// A CHAR value without its trailing spaces, which do not count.
+pub fn unpadded(s: &str) -> &str {
+    s.trim_end_matches(' ')
 }
 
 impl Value {
@@ -132,6 +147,7 @@ impl Value {
             Value::Timestamp(_) => "timestamp",
             Value::TimestampTz(_) => "timestamptz",
             Value::Text(_) => "text",
+            Value::Bpchar(_) => "bpchar",
             Value::Numeric(_) => "numeric",
             Value::Uuid(_) => "uuid",
             Value::Bytea(_) => "bytea",
@@ -151,6 +167,7 @@ impl DataType {
             DataType::Int4 => 23,
             DataType::Text => 25,
             DataType::Float8 => 701,
+            DataType::Char(_) => 1042,
             DataType::Varchar(_) => 1043,
             DataType::Date => 1082,
             DataType::Timestamp => 1114,
@@ -169,7 +186,11 @@ impl DataType {
                 Some(8)
             }
             DataType::Uuid => Some(16),
-            DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) | DataType::Bytea => None,
+            DataType::Text
+            | DataType::Varchar(_)
+            | DataType::Char(_)
+            | DataType::Numeric(_)
+            | DataType::Bytea => None,
         }
     }
 
@@ -191,7 +212,8 @@ impl DataType {
                 Err(TypeError::ValueTooLarge { len: b.len() })
             }
             (DataType::Bytea, Value::Bytea(_)) => Ok(()),
-            (DataType::Text | DataType::Varchar(_), Value::Text(s)) => {
+            (DataType::Text | DataType::Varchar(_), Value::Text(s))
+            | (DataType::Char(_), Value::Bpchar(s)) => {
                 if s.contains('\0') {
                     return Err(TypeError::NulInText);
                 }
@@ -199,6 +221,12 @@ impl DataType {
                     && s.chars().count() > *max as usize
                 {
                     return Err(TypeError::StringTooLong { max: *max });
+                }
+                if let DataType::Char(Some(len)) = self {
+                    let found = s.chars().count();
+                    if found != *len as usize {
+                        return Err(TypeError::BadCharLength { len: *len, found });
+                    }
                 }
                 if s.len() > varlena::MAX_VARLENA_LEN {
                     return Err(TypeError::ValueTooLarge { len: s.len() });
@@ -227,7 +255,7 @@ impl DataType {
     pub fn encoded_len(&self, v: &Value) -> usize {
         match (self.fixed_len(), v) {
             (Some(n), _) => n,
-            (None, Value::Text(s)) => varlena::encoded_len(s.len()),
+            (None, Value::Text(s) | Value::Bpchar(s)) => varlena::encoded_len(s.len()),
             (None, Value::Bytea(b)) => varlena::encoded_len(b.len()),
             (None, Value::Numeric(n)) => varlena::encoded_len(n.encoded_len()),
             (None, _) => 0,
@@ -251,7 +279,7 @@ impl DataType {
             }
             Value::Bool(b) => out.push(u8::from(*b)),
             Value::Float8(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
-            Value::Text(s) => varlena::encode(s.as_bytes(), out)?,
+            Value::Text(s) | Value::Bpchar(s) => varlena::encode(s.as_bytes(), out)?,
             Value::Uuid(u) => out.extend_from_slice(u),
             Value::Bytea(b) => varlena::encode(b, out)?,
             Value::Numeric(n) => {
@@ -286,7 +314,11 @@ impl DataType {
                     u.copy_from_slice(b);
                     Value::Uuid(u)
                 }
-                DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) | DataType::Bytea => {
+                DataType::Text
+                | DataType::Varchar(_)
+                | DataType::Char(_)
+                | DataType::Numeric(_)
+                | DataType::Bytea => {
                     return Err(TypeError::Corrupt("varlena type with fixed length"));
                 }
             };
@@ -299,7 +331,11 @@ impl DataType {
             _ => {}
         }
         let s = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
-        Ok((Value::Text(s.to_owned()), used))
+        let v = match self {
+            DataType::Char(_) => Value::Bpchar(s.to_owned()),
+            _ => Value::Text(s.to_owned()),
+        };
+        Ok((v, used))
     }
 }
 
@@ -323,6 +359,7 @@ mod tests {
         assert_eq!(DataType::Text.oid(), 25);
         assert_eq!(DataType::Float8.oid(), 701);
         assert_eq!(DataType::Varchar(Some(3)).oid(), 1043);
+        assert_eq!(DataType::Char(Some(3)).oid(), 1042);
         assert_eq!(DataType::Date.oid(), 1082);
         assert_eq!(DataType::Timestamp.oid(), 1114);
         assert_eq!(DataType::TimestampTz.oid(), 1184);
@@ -351,6 +388,18 @@ mod tests {
         DataType::Varchar(None)
             .validate(&Value::Text("x".repeat(10_000)))
             .unwrap();
+    }
+
+    #[test]
+    fn char_values_fill_the_type() {
+        let t = DataType::Char(Some(3));
+        t.validate(&Value::Bpchar("한  ".into())).unwrap();
+        assert!(t.validate(&Value::Bpchar("ab".into())).is_err());
+        assert!(t.validate(&Value::Text("abc".into())).is_err());
+        DataType::Char(None)
+            .validate(&Value::Bpchar("ab ".into()))
+            .unwrap();
+        assert_eq!(unpadded("a b  "), "a b");
     }
 
     #[test]
@@ -410,6 +459,7 @@ mod tests {
             any::<i64>().prop_map(|x| (DataType::TimestampTz, Value::TimestampTz(x))),
             "[^\u{0}]{0,300}".prop_map(|s| (DataType::Text, Value::Text(s))),
             "[^\u{0}]{0,20}".prop_map(|s| (DataType::Varchar(Some(20)), Value::Text(s))),
+            "[^\u{0}]{4}".prop_map(|s| (DataType::Char(Some(4)), Value::Bpchar(s))),
             (any::<bool>(), "[0-9]{1,40}", "[0-9]{0,40}").prop_map(|(neg, i, f)| {
                 let s = format!("{}{i}.{f}", if neg { "-" } else { "" });
                 (

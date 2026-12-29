@@ -12,6 +12,7 @@
 //! | FLOAT8               | -0 → 0 and NaN → one NaN, then: positive → flip   |
 //! |                      | sign bit, negative → flip all bits (NaN greatest) |
 //! | TEXT/VARCHAR         | bytes + `0x00` (text never contains NUL; C order) |
+//! | CHAR                 | the same without its trailing spaces              |
 //! | UUID                 | its 16 bytes                                      |
 //! | BYTEA                | bytes with `0x00` as `0x00 0xFF`, then `0x00 0x01`|
 //! | NUMERIC              | class byte; finite non-zero values add the weight |
@@ -29,7 +30,7 @@
 use crate::access::tuple::Tid;
 use crate::storage::page::BlockNumber;
 use crate::storage::slotted::SlotId;
-use crate::types::{DataType, Numeric, TypeError, Value};
+use crate::types::{DataType, Numeric, TypeError, Value, unpadded};
 
 /// Marker for a non-null attribute.
 const NOT_NULL: u8 = 0x01;
@@ -109,6 +110,10 @@ pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Re
                 out.extend_from_slice(s.as_bytes());
                 out.push(TEXT_END);
             }
+            Value::Bpchar(s) => {
+                out.extend_from_slice(unpadded(s).as_bytes());
+                out.push(TEXT_END);
+            }
             Value::Uuid(u) => out.extend_from_slice(u),
             Value::Bytea(b) => {
                 for &x in b {
@@ -167,13 +172,18 @@ pub fn decode_key(attrs: &[DataType], buf: &[u8]) -> Result<(Vec<Value>, usize)>
                 None => return Err(KeyError::Truncated),
             },
             DataType::Float8 => (Value::Float8(float_from_key(be_u64(rest)?)), 8),
-            DataType::Text | DataType::Varchar(_) => {
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => {
                 let end = rest
                     .iter()
                     .position(|&b| b == TEXT_END)
                     .ok_or(KeyError::Truncated)?;
                 let s = std::str::from_utf8(&rest[..end]).map_err(|_| TypeError::InvalidUtf8)?;
-                (Value::Text(s.to_owned()), end + 1)
+                let s = s.to_owned();
+                let v = match ty {
+                    DataType::Char(_) => Value::Bpchar(s),
+                    _ => Value::Text(s),
+                };
+                (v, end + 1)
             }
             DataType::Uuid => {
                 let mut u = [0; 16];
@@ -347,6 +357,9 @@ mod tests {
                 (false, false) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
             },
             (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Value::Bpchar(x), Value::Bpchar(y)) => {
+                unpadded(x).as_bytes().cmp(unpadded(y).as_bytes())
+            }
             (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
             (Value::Bytea(x), Value::Bytea(y)) => x.cmp(y),
             (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
@@ -522,6 +535,7 @@ mod tests {
             .prop_map(Value::Float8)
             .boxed(),
             DataType::Text | DataType::Varchar(_) => "[^\u{0}]{0,6}".prop_map(Value::Text).boxed(),
+            DataType::Char(_) => "[ -#a]{0,4}".prop_map(Value::Bpchar).boxed(),
             DataType::Numeric(_) => prop_oneof![
                 8 => (any::<bool>(), "[0-9]{1,12}", "[0-9]{0,12}").prop_map(|(neg, i, f)| {
                     let s = format!("{}{i}.{f}", if neg { "-" } else { "" });
@@ -551,6 +565,7 @@ mod tests {
                 Just(DataType::Bool),
                 Just(DataType::Float8),
                 Just(DataType::Text),
+                Just(DataType::Char(None)),
                 Just(DataType::Numeric(None)),
             ],
             1..4,
@@ -567,6 +582,7 @@ mod tests {
     fn normalized(v: &Value) -> Value {
         match v {
             Value::Float8(x) if *x == 0.0 => Value::Float8(0.0),
+            Value::Bpchar(s) => Value::Bpchar(unpadded(s).to_owned()),
             other => other.clone(),
         }
     }

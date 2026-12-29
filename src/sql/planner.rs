@@ -761,6 +761,7 @@ fn key_type(t: DataType) -> DataType {
     match t {
         // Same key encoding; avoids the length/typmod check on constants.
         DataType::Varchar(_) => DataType::Text,
+        DataType::Char(_) => DataType::Char(None),
         DataType::Numeric(_) => DataType::Numeric(None),
         t => t,
     }

@@ -1245,7 +1245,9 @@ fn row_description(cols: &[OutCol], formats: &[i16]) -> RowDescription {
                     None => -1,
                 };
                 let typmod = match c.ty {
-                    DataType::Varchar(Some(n)) => i32::try_from(n).map_or(-1, |n| n + 4),
+                    DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => {
+                        i32::try_from(n).map_or(-1, |n| n + 4)
+                    }
                     DataType::Numeric(Some((p, s))) => crate::types::numeric::typmod_encode(p, s),
                     _ => -1,
                 };
@@ -1294,7 +1296,7 @@ fn binary(v: &Value) -> Option<Vec<u8>> {
         Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => x.to_be_bytes().to_vec(),
         Value::Bool(b) => vec![u8::from(*b)],
         Value::Float8(f) => f.to_be_bytes().to_vec(),
-        Value::Text(s) => s.as_bytes().to_vec(),
+        Value::Text(s) | Value::Bpchar(s) => s.as_bytes().to_vec(),
         Value::Numeric(n) => n.to_binary(),
         Value::Uuid(u) => u.to_vec(),
         Value::Bytea(b) => b.clone(),
@@ -1321,6 +1323,7 @@ mod tests {
                 "2000-01-01 00:00:00.000001+00",
                 Some(vec![0, 0, 0, 0, 0, 0, 0, 1]),
             ),
+            (DataType::Char(None), "ab  ", Some(b"ab  ".to_vec())),
             (DataType::Uuid, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", None),
             (DataType::Bytea, "\\x00ff10", Some(vec![0, 0xFF, 0x10])),
             (DataType::Bytea, "\\x", Some(vec![])),

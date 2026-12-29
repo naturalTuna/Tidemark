@@ -28,6 +28,7 @@ const NUM: DataType = DataType::Numeric(None);
 const D: DataType = DataType::Date;
 const TS: DataType = DataType::Timestamp;
 const B: DataType = DataType::Bytea;
+const C: DataType = DataType::Char(None);
 const TZ: DataType = DataType::TimestampTz;
 
 const fn sig(name: &'static str, args: &'static [DataType], ret: DataType, func: Func) -> Sig {
@@ -72,6 +73,7 @@ const SIGS: &[Sig] = &[
     sig("character_length", &[T], I4, Func::Length),
     sig("octet_length", &[T], I4, Func::OctetLength),
     sig("octet_length", &[B], I4, Func::OctetLength),
+    sig("octet_length", &[C], I4, Func::OctetLength),
     sig("substring", &[B, I4], B, Func::Substring),
     sig("substring", &[B, I4, I4], B, Func::Substring),
     sig("substr", &[B, I4], B, Func::Substring),
@@ -109,7 +111,12 @@ const SIGS: &[Sig] = &[
 
 fn same(a: DataType, b: DataType) -> bool {
     let text = |t| matches!(t, DataType::Text | DataType::Varchar(_));
-    a == b || (text(a) && text(b)) || matches!((a, b), (DataType::Numeric(_), DataType::Numeric(_)))
+    a == b
+        || (text(a) && text(b))
+        || matches!(
+            (a, b),
+            (DataType::Numeric(_), DataType::Numeric(_)) | (DataType::Char(_), DataType::Char(_))
+        )
 }
 
 fn widens(from: DataType, to: DataType) -> bool {
@@ -127,7 +134,8 @@ fn widens(from: DataType, to: DataType) -> bool {
         DataType::TimestampTz => Some(3),
         _ => None,
     };
-    matches!((rank(from), rank(to)), (Some(a), Some(b)) if a < b)
+    matches!((from, to), (DataType::Char(_), DataType::Text))
+        || matches!((rank(from), rank(to)), (Some(a), Some(b)) if a < b)
         || matches!((date(from), date(to)), (Some(a), Some(b)) if a < b)
 }
 
@@ -455,6 +463,7 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         (Func::StartsWith, [Text(s), Text(p)]) => Ok(Value::Bool(s.starts_with(p.as_str()))),
         (Func::Ascii, [Text(s)]) => Ok(Int4(s.chars().next().map_or(0, |c| c as i32))),
         (Func::Chr, [Int4(n)]) => chr(*n),
+        (Func::OctetLength, [Value::Bpchar(s)]) => Ok(Int4(s.len() as i32)),
         (Func::OctetLength, [Value::Bytea(b)]) => Ok(Int4(b.len() as i32)),
         (Func::Encode, [Value::Bytea(b), Text(format)]) => {
             check_len(b.len().saturating_mul(4))?;

@@ -479,6 +479,7 @@ fn child_key_bounds(fk: &FkIn, key_vals: &[Value]) -> Result<Option<KeyRange>> {
         .iter()
         .map(|&p| match fk.child.columns[fk.child_cols[p]].ty {
             DataType::Varchar(_) => DataType::Text,
+            DataType::Char(_) => DataType::Char(None),
             DataType::Numeric(_) => DataType::Numeric(None),
             t => t,
         })

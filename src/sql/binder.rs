@@ -493,10 +493,11 @@ fn err(code: &'static str, msg: impl Into<String>) -> SqlError {
 /// NUMERIC without its type modifier: the type of computed values.
 const NUMERIC: DataType = DataType::Numeric(None);
 
-/// Drops a NUMERIC type modifier (results of operators and functions
-/// carry none, as in PostgreSQL).
+/// Drops a NUMERIC or CHAR type modifier (results of operators and
+/// functions carry none, as in PostgreSQL).
 fn plain(t: DataType) -> DataType {
     match t {
+        DataType::Char(_) => DataType::Char(None),
         DataType::Numeric(_) => NUMERIC,
         t => t,
     }
@@ -576,6 +577,22 @@ fn target_columns(table: &RelationInfo, names: &[String]) -> Result<Vec<usize>> 
     Ok(t)
 }
 
+/// The length in `char(n)` or `varchar(n)`.
+fn char_length(len: &ast::CharacterLength, name: &str) -> Result<u32> {
+    let ast::CharacterLength::IntegerLength { length, .. } = len else {
+        return Err(SqlError::unsupported(format!("{name}(max)")));
+    };
+    let problem = match *length {
+        0 => "must be at least 1",
+        1..=10_485_760 => return Ok(*length as u32),
+        _ => "cannot exceed 10485760",
+    };
+    Err(err(
+        code::INVALID_PARAMETER_VALUE,
+        format!("length for type {name} {problem}"),
+    ))
+}
+
 /// Maps a SQL type name to a column type.
 pub fn data_type(t: &ast::DataType) -> Result<DataType> {
     use ast::DataType as T;
@@ -588,19 +605,15 @@ pub fn data_type(t: &ast::DataType) -> Result<DataType> {
         T::Varchar(len) | T::CharacterVarying(len) | T::CharVarying(len) => {
             DataType::Varchar(match len {
                 None => None,
-                Some(ast::CharacterLength::IntegerLength { length, .. }) => {
-                    if *length == 0 || *length > 10_485_760 {
-                        return Err(err(
-                            code::INVALID_PARAMETER_VALUE,
-                            "length for type varchar must be between 1 and 10485760",
-                        ));
-                    }
-                    Some(*length as u32)
-                }
-                Some(ast::CharacterLength::Max) => {
-                    return Err(SqlError::unsupported("VARCHAR(MAX)"));
-                }
+                Some(n) => Some(char_length(n, "varchar")?),
             })
+        }
+        T::Char(None) | T::Character(None) => DataType::Char(Some(1)),
+        T::Char(Some(n)) | T::Character(Some(n)) => DataType::Char(Some(char_length(n, "char")?)),
+        T::Custom(name, mods)
+            if mods.is_empty() && object_name(name).is_ok_and(|n| n == "bpchar") =>
+        {
+            DataType::Char(None)
         }
         T::DoublePrecision | T::Float8 | T::Double(ast::ExactNumberInfo::None) => DataType::Float8,
         T::Float(ast::ExactNumberInfo::None) => DataType::Float8,
@@ -1643,6 +1656,26 @@ fn is_text(t: DataType) -> bool {
     matches!(t, DataType::Text | DataType::Varchar(_))
 }
 
+/// Any character type; all convert to each other implicitly.
+fn is_string(t: DataType) -> bool {
+    is_text(t) || matches!(t, DataType::Char(_))
+}
+
+/// The type two character types are compared as, or combined to: a CHAR and
+/// a TEXT meet as TEXT, and a CHAR and a VARCHAR as CHAR.
+fn string_type(a: DataType, b: DataType) -> Option<DataType> {
+    if !is_string(a) || !is_string(b) {
+        return None;
+    }
+    let char = |t| matches!(t, DataType::Char(_));
+    let text = |t| t == DataType::Text;
+    Some(if (char(a) || char(b)) && !text(a) && !text(b) {
+        DataType::Char(None)
+    } else {
+        DataType::Text
+    })
+}
+
 /// Coerces `b` to `to`. Implicit coercions are those PostgreSQL applies
 /// in operators and comparisons; assignment adds the casts allowed when
 /// storing into a column; explicit adds the rest of the cast table.
@@ -1674,7 +1707,7 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
             }),
             Expr::Const(Value::Text(s)) => {
                 let base = match to {
-                    DataType::Varchar(_) => DataType::Text,
+                    DataType::Varchar(_) | DataType::Char(_) => DataType::Text,
                     t => t,
                 };
                 let v = parse_value(base, &s)?;
@@ -1701,6 +1734,11 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
                     mode: cast_mode,
                 });
             }
+            if let (DataType::Char(_), DataType::Char(n)) = (from, to)
+                && (n.is_none() || mode == Coercion::Implicit)
+            {
+                return Ok(b.expr);
+            }
             let implicit = match (from, to) {
                 (f, t) if is_text(f) && is_text(t) => {
                     // A length limit only matters when storing.
@@ -1713,11 +1751,11 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
                     }
                     return Ok(b.expr);
                 }
-                (f, t) => wider(f, t) == Some(t),
+                (f, t) => (is_string(f) && is_string(t)) || wider(f, t) == Some(t),
             };
-            let assignment = implicit || wider(from, to).is_some() || is_text(to);
+            let assignment = implicit || wider(from, to).is_some() || is_string(to);
             let explicit = assignment
-                || is_text(from)
+                || is_string(from)
                 || matches!(
                     (from, to),
                     (DataType::Bool, DataType::Int4) | (DataType::Int4, DataType::Bool)
@@ -1762,8 +1800,11 @@ fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
                     None => *k,
                     Some(r) if r == *k => r,
                     Some(DataType::Numeric(_)) if matches!(k, DataType::Numeric(_)) => NUMERIC,
-                    Some(r) if is_text(r) && is_text(*k) => DataType::Text,
-                    Some(r) => match wider(r, *k) {
+                    // The first of CHAR and VARCHAR wins.
+                    Some(DataType::Varchar(_)) if matches!(k, DataType::Char(_)) => {
+                        DataType::Varchar(None)
+                    }
+                    Some(r) => match string_type(r, *k).or_else(|| wider(r, *k)) {
                         Some(t) => t,
                         None => {
                             return Err(err(
@@ -4363,7 +4404,7 @@ impl<'a> Binder<'a> {
                 escape_char: None,
             } => {
                 let x = to_text(self.bind_expr(expr, scope, clause)?, "LIKE")?;
-                let p = to_text(self.bind_expr(pattern, scope, clause)?, "LIKE")?;
+                let p = to_text(self.bind_expr(pattern, scope, clause)?, "LIKE pattern")?;
                 BExpr::known(
                     Expr::Like {
                         arg: Box::new(x),
@@ -4656,7 +4697,7 @@ impl<'a> Binder<'a> {
                     .into_iter()
                     .next()
                     .ok_or_else(|| SqlError::internal("arg"))?;
-                if !matches!(a.ty, Ty::Unknown) && !matches!(a.ty, Ty::Known(t) if is_text(t)) {
+                if !matches!(a.ty, Ty::Unknown) && !matches!(a.ty, Ty::Known(t) if is_string(t)) {
                     return Err(no_func(&[a]));
                 }
                 let a = coerce(a, DataType::Text, Coercion::Implicit)?;
@@ -4937,7 +4978,7 @@ impl<'a> Binder<'a> {
                     let s = self.bind_expr(s, scope, Clause::Select);
                     self.in_agg = false;
                     let s = s?;
-                    if matches!(s.ty, Ty::Known(t) if !is_text(t)) {
+                    if matches!(s.ty, Ty::Known(t) if !is_string(t)) {
                         return Err(err(
                             code::UNDEFINED_FUNCTION,
                             format!("function string_agg(text, {}) does not exist", s.ty.name()),
@@ -4960,6 +5001,7 @@ impl<'a> Binder<'a> {
             self.in_agg = false;
             let b = b?;
             let arg_ty = match &b.ty {
+                Ty::Known(DataType::Char(_)) if name == "string_agg" => DataType::Text,
                 Ty::Unknown if matches!(name, "bool_and" | "bool_or" | "every") => DataType::Bool,
                 Ty::Unknown => DataType::Text,
                 t => known(t)?,
@@ -5268,6 +5310,9 @@ fn concat(func: Func, args: Vec<BExpr>) -> Result<BExpr> {
         .into_iter()
         .enumerate()
         .map(|(i, a)| match a.ty {
+            Ty::Known(DataType::Char(_)) if i == 0 && func == Func::ConcatWs => {
+                coerce(a, DataType::Text, Coercion::Implicit)
+            }
             Ty::Known(t) if is_text(t) || i > 0 || func == Func::Concat => Ok(a.expr),
             Ty::Known(t) => Err(err(
                 code::UNDEFINED_FUNCTION,
@@ -5369,6 +5414,7 @@ fn data_type_name(t: &ast::DataType) -> Option<&'static str> {
         DataType::TimestampTz => "timestamptz",
         DataType::Text => "text",
         DataType::Varchar(_) => "varchar",
+        DataType::Char(_) => "bpchar",
         DataType::Numeric(_) => "numeric",
         DataType::Uuid => "uuid",
         DataType::Bytea => "bytea",
@@ -5423,7 +5469,11 @@ fn to_bool(b: BExpr, what: &str) -> Result<Expr> {
 fn to_text(b: BExpr, what: &str) -> Result<Expr> {
     match &b.ty {
         Ty::Unknown => coerce(b, DataType::Text, Coercion::Implicit),
-        Ty::Known(t) if is_text(*t) => Ok(b.expr),
+        // The padding of a CHAR value counts, but not that of a pattern.
+        Ty::Known(DataType::Char(_)) if what == "LIKE pattern" => {
+            coerce(b, DataType::Text, Coercion::Implicit)
+        }
+        Ty::Known(t) if is_string(*t) => Ok(b.expr),
         t => Err(err(
             code::UNDEFINED_FUNCTION,
             format!("operator does not exist: {} ~~ text ({what})", t.name()),
@@ -5543,7 +5593,8 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
             return Ok(BExpr::known(mk(l, r), DataType::Bytea));
         }
         // text || anything (anytextcat); unknown || unknown is text.
-        let textish = |t: &Ty| matches!(t, Ty::Unknown) || matches!(t, Ty::Known(k) if is_text(*k));
+        let textish =
+            |t: &Ty| matches!(t, Ty::Unknown) || matches!(t, Ty::Known(k) if is_string(*k));
         if !textish(&l.ty) && !textish(&r.ty) {
             return Err(no_op(&l.ty, &r.ty));
         }
@@ -5569,8 +5620,8 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         (Ty::Unknown, t) | (t, Ty::Unknown) => t.clone(),
         (Ty::Known(a), Ty::Known(b)) => {
             let (a, b) = (*a, *b);
-            if is_text(a) && is_text(b) {
-                Ty::Known(DataType::Text)
+            if let Some(t) = string_type(a, b) {
+                Ty::Known(t)
             } else if let Some(t) = wider(a, b) {
                 Ty::Known(t)
             } else if a == b {

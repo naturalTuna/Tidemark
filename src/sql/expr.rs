@@ -13,7 +13,7 @@ use super::error::{Result, SqlError, code};
 use super::plan::Plan;
 use super::sequence::SeqCall;
 use crate::types::numeric::ToIntError;
-use crate::types::{DataType, Numeric, Value};
+use crate::types::{DataType, Numeric, Value, unpadded};
 
 /// Binary operators. Operand types match (the binder inserts casts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +299,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
         (Value::Bytea(x), Value::Bytea(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Bpchar(x), Value::Bpchar(y)) => unpadded(x).as_bytes().cmp(unpadded(y).as_bytes()),
         (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
         (Value::Float8(x), Value::Float8(y)) => match (x.is_nan(), y.is_nan()) {
             (true, true) => Ordering::Equal,
@@ -428,6 +429,31 @@ fn like(s: &[char], p: &[char]) -> bool {
     }
 }
 
+/// `s` as a value of CHAR(n): padded to `n` characters, and cut to them if
+/// only spaces are lost or the cast is explicit.
+fn to_char(mut s: String, n: Option<u32>, mode: CastMode) -> Result<Value> {
+    let Some(n) = n else {
+        return Ok(Value::Bpchar(s));
+    };
+    let n = n as usize;
+    match s.char_indices().nth(n) {
+        Some((i, _)) => {
+            if mode == CastMode::Assignment && !unpadded(&s[i..]).is_empty() {
+                return Err(SqlError::new(
+                    code::STRING_DATA_RIGHT_TRUNCATION,
+                    format!("value too long for type character({n})"),
+                ));
+            }
+            s.truncate(i);
+        }
+        None => {
+            let have = s.chars().count();
+            s.extend(std::iter::repeat_n(' ', n - have));
+        }
+    }
+    Ok(Value::Bpchar(s))
+}
+
 /// Converts `v` to `to` (PostgreSQL's cast functions; the binder only
 /// creates casts that exist).
 pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
@@ -435,6 +461,9 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
         return Ok(Value::Null);
     }
     Ok(match (v, to) {
+        (Value::Text(s) | Value::Bpchar(s), DataType::Char(n)) => to_char(s, n, mode)?,
+        // As any other type a CHAR value loses its padding.
+        (Value::Bpchar(s), to) => cast(Value::Text(unpadded(&s).to_owned()), to, mode)?,
         (Value::Text(s), DataType::Varchar(Some(n))) => {
             let n = n as usize;
             match s.char_indices().nth(n) {
@@ -453,11 +482,11 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
         (Value::Text(s), DataType::Text | DataType::Varchar(None)) => Value::Text(s),
         (Value::Text(s), ty) => parse_value(ty, &s)?,
         // bool's text cast spells the word out (booltext), unlike boolout.
-        (Value::Bool(b), DataType::Text | DataType::Varchar(_)) => {
+        (Value::Bool(b), DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => {
             let s = if b { "true" } else { "false" };
             cast(Value::Text(s.to_owned()), to, mode)?
         }
-        (v, DataType::Text | DataType::Varchar(_)) => {
+        (v, DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => {
             let s = format_value(&v).unwrap_or_default();
             cast(Value::Text(s), to, mode)?
         }
@@ -706,7 +735,8 @@ impl Expr {
                 negated,
                 case_insensitive,
             } => match (arg.eval(row)?, pattern.eval(row)?) {
-                (Value::Text(s), Value::Text(p)) => {
+                // The padding of a CHAR value counts here.
+                (Value::Text(s) | Value::Bpchar(s), Value::Text(p)) => {
                     let (s, p) = if *case_insensitive {
                         (s.to_ascii_lowercase(), p.to_ascii_lowercase())
                     } else {

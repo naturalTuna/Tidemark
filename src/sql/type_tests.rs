@@ -817,3 +817,121 @@ fn zones_after_a_bare_date() {
         ],
     );
 }
+#[test]
+fn char_answers_as_postgres() {
+    check(
+        "create table c (id int primary key, a char(5), b varchar(5), d char); insert into c values (1,'ab','ab','x'),(2,'ab   ','ab ','y'),(3,'abcde','abcde',null),(4,null,null,'z'); create table p (k char(3) primary key); create table f (k char(5) references p); insert into p values ('a'), ('bcd'); insert into f values ('a'), ('bcd'); create index c_a on c (a);",
+        &[
+            (
+                "select id, '['||a||']', length(a), octet_length(a), char_length(a) from c order by id",
+                "1|[ab]|2|5|2\n2|[ab]|2|5|2\n3|[abcde]|5|5|5\n4|NULL|NULL|NULL|NULL",
+            ),
+            (
+                "select a, d from c order by id",
+                "ab   |x\nab   |y\nabcde|NULL\nNULL|z",
+            ),
+            ("select id from c where a = 'ab' order by id", "1\n2"),
+            ("select id from c where a = 'ab   ' order by id", "1\n2"),
+            ("select id from c where a = 'ab '::text order by id", ""),
+            ("select id from c where a = b order by id", "1\n2\n3"),
+            ("select id from c where a > 'ab' order by id", "3"),
+            ("select id from c where a like 'ab' order by id", ""),
+            ("select id from c where a like 'ab%' order by id", "1\n2\n3"),
+            ("select id from c where a like 'ab   ' order by id", "1\n2"),
+            (
+                "select id from c where a in ('ab','abcde') order by id",
+                "1\n2\n3",
+            ),
+            (
+                "insert into c values (5,'abcdef','a','x')",
+                "!22001: value too long for type character(5)",
+            ),
+            (
+                "insert into c values (5,'abcde  ','a','x') returning a",
+                "abcde",
+            ),
+            (
+                "insert into c values (6,'a','a','xy')",
+                "!22001: value too long for type character(1)",
+            ),
+            (
+                "select a, count(*) from c group by a order by a",
+                "ab   |2\nabcde|2\nNULL|1",
+            ),
+            ("select distinct a from c order by 1", "ab   \nabcde\nNULL"),
+            (
+                "select 'abcdef'::char(3), 'ab'::char(4)||'|', 'ab'::char, 12::char(4), true::char(2)",
+                "abc|ab||a|12  |tr",
+            ),
+            (
+                "select upper(a), a::text||'|', min(a) over () from c where id=1",
+                "AB|ab||ab   ",
+            ),
+            (
+                "select min(a), max(a), count(distinct a), string_agg(a, ',' order by id) from c",
+                "ab   |abcde|2|ab,ab,abcde,abcde",
+            ),
+            (
+                "select concat(a,'|'), a::varchar||'|', cast(a as varchar(3))||'|' from c where id=1",
+                "ab   ||ab||ab|",
+            ),
+            (
+                "select coalesce(a, 'zz')||'|', octet_length(coalesce(a, b)) from c where id=1",
+                "ab||5",
+            ),
+            (
+                "select 'a '::char(3) = 'a'::char(5), 'a '::char(3) < 'a!'::char(3), 'a'::char(1) = 'a '::text, 'a'::char(1)='a '::varchar",
+                "t|t|f|t",
+            ),
+            (
+                "select 'x'::char(0)",
+                "!22023: length for type char must be at least 1",
+            ),
+            ("select '12 '::char(4)::int + 1", "13"),
+            (
+                "select 'ab'::bpchar||'|', length('ab  '::bpchar), octet_length('ab  '::bpchar)",
+                "ab||2|4",
+            ),
+            (
+                "select replace(a, 'b', 'x')||'|', substring(a, 2)||'|', rpad(a, 4, '-'), reverse(a) from c where id=1",
+                "ax||b||ab--|ba",
+            ),
+            (
+                "select p.k, f.k, p.k = f.k from p join f on p.k = f.k order by 1",
+                "a  |a    |t\nbcd|bcd  |t",
+            ),
+            (
+                "insert into f values ('zz')",
+                "!23503: insert or update on table \"f\" violates foreign key constraint \"f_k_fkey\"",
+            ),
+            (
+                "delete from p where k = 'a'",
+                "!23503: update or delete on table \"p\" violates foreign key constraint \"f_k_fkey\" on table \"f\"",
+            ),
+            (
+                "insert into p values ('a  ')",
+                "!23505: duplicate key value violates unique constraint \"p_pkey\"",
+            ),
+            (
+                "select octet_length(k) from (select k from p union all select k from f) u order by 1",
+                "3\n3\n5\n5",
+            ),
+            (
+                "select octet_length(k) from (select k from p union select k from f) u order by 1",
+                "3\n3",
+            ),
+            (
+                "update c set a = b where id = 2 returning a||'|', octet_length(a)",
+                "ab||5",
+            ),
+            (
+                "create table g (x char(3) default 'q', y char(2) check (y <> 'no')); insert into g (y) values ('n'); select x, y, octet_length(x) from g",
+                "q  |n |3",
+            ),
+            (
+                "insert into g values ('a', 'no')",
+                "!23514: new row for relation \"g\" violates check constraint \"g_y_check\"",
+            ),
+        ],
+    );
+}

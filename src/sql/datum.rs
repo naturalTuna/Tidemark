@@ -17,7 +17,7 @@ pub fn format_value(v: &Value) -> Option<String> {
         Value::Date(d) => format_date(*d),
         Value::Timestamp(t) => format_timestamp(*t),
         Value::TimestampTz(t) => format_timestamptz(*t),
-        Value::Text(s) => s.clone(),
+        Value::Text(s) | Value::Bpchar(s) => s.clone(),
         Value::Numeric(n) => n.to_string(),
         Value::Uuid(u) => format_uuid(u),
         Value::Bytea(b) => format_bytea(b),
@@ -583,6 +583,10 @@ pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
                 ));
             }
             Value::Text(s.to_owned())
+        }
+        DataType::Char(_) => {
+            let v = parse_value(DataType::Text, s)?;
+            super::expr::cast(v, ty, super::expr::CastMode::Assignment)?
         }
         DataType::Uuid => Value::Uuid(parse_uuid(s).ok_or_else(|| invalid("uuid", s))?),
         DataType::Bytea => Value::Bytea(match s.strip_prefix("\\x") {

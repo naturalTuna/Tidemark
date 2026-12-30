@@ -516,6 +516,8 @@ pub struct PlanCache {
 pub(super) struct CachedPlan {
     /// The catalog cache generation read before binding.
     pub generation: u64,
+    /// The time zone it was bound in, which its constants depend on.
+    pub zone: std::sync::Arc<crate::types::zone::Zone>,
     /// Bound with `Expr::Param` for the parameters and optimized (the
     /// generic plan; [`instantiate`] makes it ready for one execution).
     pub bound: Bound,

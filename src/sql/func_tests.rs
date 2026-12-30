@@ -9,6 +9,7 @@ use super::tests::db;
 /// `!SQLSTATE: message`.
 pub(super) fn answer(s: &mut Session, sql: &str) -> String {
     let r: Result<_, SqlError> = s.execute(sql);
+    let _zone = s.enter_zone();
     match r {
         Err(e) => format!("!{}: {}", e.code, e.message),
         Ok(r) => r

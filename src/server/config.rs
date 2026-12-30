@@ -3,10 +3,12 @@
 //! strings, memory and time units), overridden by `-c name=value`.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::sql::AutovacuumConfig;
 use crate::storage::page::PAGE_SIZE;
+use crate::types::zone::{self, Zone};
 use crate::wal::SyncMode;
 use crate::wal::background::BackgroundConfig;
 
@@ -141,6 +143,8 @@ pub struct Config {
     pub deadlock_timeout: Duration,
     /// Default statement_timeout of sessions (`None`: no timeout).
     pub statement_timeout: Option<Duration>,
+    /// Default TimeZone of sessions.
+    pub timezone: Arc<Zone>,
     /// Default idle_in_transaction_session_timeout of sessions (`None`:
     /// no timeout).
     pub idle_in_transaction_session_timeout: Option<Duration>,
@@ -236,6 +240,7 @@ impl Default for Config {
             lock_timeout: None,
             deadlock_timeout: Duration::from_secs(1),
             statement_timeout: None,
+            timezone: zone::utc(),
             idle_in_transaction_session_timeout: None,
             max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
             autovacuum: true,
@@ -403,6 +408,7 @@ impl Config {
                 live,
             ),
             ("sync_timeout", show_time(self.sync_timeout), live),
+            ("timezone", self.timezone.name().to_owned(), live),
             (
                 "wal_receiver_timeout",
                 show_time(self.wal_receiver_timeout),
@@ -446,6 +452,7 @@ impl Config {
         self.ssl_key_file = new.ssl_key_file.clone();
         self.ssl_min_protocol_version = new.ssl_min_protocol_version;
         self.statement_timeout = new.statement_timeout;
+        self.timezone = new.timezone.clone();
         self.sync_timeout = new.sync_timeout;
     }
 }
@@ -462,6 +469,7 @@ pub const DEFAULT_FILE: &str = "\
 #lock_timeout = 0
 #deadlock_timeout = 1s
 #statement_timeout = 0
+#timezone = 'UTC'                      # of new sessions: a name of tzdata, such as 'Asia/Seoul'
 #idle_in_transaction_session_timeout = 0   # closes a session idle in an open transaction this long
 #autovacuum = on
 #autovacuum_naptime = 1min
@@ -561,6 +569,7 @@ impl Config {
                 let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
                 self.lock_timeout = (!d.is_zero()).then_some(d);
             }
+            "timezone" => self.timezone = zone::setting(v).ok_or_else(bad)?,
             "statement_timeout" => {
                 let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
                 self.statement_timeout = (!d.is_zero()).then_some(d);
@@ -900,6 +909,7 @@ mod tests {
             ("ssl_min_protocol_version", "TLSv1.3"),
             ("statement_timeout", "1d"),
             ("sync_timeout", "1s"),
+            ("timezone", "9"),
             ("wal_receiver_timeout", "1s"),
             ("wal_retrieve_retry_interval", "1s"),
             ("wal_sender_timeout", "0"),

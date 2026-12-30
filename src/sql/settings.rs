@@ -4,10 +4,12 @@
 //! transaction ends.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::error::{Result, SqlError, code};
 use crate::txn::Isolation;
+use crate::types::zone::{self, Zone};
 
 /// What the server reports as its version.
 pub const SERVER_VERSION: &str = "18.0";
@@ -51,6 +53,7 @@ pub struct Settings {
     pub search_path: String,
     /// The second half of DateStyle (MDY, DMY, YMD); output is always ISO.
     pub date_order: String,
+    pub time_zone: Arc<Zone>,
     /// Parameters this session has SET: a reload of the server's settings
     /// does not change them.
     explicit: BTreeSet<&'static str>,
@@ -69,6 +72,7 @@ impl Settings {
             extra_float_digits: 1,
             search_path: "\"$user\", public".to_owned(),
             date_order: "MDY".to_owned(),
+            time_zone: zone::utc(),
             explicit: BTreeSet::new(),
         }
     }
@@ -76,6 +80,9 @@ impl Settings {
     /// Takes the server's new defaults for what the session has not SET.
     pub fn adopt(&mut self, defaults: &Settings) {
         let own = |n: &str| self.explicit.contains(n);
+        if !own("TimeZone") {
+            self.time_zone = defaults.time_zone.clone();
+        }
         let (lock, statement, idle) = (
             own("lock_timeout"),
             own("statement_timeout"),
@@ -463,7 +470,8 @@ impl Settings {
                     self.idle_in_transaction_session_timeout =
                         defaults.idle_in_transaction_session_timeout;
                 }
-                "client_encoding" | "TimeZone" | "IntervalStyle" => {}
+                "TimeZone" => self.time_zone = defaults.time_zone.clone(),
+                "client_encoding" | "IntervalStyle" => {}
                 _ => return Err(cannot_change(name)),
             }
             return Ok(name);
@@ -507,13 +515,7 @@ impl Settings {
                 }
             }
             "TimeZone" => {
-                let ok = matches!(
-                    v.to_ascii_lowercase().as_str(),
-                    "utc" | "gmt" | "etc/utc" | "etc/gmt" | "z" | "zulu" | "uct" | "0" | "+00"
-                );
-                if !ok {
-                    return Err(invalid(name, v));
-                }
+                self.time_zone = zone::setting(v).ok_or_else(|| invalid(name, v))?;
             }
             "DateStyle" => {
                 let mut order = None;
@@ -565,7 +567,7 @@ impl Settings {
             "idle_in_transaction_session_timeout" => {
                 format_ms(self.idle_in_transaction_session_timeout)
             }
-            "TimeZone" => "UTC".to_owned(),
+            "TimeZone" => self.time_zone.name().to_owned(),
             "server_version_num" => SERVER_VERSION_NUM.to_owned(),
             "max_identifier_length" => "63".to_owned(),
             "max_index_keys" => "32".to_owned(),
@@ -605,7 +607,10 @@ mod tests {
             ("DateStyle", "ISO, DMY".into())
         );
         s.set("client_encoding", Some("utf-8"), &d).unwrap();
-        s.set("timezone", Some("Etc/UTC"), &d).unwrap();
+        s.set("timezone", Some("9"), &d).unwrap();
+        assert_eq!(s.show("TimeZone", None, 100).unwrap().1, "<+09>-09");
+        s.set("timezone", None, &d).unwrap();
+        assert_eq!(s.show("TimeZone", None, 100).unwrap().1, "UTC");
         s.set("default_transaction_isolation", Some("repeatable read"), &d)
             .unwrap();
         let rc = Current {
@@ -666,7 +671,7 @@ mod tests {
             code::INVALID_PARAMETER_VALUE
         );
         assert_eq!(
-            c(s.set("TimeZone", Some("Asia/Seoul"), &d)),
+            c(s.set("TimeZone", Some("Asia/Nowhere"), &d)),
             code::INVALID_PARAMETER_VALUE
         );
         assert_eq!(

@@ -706,7 +706,7 @@ impl Conn {
             ("server_version", SERVER_VERSION.to_owned()),
             ("session_authorization", user.to_owned()),
             ("standard_conforming_strings", "on".to_owned()),
-            ("TimeZone", "UTC".to_owned()),
+            ("TimeZone", s.time_zone.name().to_owned()),
         ];
         for (n, v) in reported {
             self.send(B::ParameterStatus(ParameterStatus::new(n.to_owned(), v)))?;
@@ -853,7 +853,10 @@ impl Conn {
                         .run_with_input(s, &CopyIn(RefCell::new(&mut *self)))
                         .and_then(|r| forget(session, statements, r));
                     match r {
-                        Ok(r) => self.result(&r, Some(&[]), &[])?,
+                        Ok(r) => {
+                            let _zone = session.enter_zone();
+                            self.result(&r, Some(&[]), &[])?;
+                        }
                         // The FATAL that ends the connection follows
                         // instead.
                         Err(_) if session.interrupt().is_terminated() => {
@@ -1018,6 +1021,7 @@ impl Conn {
             ));
         }
         let types = &p.params;
+        let _zone = session.enter_zone();
         let mut values = Vec::with_capacity(b.parameters.len());
         for (i, v) in b.parameters.iter().enumerate() {
             values.push(match v {
@@ -1192,6 +1196,7 @@ impl Conn {
         } else {
             pending.tag.clone()
         };
+        let _zone = session.enter_zone();
         for row in &batch {
             let dr = data_row(row, &formats).map_err(io_to_sql)?;
             self.send(B::DataRow(dr)).map_err(io_to_sql)?;

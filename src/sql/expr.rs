@@ -9,13 +9,15 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::datum::{DATE_RANGE, TIMESTAMP_END, USECS_PER_DAY, format_value, parse_value};
+use super::datum::{
+    DATE_RANGE, TIMESTAMP_END, USECS_PER_DAY, format_value, from_local, parse_value, to_local,
+};
 use super::error::{Result, SqlError, code};
 use super::plan::Plan;
 use super::regex::Regex;
 use super::sequence::SeqCall;
 use crate::types::numeric::ToIntError;
-use crate::types::{DataType, Numeric, Value, unpadded};
+use crate::types::{DataType, Numeric, Value, unpadded, zone};
 
 /// Binary operators. Operand types match (the binder inserts casts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +143,8 @@ pub enum Func {
     Ln,
     Log10,
     DateTrunc,
+    /// timezone(zone, time), which is `time AT TIME ZONE zone`.
+    AtTimeZone,
     /// date_part(): float8.
     DatePart,
     /// extract(): numeric.
@@ -705,14 +709,21 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
         (Value::Bool(b), DataType::Int4) => Value::Int4(i32::from(b)),
         (Value::Date(d), DataType::Date) => Value::Date(d),
         (Value::Date(d), DataType::Timestamp) => Value::Timestamp(midnight(d)?),
-        (Value::Date(d), DataType::TimestampTz) => Value::TimestampTz(midnight(d)?),
-        // TimeZone is always UTC, so both types hold the same number.
-        (Value::Timestamp(t) | Value::TimestampTz(t), DataType::Timestamp) => Value::Timestamp(t),
-        (Value::Timestamp(t) | Value::TimestampTz(t), DataType::TimestampTz) => {
-            Value::TimestampTz(t)
+        (Value::Date(d), DataType::TimestampTz) => {
+            Value::TimestampTz(from_local(midnight(d)?, &zone::current())?)
         }
-        (Value::Timestamp(t) | Value::TimestampTz(t), DataType::Date) => {
-            Value::Date(t.div_euclid(USECS_PER_DAY) as i32)
+        (Value::Timestamp(t), DataType::Timestamp) => Value::Timestamp(t),
+        (Value::TimestampTz(t), DataType::TimestampTz) => Value::TimestampTz(t),
+        (Value::Timestamp(t), DataType::TimestampTz) => {
+            Value::TimestampTz(from_local(t, &zone::current())?)
+        }
+        (Value::TimestampTz(t), DataType::Timestamp) => {
+            Value::Timestamp(to_local(t, &zone::current())?)
+        }
+        (Value::Timestamp(t), DataType::Date) => Value::Date(t.div_euclid(USECS_PER_DAY) as i32),
+        (Value::TimestampTz(t), DataType::Date) => {
+            let local = to_local(t, &zone::current())?;
+            Value::Date(local.div_euclid(USECS_PER_DAY) as i32)
         }
         (v, to) => {
             return Err(SqlError::new(

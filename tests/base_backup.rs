@@ -112,6 +112,7 @@ fn sql_base_backup_restores_rows() {
                     deadlock_timeout: Duration::from_millis(100),
                 },
                 statement_timeout: None,
+                time_zone: tidemark::types::zone::utc(),
                 idle_in_transaction_session_timeout: None,
                 max_connections: 10,
                 max_key_locks: 1000,

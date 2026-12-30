@@ -6,7 +6,7 @@
 use sqlparser::ast;
 
 use super::access::{self, Actor};
-use super::binder::{Binder, object_name, parse_query};
+use super::binder::{Binder, new_stored, object_name, parse_query};
 use super::error::{Result, SqlError, code};
 use super::plan::OutCol;
 use super::session::{QueryResult, Session, check_not_view};
@@ -114,9 +114,11 @@ pub fn create(s: &Session, txn: &mut Transaction, v: &CreateView) -> Result<Quer
     let cat = s.catalog();
     let done = QueryResult::tag("CREATE VIEW");
     check_not_view(&v.name)?;
-    let (query, columns, uses) = Binder::new(cat, txn)
-        .with_env(s.env_for_binder())
-        .bind_view_query(&v.query)?;
+    let (query, columns, uses) = new_stored(|| {
+        Binder::new(cat, txn)
+            .with_env(s.env_for_binder())
+            .bind_view_query(&v.query)
+    })?;
     let def = ViewDef {
         query: query.to_string(),
         uses,

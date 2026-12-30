@@ -14,15 +14,17 @@
 //!    same rule.
 //! 5. Joins with an equality between the two sides become hash joins.
 
+use std::borrow::Cow;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use super::datum::{EPOCH_2000_DAYS, USECS_PER_DAY};
 use super::error::Result;
 use super::expr::{BinOp, Expr, SubPlan};
 use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey};
 use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::catalog::{CatalogError, IndexInfo, RelationInfo, RowTest};
-use crate::types::{DataType, Value};
+use crate::types::{DataType, Value, zone};
 
 /// The condition of a partial index: all of the conjuncts.
 #[derive(Debug)]
@@ -871,7 +873,7 @@ struct Cond<'a> {
 }
 
 enum CondValues<'a> {
-    One(&'a Value),
+    One(Cow<'a, Value>),
     /// The values of an IN list that are not NULL (which match nothing).
     Many(Vec<&'a Value>),
     /// Known only when the plan runs: an outer parameter of a correlated
@@ -886,7 +888,6 @@ impl Cond<'_> {
             None => true,
             Some(DataType::Int8) => matches!(ty, DataType::Int2 | DataType::Int4),
             Some(DataType::Int4) => ty == DataType::Int2,
-            // TimeZone is always UTC: the same number and order.
             Some(_) => matches!(ty, DataType::Timestamp | DataType::TimestampTz),
         }
     }
@@ -896,9 +897,68 @@ impl Cond<'_> {
     }
 
     fn single(&self) -> Option<&Value> {
-        match self.values {
+        match &self.values {
             CondValues::One(v) => Some(v),
             _ => None,
+        }
+    }
+
+    /// The condition as conditions on the column itself, of type `ty`: none
+    /// if an index does not serve it. Only a time compared as one of the
+    /// other type, with or without time zone, changes.
+    fn on_column(self, ty: DataType) -> Vec<Self> {
+        if !self.fits(ty) {
+            return Vec::new();
+        }
+        let to_tz = match self.widened {
+            Some(DataType::TimestampTz) if ty == DataType::Timestamp => true,
+            Some(DataType::Timestamp) if ty == DataType::TimestampTz => false,
+            _ => return vec![self],
+        };
+        let zone = zone::current();
+        let sign = if to_tz { 1 } else { -1 };
+        // What the column has where the converted column has `v`.
+        let column_value = |v: &Value, days: i64| {
+            let (Value::Timestamp(t) | Value::TimestampTz(t)) = v else {
+                return v.clone();
+            };
+            let second = t.div_euclid(1_000_000) + EPOCH_2000_DAYS * 86_400;
+            let offset = zone.fixed_offset().unwrap_or_else(|| match to_tz {
+                true => zone.at(second).offset,
+                false => zone.offset_of_local(second),
+            });
+            let t = t
+                .saturating_add(sign * i64::from(offset) * 1_000_000)
+                .saturating_add(days * USECS_PER_DAY);
+            match ty {
+                DataType::Timestamp => Value::Timestamp(t),
+                _ => Value::TimestampTz(t),
+            }
+        };
+        let with = |op: BinOp, days: i64| {
+            Some(Cond {
+                col: self.col,
+                widened: None,
+                op,
+                list: false,
+                values: match &self.values {
+                    CondValues::One(v) => CondValues::One(Cow::Owned(column_value(v, days))),
+                    CondValues::RunTime => CondValues::RunTime,
+                    CondValues::Many(_) => return None,
+                },
+            })
+        };
+        if zone.fixed_offset().is_some() {
+            return with(self.op, 0).into_iter().collect();
+        }
+        // Where the clocks change, two values of the column can be the same
+        // when converted, or change their order: bounds a day wider (no
+        // change is larger) take in every row, and the filter checks them.
+        let (lower, upper) = (with(BinOp::GtEq, -1), with(BinOp::LtEq, 1));
+        match self.op {
+            BinOp::Gt | BinOp::GtEq => lower.into_iter().collect(),
+            BinOp::Lt | BinOp::LtEq => upper.into_iter().collect(),
+            _ => lower.into_iter().chain(upper).collect(),
         }
     }
 }
@@ -941,13 +1001,6 @@ fn as_column_type(ty: DataType, v: &Value) -> Option<Value> {
     let int = match v {
         Value::Int4(x) => i64::from(*x),
         Value::Int8(x) => *x,
-        Value::Timestamp(t) | Value::TimestampTz(t) => {
-            return Some(match ty {
-                DataType::Timestamp => Value::Timestamp(*t),
-                DataType::TimestampTz => Value::TimestampTz(*t),
-                _ => v.clone(),
-            });
-        }
         _ => return Some(v.clone()),
     };
     match ty {
@@ -1002,7 +1055,7 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
         _ => return None,
     };
     let values = match value {
-        Expr::Const(v) if !v.is_null() => CondValues::One(v),
+        Expr::Const(v) if !v.is_null() => CondValues::One(Cow::Borrowed(v)),
         e if run_time_value(e) => CondValues::RunTime,
         _ => return None,
     };
@@ -1031,7 +1084,11 @@ pub fn index_quals(
         let col = usize::from(c) - 1;
         let conds: Vec<Option<Cond>> = rest
             .iter()
-            .map(|p| index_cond(p).filter(|k| k.fits(table.columns[k.col].ty)))
+            .map(|p| {
+                let k = index_cond(p)?;
+                let ty = table.columns[k.col].ty;
+                k.on_column(ty).into_iter().next()
+            })
             .collect();
         let here = |i: &usize| conds[*i].as_ref().is_some_and(|c| c.col == col);
         let list = |i: &usize| conds[*i].as_ref().is_some_and(|c| c.list);
@@ -1130,7 +1187,10 @@ impl<'a> Conditions<'a> {
         let conds = preds
             .iter()
             .filter_map(|p| index_cond(p))
-            .filter(|k| k.fits(table.columns[k.col].ty))
+            .flat_map(|k| {
+                let ty = table.columns[k.col].ty;
+                k.on_column(ty)
+            })
             .collect();
         Self { preds, conds }
     }
@@ -1215,7 +1275,7 @@ impl<'a> Conditions<'a> {
                 values => {
                     let vs = match values {
                         CondValues::Many(vs) => vs.as_slice(),
-                        CondValues::One(v) => std::slice::from_ref(v),
+                        CondValues::One(v) => &[&**v],
                         CondValues::RunTime => &[],
                     };
                     // A value the column's type cannot hold matches no row.

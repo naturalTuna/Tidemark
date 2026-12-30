@@ -25,7 +25,7 @@ use super::access::{self, Actor};
 use super::activity::{Activity, BackendState};
 use super::binder::{
     Binder, Bound, ConstraintDef, CopySource, CopyTarget, Discard, Env as BindEnv, Kind, Modes,
-    OnConflict, Returning, Rules, Signal, Utility, classify, parse_expr,
+    OnConflict, Returning, Rules, Signal, Utility, classify, new_stored, parse_expr,
 };
 use super::copy;
 use super::datum::{format_value, parse_value};
@@ -61,7 +61,7 @@ use crate::stats::now_micros;
 use crate::stats::{StatsCollector, VacuumReport};
 use crate::storage::backend::RelFileId;
 use crate::txn::{CommandId, Isolation, Transaction, TransactionError, TransactionManager};
-use crate::types::Value;
+use crate::types::{Value, zone};
 use crate::vacuum::{self, VacuumStats};
 use crate::wal::Engine;
 use crate::wal::recovery::FIRST_OID;
@@ -177,10 +177,11 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
 }
 
 /// The session settings the server's configuration gives.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SessionDefaults {
     pub policy: WaitPolicy,
     pub statement_timeout: Option<Duration>,
+    pub time_zone: Arc<zone::Zone>,
     pub idle_in_transaction_session_timeout: Option<Duration>,
 }
 
@@ -191,6 +192,8 @@ pub struct DbOptions {
     pub policy: WaitPolicy,
     /// Default statement_timeout of sessions (`None`: no timeout).
     pub statement_timeout: Option<Duration>,
+    /// Default TimeZone of sessions.
+    pub time_zone: Arc<zone::Zone>,
     /// Default idle_in_transaction_session_timeout of sessions.
     pub idle_in_transaction_session_timeout: Option<Duration>,
     /// Shown by SHOW max_connections (the server enforces it).
@@ -209,6 +212,7 @@ impl Database {
             DbOptions {
                 policy,
                 statement_timeout: None,
+                time_zone: zone::utc(),
                 idle_in_transaction_session_timeout: None,
                 max_connections: 100,
                 max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
@@ -243,6 +247,7 @@ impl Database {
             defaults: Mutex::new(SessionDefaults {
                 policy: opts.policy,
                 statement_timeout: opts.statement_timeout,
+                time_zone: opts.time_zone.clone(),
                 idle_in_transaction_session_timeout: opts.idle_in_transaction_session_timeout,
             }),
             server_settings: Mutex::new(Vec::new()),
@@ -439,9 +444,10 @@ impl Database {
 
     /// Settings a new session starts with.
     pub fn default_settings(&self) -> Settings {
-        let d = *self.defaults.lock();
+        let d = self.defaults.lock().clone();
         let mut s = Settings::new(d.policy.lock_timeout, d.policy.deadlock_timeout);
         s.statement_timeout = d.statement_timeout;
+        s.time_zone = d.time_zone;
         s.idle_in_transaction_session_timeout = d.idle_in_transaction_session_timeout;
         s
     }
@@ -873,6 +879,12 @@ impl Session {
         }
     }
 
+    /// Makes the session's time zone that of the thread, for reading and
+    /// showing values, until the guard is dropped.
+    pub fn enter_zone(&self) -> zone::Entered {
+        zone::enter(self.settings.time_zone.clone())
+    }
+
     /// The lock waiting policy of this session's transactions.
     fn policy(&self) -> WaitPolicy {
         WaitPolicy {
@@ -936,6 +948,7 @@ impl Session {
         for name in [
             "application_name",
             "DateStyle",
+            "TimeZone",
             "default_transaction_read_only",
         ] {
             let (n, v) = to.show(name, None, 0)?;
@@ -973,6 +986,7 @@ impl Session {
         for name in [
             "application_name",
             "DateStyle",
+            "TimeZone",
             "default_transaction_read_only",
         ] {
             let (n, v) = self.settings.show(name, None, 0)?;
@@ -1166,6 +1180,7 @@ impl Session {
     /// bound in the open block's transaction (an error fails the block)
     /// or in a throwaway one.
     pub fn describe(&mut self, stmt: &ast::Statement) -> Result<Option<Vec<OutCol>>> {
+        let _zone = self.enter_zone();
         let kind = match classify(stmt) {
             Ok(k) => k,
             Err(e) => {
@@ -1269,6 +1284,7 @@ impl Session {
     /// Binds something without running it: in the open block's transaction
     /// (an error fails the block) or in a throwaway one.
     fn look<T>(&mut self, bind: impl FnOnce(&Session, &mut Transaction) -> Result<T>) -> Result<T> {
+        let _zone = self.enter_zone();
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Block(mut t) => {
                 let r = bind(self, &mut t);
@@ -1299,6 +1315,7 @@ impl Session {
     /// The optimized plan of one query or DML statement, bound in a
     /// throwaway transaction (for EXPLAIN and tests).
     pub fn plan(&mut self, sql: &str) -> Result<Plan> {
+        let _zone = self.enter_zone();
         let stmts = parse(sql)?;
         let [stmt] = stmts.as_slice() else {
             return Err(SqlError::new(code::SYNTAX_ERROR, "expected one statement"));
@@ -1346,6 +1363,7 @@ impl Session {
         stmt: &ast::Statement,
         input: Option<&dyn CopySource>,
     ) -> Result<QueryResult> {
+        let _zone = self.enter_zone();
         // statement_timeout runs per statement, also within a message
         // of several (PostgreSQL 13+).
         self.interrupt.arm(self.settings.statement_timeout);
@@ -2143,6 +2161,7 @@ impl Session {
         let generation = cat.cache_generation().filter(|_| !txn.changed_catalog());
         if let (Some(g), Some(c)) = (generation, &ctx.cache.entry)
             && c.generation == g
+            && c.zone == self.settings.time_zone
         {
             for &(rel, mode) in &c.locks {
                 txn.lock_relation(rel, mode)?;
@@ -2164,6 +2183,7 @@ impl Session {
         if reusable && let Some(generation) = generation {
             ctx.cache.entry = Some(CachedPlan {
                 generation,
+                zone: self.settings.time_zone.clone(),
                 bound: bound.clone(),
                 locks,
             });
@@ -2333,6 +2353,14 @@ impl Session {
                     }
                 };
                 let order = columns.iter().map(|(_, o)| *o).collect();
+                if let Some(e) = predicate
+                    && let Some(table) = cat.lookup_relation(txn, table)?
+                {
+                    new_stored(|| {
+                        let _stored = crate::types::zone::read_stored();
+                        Binder::new(cat, txn).bind_index_predicate(&table, e)
+                    })?;
+                }
                 let predicate = predicate.as_ref().map(ToString::to_string);
                 cat.create_index_with(txn, &name, table, &cols, order, *unique, predicate)?;
                 Ok(QueryResult::tag("CREATE INDEX"))
@@ -2573,7 +2601,8 @@ impl Session {
         let cat = &self.db.catalog;
         for c in columns {
             if let Some(text) = &c.default {
-                Binder::new(cat, txn).bind_default(c, &parse_expr(text)?)?;
+                let expr = parse_expr(text)?;
+                new_stored(|| Binder::new(cat, txn).bind_default(c, &expr))?;
             }
         }
         // Explicit names are reserved first.
@@ -2650,7 +2679,8 @@ impl Session {
                     continue;
                 }
                 ConstraintDef::Check { name, expr } => {
-                    let bound = Binder::new(cat, txn).bind_check(table, columns, expr)?;
+                    let bound =
+                        new_stored(|| Binder::new(cat, txn).bind_check(table, columns, expr))?;
                     let mut used = Vec::new();
                     bound.walk(&mut |e| {
                         if let Expr::Column(c) = e

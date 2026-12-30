@@ -30,7 +30,7 @@ use crate::lock::LockMode;
 use crate::stats::StatsCollector;
 use crate::storage::backend::RelFileId;
 use crate::txn::{Isolation, Transaction};
-use crate::types::{DataType, Numeric, Value};
+use crate::types::{DataType, Numeric, Value, zone};
 use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 
 /// Aggregate references are bound as `Column(AGG_MARK + i)` until the
@@ -954,6 +954,20 @@ pub(super) fn sequence_type(t: DataType) -> Result<SequenceType> {
     }
 }
 
+/// Binds an expression that is to be stored as text (`bind`). Refused if it
+/// has a time without a zone and the session's is not UTC, which is how the
+/// text will be read.
+pub(super) fn new_stored<T>(bind: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (r, ambiguous) = zone::ambiguous(bind);
+    if r.is_ok() && ambiguous {
+        return Err(SqlError::unsupported(
+            "a timestamptz constant without a time zone in a stored expression \
+             (write its zone, as in '2026-01-01 00:00+09')",
+        ));
+    }
+    r
+}
+
 /// Binds the text of a partial index's condition, for the catalog
 /// ([`Catalog::set_predicate_binder`]).
 pub fn index_predicate(
@@ -962,6 +976,8 @@ pub fn index_predicate(
     table: &RelationInfo,
     text: &str,
 ) -> std::result::Result<Arc<dyn RowTest>, CatalogError> {
+    // Sessions share it.
+    let _zone = zone::enter(zone::utc());
     let bound =
         parse_expr(text).and_then(|e| Binder::new(cat, txn).bind_index_predicate(table, &e));
     match bound {
@@ -1216,7 +1232,10 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
         S::Set(ast::Set::SetTimeZone { local, value }) => Utility::Set {
             local: *local,
             name: "TimeZone".to_owned(),
-            value: set_value(std::slice::from_ref(value))?,
+            value: match value {
+                ast::Expr::Identifier(i) if ident(i) == "local" => None,
+                v => set_value(std::slice::from_ref(v))?,
+            },
         },
         S::ShowVariable { variable } => {
             let words: Vec<String> = variable
@@ -3368,6 +3387,7 @@ impl<'a> Binder<'a> {
         &mut self,
         q: &ast::Query,
     ) -> Result<(ast::Query, Vec<OutCol>, Vec<u32>)> {
+        let _stored = zone::read_stored();
         let mut q = q.clone();
         self.recording = Some(Recording::default());
         let r = self.bind_query(&q);
@@ -3405,7 +3425,9 @@ impl<'a> Binder<'a> {
         let top = std::mem::take(&mut self.top);
         let recording = self.recording.take();
         let reads_target = self.reads_target;
+        let stored = zone::read_stored();
         let r = self.bind_query(&q);
+        drop(stored);
         self.reads_target = reads_target;
         self.recording = recording;
         self.top = top;
@@ -4119,6 +4141,7 @@ impl<'a> Binder<'a> {
 
     /// Binds a CHECK expression over the columns of a table.
     pub fn bind_check(&mut self, table: &str, columns: &[Column], e: &ast::Expr) -> Result<Expr> {
+        let _stored = zone::read_stored();
         let scope = scope_of(table, columns.iter().map(|c| (c.name.clone(), c.ty)));
         let b = self.bind_expr(e, &scope, Clause::Check)?;
         to_bool(b, "CHECK")
@@ -4135,9 +4158,10 @@ impl<'a> Binder<'a> {
         let fixed = self.reusable && self.volatile == volatile;
         self.reusable = reusable;
         let e = to_bool(b?, "WHERE")?;
-        let mut started = false;
-        e.walk(&mut |e| started |= *e == Expr::TxnStart);
-        if !fixed || started {
+        let types: Vec<DataType> = table.columns.iter().map(|c| c.ty).collect();
+        let mut varies = false;
+        e.walk(&mut |e| varies |= *e == Expr::TxnStart || depends_on_zone(e, &types));
+        if !fixed || varies {
             return Err(err(
                 code::INVALID_OBJECT_DEFINITION,
                 "functions in index predicate must be marked IMMUTABLE",
@@ -4148,6 +4172,7 @@ impl<'a> Binder<'a> {
 
     /// Binds a DEFAULT expression for column `col` (no column references).
     pub fn bind_default(&mut self, col: &Column, e: &ast::Expr) -> Result<Expr> {
+        let _stored = zone::read_stored();
         // An identity column's sequence is part of the table.
         self.trusted = col.identity.is_some();
         let b = self.bind_expr(e, &Scope::default(), Clause::Default);
@@ -4211,6 +4236,7 @@ impl<'a> Binder<'a> {
         let Some(text) = &c.default else {
             return Ok(None);
         };
+        let _stored = zone::read_stored();
         self.trusted = c.identity.is_some();
         let b = self.bind_expr(&parse_expr(text)?, &Scope::default(), Clause::Default);
         self.trusted = false;
@@ -5044,6 +5070,14 @@ impl<'a> Binder<'a> {
                 };
                 builtin("extract", vec![field, self.bind_expr(expr, scope, clause)?])?
             }
+            E::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => {
+                let name = self.bind_expr(time_zone, scope, clause)?;
+                let time = self.bind_expr(timestamp, scope, clause)?;
+                builtin("timezone", vec![name, time])?
+            }
             E::In { .. } => return Err(SqlError::unsupported(format!("expression {e}"))),
             other => return Err(SqlError::unsupported(format!("expression {other}"))),
         })
@@ -5452,8 +5486,12 @@ impl<'a> Binder<'a> {
                 Some(Value::TimestampTz(self.txn.start_time()))
             }
             "current_timestamp" if no_parens => Some(Value::TimestampTz(self.txn.start_time())),
-            // TimeZone is always UTC.
-            "localtimestamp" if no_parens => Some(Value::Timestamp(self.txn.start_time())),
+            "localtimestamp" if no_parens => {
+                let now = self.txn.start_time();
+                Some(Value::Timestamp(
+                    super::datum::to_local(now, &zone::current()).unwrap_or(now),
+                ))
+            }
             "pg_backend_pid" if empty => Some(Value::Int4(
                 self.env
                     .map_or(0, |e| i32::try_from(e.pid).unwrap_or(i32::MAX)),
@@ -6013,6 +6051,7 @@ fn column_name(e: &ast::Expr) -> String {
         E::Floor { .. } => "floor".to_owned(),
         E::Ceil { .. } => "ceil".to_owned(),
         E::Extract { .. } => "extract".to_owned(),
+        E::AtTimeZone { .. } => "timezone".to_owned(),
         _ => "?column?".to_owned(),
     }
 }
@@ -6094,6 +6133,56 @@ fn to_text(b: BExpr, what: &str) -> Result<Expr> {
             code::UNDEFINED_FUNCTION,
             format!("operator does not exist: {} ~~ text ({what})", t.name()),
         )),
+    }
+}
+
+/// The type of `e` over columns of types `columns` if it is a time; other
+/// types may give None.
+fn time_type(e: &Expr, columns: &[DataType]) -> Option<DataType> {
+    let of = |e: &Expr| time_type(e, columns);
+    match e {
+        Expr::Column(i) => columns.get(*i).copied(),
+        Expr::Const(Value::TimestampTz(_)) => Some(DataType::TimestampTz),
+        Expr::Const(Value::Timestamp(_)) => Some(DataType::Timestamp),
+        Expr::Const(Value::Date(_)) => Some(DataType::Date),
+        Expr::Cast { to, .. } => Some(*to),
+        Expr::Case { whens, otherwise } => whens
+            .iter()
+            .map(|(_, v)| v)
+            .chain(otherwise.as_deref())
+            .find_map(of),
+        Expr::Coalesce(args) => args.iter().find_map(of),
+        Expr::Func { func, args } => match func {
+            Func::AtTimeZone => match args.get(1).and_then(of)? {
+                DataType::TimestampTz => Some(DataType::Timestamp),
+                _ => Some(DataType::TimestampTz),
+            },
+            Func::DateTrunc => args.get(1).and_then(of),
+            Func::Greatest | Func::Least => args.iter().find_map(of),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether evaluating the node `e` itself reads the session's time zone.
+fn depends_on_zone(e: &Expr, columns: &[DataType]) -> bool {
+    use DataType as T;
+    let is_tz = |e: &Expr| time_type(e, columns) == Some(T::TimestampTz);
+    match e {
+        Expr::Cast { arg, to, .. } => match to {
+            T::Date | T::Timestamp => is_tz(arg) || time_type(arg, columns).is_none_or(is_string),
+            T::TimestampTz => !is_tz(arg),
+            to => is_string(*to) && is_tz(arg),
+        },
+        Expr::Func { func, args } => match func {
+            Func::DateTrunc if args.len() == 3 => false,
+            Func::DateTrunc | Func::DatePart | Func::Extract | Func::Concat | Func::ConcatWs => {
+                args.iter().any(is_tz)
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 

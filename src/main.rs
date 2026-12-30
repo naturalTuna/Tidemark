@@ -519,6 +519,7 @@ fn session_defaults(cfg: &Config) -> SessionDefaults {
             deadlock_timeout: cfg.deadlock_timeout,
         },
         statement_timeout: cfg.statement_timeout,
+        time_zone: cfg.timezone.clone(),
         idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
     }
 }
@@ -937,6 +938,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
                 deadlock_timeout: cfg.deadlock_timeout,
             },
             statement_timeout: cfg.statement_timeout,
+            time_zone: cfg.timezone.clone(),
             idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
             max_connections: cfg.max_connections,
             max_key_locks: cfg.max_key_locks,
@@ -1407,6 +1409,7 @@ fn primary(
                 deadlock_timeout: cfg.deadlock_timeout,
             },
             statement_timeout: cfg.statement_timeout,
+            time_zone: cfg.timezone.clone(),
             idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
             max_connections: cfg.max_connections,
             max_key_locks: cfg.max_key_locks,

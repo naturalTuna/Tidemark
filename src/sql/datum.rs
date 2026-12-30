@@ -3,6 +3,8 @@
 //! timestamp_in/timestamp_out, textin/textout, numeric_in/numeric_out).
 
 use super::error::{Result, SqlError, code};
+use crate::types::zone::{self, Zone};
+pub(super) use crate::types::zone::{civil_from_days, days_from_civil, days_in_month};
 use crate::types::{DataType, DateDays, Numeric, TimestampMicros, Value};
 
 /// The text form of a value as PostgreSQL sends it; `None` for NULL.
@@ -69,48 +71,45 @@ pub(super) const USECS_PER_DAY: i64 = 86_400_000_000;
 /// Days from 1970-01-01 to 2000-01-01.
 pub(super) const EPOCH_2000_DAYS: i64 = 10_957;
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant).
-pub(super) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = i64::from((m + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-pub(super) fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d)
-}
-
-fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        4 | 6 | 9 | 11 => 30,
-        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
-        2 => 28,
-        _ => 31,
-    }
-}
-
 /// timestamp_out in ISO style: `YYYY-MM-DD HH:MM:SS[.ffffff]` with
 /// trailing zeros of the fraction removed (` BC` for years before 1).
 pub fn format_timestamp(t: TimestampMicros) -> String {
     timestamp_text(t, "")
 }
 
-/// timestamptz_out: TimeZone is always UTC.
+/// timestamptz_out: the time in the session's zone, with its offset.
 pub fn format_timestamptz(t: TimestampMicros) -> String {
-    timestamp_text(t, "+00")
+    let offset = zone::current().at(unix_seconds(t)).offset;
+    timestamp_text(
+        t.saturating_add(i64::from(offset) * 1_000_000),
+        &zone::offset_text(offset),
+    )
+}
+
+/// The second of an instant or local time, counted from 1970.
+fn unix_seconds(t: TimestampMicros) -> i64 {
+    t.div_euclid(1_000_000) + EPOCH_2000_DAYS * 86_400
+}
+
+fn timestamp_out_of_range() -> SqlError {
+    SqlError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range")
+}
+
+fn in_range(t: Option<i64>) -> Result<TimestampMicros> {
+    t.filter(|t| *t < TIMESTAMP_END && *t >= i64::from(DATE_RANGE.start) * USECS_PER_DAY)
+        .ok_or_else(timestamp_out_of_range)
+}
+
+/// What the clocks in `zone` show at `t`.
+pub(super) fn to_local(t: TimestampMicros, zone: &Zone) -> Result<TimestampMicros> {
+    let offset = i64::from(zone.at(unix_seconds(t)).offset);
+    in_range(t.checked_add(offset * 1_000_000))
+}
+
+/// When the clocks in `zone` show `t`.
+pub(super) fn from_local(t: TimestampMicros, zone: &Zone) -> Result<TimestampMicros> {
+    let offset = i64::from(zone.offset_of_local(unix_seconds(t)));
+    in_range(t.checked_sub(offset * 1_000_000))
 }
 
 /// date_out in ISO style.
@@ -253,8 +252,8 @@ struct DateTime {
 }
 
 /// Parses `YYYY-MM-DD[( |T)HH:MM[:SS[.fraction]]][zone][ BC]`, a zone being
-/// `Z`, `UTC`, `GMT` or an offset `+HH[[:]MM[:SS]]`. There is no time zone
-/// database, so no other names.
+/// `Z`, an offset `+HH[[:]MM[:SS]]`, an abbreviation the session's zone uses,
+/// or the name of a zone.
 fn parse_datetime(ty: DataType, s: &str) -> Result<DateTime> {
     let bad = || {
         let name = match ty {
@@ -352,14 +351,20 @@ fn parse_datetime(ty: DataType, s: &str) -> Result<DateTime> {
         }
         time = ((h * 60 + mi) * 60 + se) * 1_000_000 + f;
     }
+    let days = days_from_civil(y, m as u32, d as u32) - EPOCH_2000_DAYS;
     let offset = match zone.to_ascii_lowercase().as_str() {
         "" => None,
         "z" | "utc" | "gmt" => Some(0),
-        name if name.contains('/') => {
-            return Err(SqlError::new(
-                code::INVALID_PARAMETER_VALUE,
-                format!("time zone \"{name}\" not recognized"),
-            ));
+        name if name.starts_with(|c: char| c.is_ascii_alphabetic()) => {
+            let local = (days + EPOCH_2000_DAYS) * 86_400 + time / 1_000_000;
+            let named = || Some(zone::find(name)?.offset_of_local(local));
+            let offset = zone::current().abbreviation(name).or_else(named);
+            Some(i64::from(offset.ok_or_else(|| {
+                if !name.contains('/') {
+                    return bad();
+                }
+                unknown_zone(name)
+            })?))
         }
         o => {
             let (sign, digits) = match o.as_bytes()[0] {
@@ -390,11 +395,14 @@ fn parse_datetime(ty: DataType, s: &str) -> Result<DateTime> {
             Some(sign * ((at(0) * 60 + at(1)) * 60 + at(2)))
         }
     };
-    Ok(DateTime {
-        days: days_from_civil(y, m as u32, d as u32) - EPOCH_2000_DAYS,
-        time,
-        offset,
-    })
+    Ok(DateTime { days, time, offset })
+}
+
+pub(super) fn unknown_zone(name: &str) -> SqlError {
+    SqlError::new(
+        code::INVALID_PARAMETER_VALUE,
+        format!("time zone \"{name}\" not recognized"),
+    )
 }
 
 /// timestamp_in; a zone is ignored, as in PostgreSQL.
@@ -402,9 +410,14 @@ pub fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
     timestamp(DataType::Timestamp, s, |_| 0)
 }
 
-/// timestamptz_in: UTC unless a zone is given.
+/// timestamptz_in: in the session's zone unless one is given.
 fn parse_timestamptz(s: &str) -> Result<TimestampMicros> {
-    timestamp(DataType::TimestampTz, s, |t| t.offset.unwrap_or(0))
+    timestamp(DataType::TimestampTz, s, |t| {
+        t.offset.unwrap_or_else(|| {
+            let local = (t.days + EPOCH_2000_DAYS) * 86_400 + t.time / 1_000_000;
+            i64::from(zone::offset_of_literal(local))
+        })
+    })
 }
 
 fn timestamp(ty: DataType, s: &str, offset: impl Fn(&DateTime) -> i64) -> Result<TimestampMicros> {

@@ -73,6 +73,8 @@ mod type_tests;
 mod view_tests;
 #[cfg(test)]
 mod window_tests;
+#[cfg(test)]
+mod zone_tests;
 
 pub use autovacuum::{Autovacuum, AutovacuumConfig};
 pub use session::{CopyOut, Database, DbOptions, QueryResult, Session, SessionDefaults};

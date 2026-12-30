@@ -6,6 +6,7 @@
 
 pub mod numeric;
 pub mod varlena;
+pub mod zone;
 
 use std::fmt;
 

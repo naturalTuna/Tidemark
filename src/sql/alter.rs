@@ -7,8 +7,8 @@ use sqlparser::ast;
 
 use super::access;
 use super::binder::{
-    Binder, ConstraintDef, column_def, data_type, ident, object_name, parse_expr, sequence_type,
-    table_constraint,
+    Binder, ConstraintDef, column_def, data_type, ident, new_stored, object_name, parse_expr,
+    sequence_type, table_constraint,
 };
 use super::error::{Result, SqlError, code};
 use super::expr::Expr;
@@ -434,7 +434,7 @@ fn run(s: &Session, txn: &mut Transaction, t: &RelationInfo, op: &AlterOp) -> Re
             let i = column(t, name)?;
             let mut c = t.columns[i].clone();
             not_identity(t, &c)?;
-            Binder::new(cat, txn).bind_default(&c, expr)?;
+            new_stored(|| Binder::new(cat, txn).bind_default(&c, expr))?;
             c.default = Some(expr.to_string());
             cat.change_column(txn, t, i, &c)?;
         }
@@ -760,8 +760,9 @@ fn stored_alike(from: DataType, to: DataType) -> bool {
         (T::Char(_), T::Char(None)) => true,
         (T::Numeric(_), T::Numeric(None)) => true,
         (T::Numeric(Some((p, s))), T::Numeric(Some((q, r)))) => s == r && p <= q,
-        // TimeZone is always UTC.
-        (T::Timestamp | T::TimestampTz, T::Timestamp | T::TimestampTz) => true,
+        (T::Timestamp, T::TimestampTz) | (T::TimestampTz, T::Timestamp) => {
+            crate::types::zone::current().fixed_offset() == Some(0)
+        }
         (a, b) => a == b,
     }
 }

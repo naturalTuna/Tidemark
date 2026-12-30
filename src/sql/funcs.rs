@@ -5,12 +5,13 @@
 
 use super::arrays;
 use super::datum::{
-    EPOCH_2000_DAYS, USECS_PER_DAY, civil_from_days, days_from_civil, escape, format_value, hex,
-    parse_escaped, parse_hex,
+    EPOCH_2000_DAYS, USECS_PER_DAY, civil_from_days, days_from_civil, escape, format_value,
+    from_local, hex, parse_escaped, parse_hex, to_local, unknown_zone,
 };
 use super::error::{Result, SqlError, code};
 use super::expr::{Func, compare, float_result};
 use super::pgcatalog;
+use crate::types::zone::{self, Zone};
 use crate::types::{DataType, Numeric, TimestampMicros, Value};
 
 /// One overload: argument types, result type.
@@ -112,6 +113,9 @@ const SIGS: &[Sig] = &[
     // timestamptz is the preferred type of the others.
     sig("date_trunc", &[T, TZ], TZ, Func::DateTrunc),
     sig("date_trunc", &[T, TS], TS, Func::DateTrunc),
+    sig("date_trunc", &[T, TZ, T], TZ, Func::DateTrunc),
+    sig("timezone", &[T, TZ], TS, Func::AtTimeZone),
+    sig("timezone", &[T, TS], TZ, Func::AtTimeZone),
     sig("date_part", &[T, TS], F8, Func::DatePart),
     sig("date_part", &[T, TZ], F8, Func::DatePart),
     sig("extract", &[T, TS], NUM, Func::Extract),
@@ -626,8 +630,17 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         (Func::DateTrunc, [Text(unit), Value::Timestamp(t)]) => {
             Ok(Value::Timestamp(date_trunc(unit, *t, TS)?))
         }
-        (Func::DateTrunc, [Text(unit), Value::TimestampTz(t)]) => {
-            Ok(Value::TimestampTz(date_trunc(unit, *t, TZ)?))
+        (Func::DateTrunc, [Text(unit), Value::TimestampTz(t)]) => Ok(Value::TimestampTz(
+            trunc_in_zone(unit, *t, &zone::current())?,
+        )),
+        (Func::DateTrunc, [Text(unit), Value::TimestampTz(t), Text(name)]) => Ok(
+            Value::TimestampTz(trunc_in_zone(unit, *t, &*named_zone(name)?)?),
+        ),
+        (Func::AtTimeZone, [Text(name), Value::TimestampTz(t)]) => {
+            Ok(Value::Timestamp(to_local(*t, &*named_zone(name)?)?))
+        }
+        (Func::AtTimeZone, [Text(name), Value::Timestamp(t)]) => {
+            Ok(Value::TimestampTz(from_local(*t, &*named_zone(name)?)?))
         }
         (Func::DatePart, [Text(field), t]) => {
             let (v, scale) = date_field(field, t)?;
@@ -736,12 +749,37 @@ fn unknown_unit(unit: &str, ty: DataType) -> SqlError {
     )
 }
 
+/// The zone AT TIME ZONE names: an abbreviation the session's zone uses, or
+/// as [`zone::find`].
+fn named_zone(name: &str) -> Result<std::sync::Arc<Zone>> {
+    if let Some(offset) = zone::current().abbreviation(name) {
+        return Ok(zone::offset(offset));
+    }
+    zone::find(name).ok_or_else(|| unknown_zone(name))
+}
+
+/// date_trunc by the clocks in `zone`.
+fn trunc_in_zone(unit: &str, t: TimestampMicros, zone: &Zone) -> Result<TimestampMicros> {
+    let local = to_local(t, zone)?;
+    let start = date_trunc(unit, local, TZ)?;
+    // Within a day the clock stays the one at `t`, also in an hour that
+    // comes twice.
+    let unit = unit.to_ascii_lowercase();
+    if matches!(
+        unit.trim_end_matches('s'),
+        "microsecond" | "millisecond" | "second" | "minute" | "hour"
+    ) {
+        return Ok(t - (local - start));
+    }
+    from_local(start, zone)
+}
+
 /// A date field as `value / 10^scale`, with the scale extract() shows.
 fn date_field(field: &str, v: &Value) -> Result<(i64, i32)> {
     let (t, ty) = match v {
         Value::Date(d) => (i64::from(*d).saturating_mul(USECS_PER_DAY), D),
         Value::Timestamp(t) => (*t, TS),
-        Value::TimestampTz(t) => (*t, TZ),
+        Value::TimestampTz(t) => (to_local(*t, &zone::current())?, TZ),
         _ => return Err(SqlError::internal("field of a value without a date")),
     };
     let field = field.to_ascii_lowercase();
@@ -762,13 +800,19 @@ fn date_field(field: &str, v: &Value) -> Result<(i64, i32)> {
     if let (Value::Date(d), "epoch") = (v, field.as_str()) {
         return Ok(((i64::from(*d) + EPOCH_2000_DAYS) * 86_400, 0));
     }
+    // Seconds that the session's zone is ahead of UTC.
+    let offset = match v {
+        Value::TimestampTz(utc) => (t - utc) / 1_000_000,
+        _ => 0,
+    };
     let d = t.div_euclid(USECS_PER_DAY) + EPOCH_2000_DAYS;
     let us = t.rem_euclid(USECS_PER_DAY);
     let (y, m, day) = civil_from_days(d);
     let whole = |v: i64| Ok((v, 0));
     match field.as_str() {
-        // TimeZone is always UTC.
-        "timezone" | "timezone_hour" | "timezone_minute" => whole(0),
+        "timezone" => whole(offset),
+        "timezone_hour" => whole(offset / 3600),
+        "timezone_minute" => whole(offset / 60 % 60),
         "microsecond" | "microseconds" => whole(us % 60_000_000),
         "millisecond" | "milliseconds" => Ok((us % 60_000_000, 3)),
         "second" | "seconds" => Ok((us % 60_000_000, 6)),
@@ -787,7 +831,7 @@ fn date_field(field: &str, v: &Value) -> Result<(i64, i32)> {
         "week" | "weeks" => whole((d - iso_year(d).1) / 7 + 1),
         "isoyear" => whole(shown_year(iso_year(d).0)),
         "epoch" => {
-            let us = t
+            let us = (t - offset * 1_000_000)
                 .checked_add(EPOCH_2000_DAYS * USECS_PER_DAY)
                 .ok_or_else(|| error(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"))?;
             Ok((us, 6))

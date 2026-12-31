@@ -986,6 +986,9 @@ fn killed_old_primary_rewound(network: bool) {
     insert(&mut ca, 0..100);
     ca.query("CREATE TABLE docs (id int PRIMARY KEY, doc text)");
     insert_large(&mut ca, 0..3);
+    ca.query("CREATE TABLE tags (id int PRIMARY KEY, d jsonb)");
+    ca.query("CREATE INDEX ON tags USING gin (d)");
+    insert_tags(&mut ca, 0..500);
     ca.query("SELECT label FROM tidemark_base_backup('b1')");
     let o = tidemark(&["restore", "-B", p(&bk.join("b1")), "-D", p(&b), "--standby"]);
     assert!(o.status.success(), "{o:?}");
@@ -993,6 +996,7 @@ fn killed_old_primary_rewound(network: bool) {
     nb.wait_log("consistent recovery state reached");
     insert(&mut ca, 100..200);
     insert_large(&mut ca, 3..6);
+    insert_tags(&mut ca, 500..1000);
     wait_caught_up(&mut ca);
 
     // Split brain: B is promoted while A goes on.
@@ -1006,6 +1010,8 @@ fn killed_old_primary_rewound(network: bool) {
         large(77)
     ));
     ca.query("VACUUM docs");
+    insert_tags(&mut ca, 5000..6000);
+    ca.query("UPDATE tags SET d = '{\"k\": 5}' WHERE id < 200");
     ca.query("CREATE TABLE a_only (x int)");
     ca.query("INSERT INTO a_only VALUES (1)");
     drop(ca);
@@ -1013,6 +1019,7 @@ fn killed_old_primary_rewound(network: bool) {
     let mut cb = nb.client();
     insert(&mut cb, 200..300);
     insert_large(&mut cb, 6..9);
+    insert_tags(&mut cb, 1000..1500);
     cb.query("CREATE TABLE b_only (x int)");
     cb.query("INSERT INTO b_only VALUES (2)");
     drop(cb);
@@ -1102,6 +1109,11 @@ fn killed_old_primary_rewound(network: bool) {
         let doc = c.one(&format!("SELECT doc FROM docs WHERE id = {i}"));
         assert!(doc == large(i), "document {i}");
     }
+    check_tags(&mut c);
+    assert_eq!(
+        c.one("SELECT count(*) FROM tags WHERE d @> '{\"k\": 5}'"),
+        "75"
+    );
     let mut probe = Client::connect(aport);
     probe.send(F::Query(Query::new("SELECT * FROM a_only".to_owned())));
     let err = probe.until_ready().unwrap_err();
@@ -1812,6 +1824,76 @@ fn large_values_survive_kill_9() {
             let doc = c.one(&format!("SELECT doc FROM docs WHERE id = {k}"));
             assert!(doc == large(got), "document {k} of update {got}");
         }
+    }
+    drop(c);
+    server.stop();
+}
+
+fn insert_tags(c: &mut Client, ids: std::ops::Range<i32>) {
+    c.query(&format!(
+        "INSERT INTO tags SELECT n, jsonb_build_object('k', n % 20, 'id', n) \
+         FROM generate_series({}, {}) n",
+        ids.start,
+        ids.end - 1
+    ));
+}
+
+/// The rows with each of a few keys, by an inverted index and without it.
+fn check_tags(c: &mut Client) {
+    for k in 0..20 {
+        let cond = format!("d @> '{{\"k\": {k}}}'");
+        let ids = "SELECT count(*) || ' ' || coalesce(sum(id), 0) FROM tags WHERE";
+        let plan = c.one(&format!("EXPLAIN SELECT id FROM tags WHERE {cond}"));
+        assert!(plan.contains("Index Scan using tags_d_idx"), "{plan}");
+        assert_eq!(
+            c.one(&format!("{ids} {cond}")),
+            c.one(&format!("{ids} ({cond}) IS TRUE")),
+            "key {k}"
+        );
+    }
+}
+
+/// kill -9 while rows of an inverted index are written, changed and
+/// vacuumed: after recovery it finds the rows a table scan finds.
+#[test]
+fn an_inverted_index_survives_kill_9() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let a = t.path().join("a");
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&a)])
+            .status
+            .success()
+    );
+    let port = free_port();
+    let opts = vec!["max_wal_size=4MB".to_owned()];
+    let mut server = Server::spawn(&a, port, &opts);
+    let mut c = server.client();
+    c.query("CREATE TABLE tags (id int PRIMARY KEY, d jsonb)");
+    c.query("CREATE INDEX ON tags USING gin (d)");
+    let docs = "jsonb_build_object('k', n % 20, 'id', n, 'w', 'w' || n * 7919)";
+    for round in 0..3 {
+        let (from, to) = (round * 500, round * 500 + 499);
+        c.query(&format!(
+            "INSERT INTO tags SELECT n, {docs} FROM generate_series({from}, {to}) n"
+        ));
+        c.query(&format!("DELETE FROM tags WHERE id % 7 = {round}"));
+        c.query("VACUUM tags");
+        c.query("UPDATE tags SET d = d || '{\"k\": 3}' WHERE id % 11 = 0");
+        let n: i64 = c.one("SELECT count(*) FROM tags").parse().unwrap();
+        // The kill meets this somewhere.
+        c.send(F::Query(Query::new(format!(
+            "INSERT INTO tags SELECT n, {docs} FROM generate_series(100000, 100999) n"
+        ))));
+        std::thread::sleep(Duration::from_millis(20 + 60 * round));
+        server.kill();
+        server = Server::spawn(&a, port, &opts);
+        c = server.client();
+        let got: i64 = c.one("SELECT count(*) FROM tags").parse().unwrap();
+        assert!(got == n || got == n + 1000, "{got} rows after {n}");
+        check_tags(&mut c);
+        c.query("DELETE FROM tags WHERE id >= 100000");
+        c.query("VACUUM tags");
+        check_tags(&mut c);
     }
     drop(c);
     server.stop();

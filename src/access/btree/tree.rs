@@ -216,7 +216,7 @@ impl BTree {
                 level: 0,
                 flags: flags::LEAF | flags::ROOT,
             };
-            build_page(&mut r, op, None, &[])?;
+            build_page(&mut r, op, None, &[] as &[&[u8]])?;
             r.mark_dirty();
             let mut m = mpin.write();
             build_meta(
@@ -1020,30 +1020,23 @@ impl BTree {
         item: Vec<u8>,
         child: Option<(u32, &mut [u8])>,
     ) -> Result<(Vec<u8>, Opaque)> {
-        let (op, high, mut items, first) = {
-            let n = Node::open(&lpage[..])?;
-            (
-                n.opaque(),
-                n.high_key()?.map(<[u8]>::to_vec),
-                n.data_items()?,
-                n.first_data(),
-            )
-        };
-        let idx = usize::from(pos - first);
+        // The items are taken from a copy while the page is built anew.
+        let before = lpage.to_vec();
+        let n = Node::open(&before[..])?;
+        let (op, high, mut items) = (n.opaque(), n.high_key()?, n.data_items()?);
+        let idx = usize::from(pos - n.first_data());
         let at_end = idx == items.len();
-        items.insert(idx, item);
-        let k = choose_split(&items, op, at_end, high.as_ref().map(Vec::len))?;
+        items.insert(idx, &item);
+        let k = choose_split(&items, op, at_end, high.map(<[u8]>::len))?;
 
         let mut right = items.split_off(k);
         let sep = if op.is_leaf() {
-            right[0].clone()
+            right[0].to_vec()
         } else {
             // The first right item's key moves up; it becomes minus infinity.
-            let first = &right[0];
-            let cut = first.len() - CHILD_LEN;
-            let sep = first[..cut].to_vec();
-            right[0] = first[cut..].to_vec();
-            sep
+            let (sep, child) = right[0].split_at(right[0].len() - CHILD_LEN);
+            right[0] = child;
+            sep.to_vec()
         };
 
         let left_op = Opaque {
@@ -1058,7 +1051,7 @@ impl BTree {
             flags: op.flags & !(flags::ROOT | flags::INCOMPLETE_SPLIT),
         };
         build_page(lpage, left_op, Some(&sep), &items)?;
-        build_page(rpage, right_op, high.as_deref(), &right)?;
+        build_page(rpage, right_op, high, &right)?;
         lpage.mark_dirty();
         rpage.mark_dirty();
 
@@ -1348,7 +1341,7 @@ pub fn entry_key_into(key: &[u8], tid: Tid, out: &mut Vec<u8>) -> Result<()> {
 /// inserts leave full pages behind); otherwise the split balances bytes.
 /// Every candidate must fit with its high key on both sides.
 fn choose_split(
-    items: &[Vec<u8>],
+    items: &[&[u8]],
     op: Opaque,
     at_end: bool,
     old_high: Option<usize>,

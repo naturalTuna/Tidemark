@@ -231,10 +231,10 @@ impl<B: AsRef<[u8]>> Node<B> {
         Ok(None)
     }
 
-    /// Copies all data items in order.
-    pub fn data_items(&self) -> Result<Vec<Vec<u8>>> {
+    /// All data items in order.
+    pub fn data_items(&self) -> Result<Vec<&[u8]>> {
         (self.first_data()..self.slot_count())
-            .map(|s| self.item(s).map(<[u8]>::to_vec))
+            .map(|s| self.item(s))
             .collect()
     }
 
@@ -266,7 +266,7 @@ pub fn build_page(
     buf: &mut [u8],
     op: Opaque,
     high: Option<&[u8]>,
-    items: &[Vec<u8>],
+    items: &[impl AsRef<[u8]>],
 ) -> Result<()> {
     let mut page = SlottedPage::init(&mut *buf, PageKind::BTree, SPECIAL_SIZE)?;
     op.encode(page.special_mut());
@@ -275,7 +275,7 @@ pub fn build_page(
     }
     for (slot, item) in high
         .into_iter()
-        .chain(items.iter().map(Vec::as_slice))
+        .chain(items.iter().map(AsRef::as_ref))
         .enumerate()
     {
         if !page.insert_item_at(SlotId(slot as u16), item)? {

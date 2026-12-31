@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-31 (세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-31 (질의 메모리 상한과 디스크 정렬·해시, json·jsonb; 세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -433,6 +433,20 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 852개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
    다음 추천: (1) 질의 메모리 상한(work_mem과 디스크 정렬·해시), (2) json 타입, (3) 4 vCPU 8 클라이언트 점 조회 격차.
 
+44. (완료, 2026-12-31) 질의 메모리 상한과 디스크를 쓰는 정렬·해시, json·jsonb. 설계 판단은 `docs/notes.md`의 "Open"에 있고 DESIGN에는 아직 옮기지 않았다(r11의 "디스크로 넘기지 않는다"와 다르다). 데이터 디렉터리 형식은 그대로다(json 컬럼을 만든 디렉터리는 이전 바이너리로 읽을 수 없다).
+   - 메모리: `work_mem`(기본 32MB, SET 가능)은 문장 하나 전체의 예산이다. 넘으면 정렬은 외부 병합, 해시 조인·집계·UNION류는 분할, DISTINCT·결과·커서·윈도·재귀는 임시 파일을 쓴다. 디스크로 옮길 수 없는 것(array_agg의 상태, IN 목록, 재귀 UNION의 키)은 `statement_mem_limit`(512MB)에서 53200으로 실패한다. 임시 파일은 `temp_file_limit`(8GB)에서 53400, 디스크가 차면 53100. EXPLAIN ANALYZE가 노드별 Memory·Disk를 보인다.
+   - json: `json`은 원문 그대로, `jsonb`는 PG 순서의 트리. 연산자, 첨자, 만들고 다루는 함수, 집계, `jsonb_array_elements`·`jsonb_each` 등과 FROM의 LATERAL 함수(앞 항목의 컬럼을 읽는 generate_series·unnest 포함), jsonb의 인덱스·GROUP BY·정렬, text·binary 프로토콜, 오류의 DETAIL.
+   - 드라이버를 위해: pg_enum, "char" 컬럼의 타입(oid 18), pg_type의 oid·"char" 행, 행마다 다른 `::regclass`와 pg_get_serial_sequence, 설정 `jit`(받기만 함), pg_typeof.
+   검증: json 문장 약 180개의 기대값은 PG 18의 답이다. 모든 연산자가 첫 행부터 디스크를 쓰는 시험 모드(`TIDEMARK_TEST_SPILL=1 cargo test --lib sql::`)로 SQL 테스트 전체가 통과한다.
+   드라이버: psycopg 3·psycopg2·asyncpg의 json·jsonb, SQLAlchemy 2.0(psycopg, asyncpg)의 create_all·JSON 조회·get_columns·get_indexes·reflect, Django 4.2의 JSONField 조회(키 경로, contains, has_key, 정렬). 시험한 범위에서 모두 된다.
+   성능(2 vCPU, 20만 행, 이전 빌드 대비): 디스크를 쓰지 않으면 해시 조인은 차이 없음. 기본 32MB에서는 20만 행 해시 조인이 조금 넘쳐 디스크를 쓰며 약 1.1~1.3배. 메모리의 행이 필요 없는 컬럼 자리까지 갖고 있어(행당 약 300바이트) PG보다 일찍 넘친다. 다른 질의는 VM 잡음(±30%) 안이라 작은 차이는 가리지 못했다.
+   남은 한계:
+   - 메모리: 인덱스 스캔이 모으는 TID와 VACUUM의 죽은 TID는 예산에 들지 않는다. 같은 키의 행이 아주 많은 조인은 그 부분을 여러 번 읽는다. 서버 전체의 상한은 없다(접속 수 × work_mem).
+   - json: jsonpath(`@?`, `860개 이상`), GIN, json_to_record·populate_record, WITH ORDINALITY, UPDATE의 첨자 대입, `IS JSON`, 윈도 함수로 쓴 json 집계 없음. 중첩 256단계까지. 값은 한 페이지(약 8KB)에 들어가야 한다(TOAST 없음). `json_agg(t)`에서 외부 조인의 없는 행은 null이 아니라 null만 든 객체가 된다.
+   - LATERAL은 FROM의 함수만. 서브쿼리의 LATERAL은 없다.
+   전체 테스트 880개(단위 788, 통합 92; vCPU 3개까지), clippy, fmt 통과.
+   다음 추천: (1) TOAST(8KB보다 큰 값; json에서 바로 부딪힌다), (2) jsonb GIN 인덱스, (3) 조인·정렬에서 필요한 컬럼만 메모리에 두기, (4) 4 vCPU 8 클라이언트 점 조회 격차.
+
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
 COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수치는 "원인 미확인 문제와 다음 순서" 표와 각 단계의 "남은 한계".
@@ -451,7 +465,7 @@ COPY와 SSL/TLS를 먼저 하고, 아래는 나중에 고른다. 자세한 수�
 - (해소, 2026-12-19) 종료 체크포인트 뒤 running-xacts 기록: 서버는 종료 체크포인트를 쓴 뒤에 WAL sender를 멈추므로, 그 사이 붙은 reader 때문에 sender가 체크포인트 뒤에 레코드를 쓰고 flush했다(재현: 종료 뒤 `log_running_xacts`가 성공). 기동은 WAL 끝까지 재생하므로 덮어쓰기는 없었지만, rewind의 로컬 소스는 "정상 종료한 WAL은 종료 체크포인트에서 끝난다"고 가정하고, 종료 뒤 체크포인트(base backup)는 control을 다시 InProduction으로 바꿀 수 있었다. 수정: 종료 체크포인트 레코드를 넣는 것과 같은 잠금(`Engine::closed`, checkpoint_lock과 별개)에서 WAL을 닫고, 그 뒤의 running-xacts와 체크포인트는 `RecoveryError::ShutDown`으로 거절(PG는 종료 뒤 삽입이 PANIC). sender는 이 오류를 조용히 건너뜀. 종료 control 쓰기도 한 번으로 줄임. 테스트 `wal::recovery::tests::nothing_is_logged_after_the_shutdown_checkpoint`. (reader의 CREATE INDEX 의심은 2026-12-18 해소: reader는 카탈로그 캐시가 없어 트랜잭션 스냅샷으로 카탈로그를 읽고 prepared 계획도 재사용하지 않으므로, 인덱스보다 오래된 스냅샷은 그 인덱스를 모른다. 테스트 `sql::tests::a_reader_snapshot_older_than_an_index_does_not_use_it`.)
 
 기능 한계(SQL·운영):
-- 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, LATERAL 없음. (INTERSECT/EXCEPT는 재개 지점 34번, 윈도 함수는 35번에서 해소)
+- 상관 서브쿼리의 semi-join 변환·결과 캐시 없음, LATERAL은 FROM의 함수만(44번). (INTERSECT/EXCEPT는 재개 지점 34번, 윈도 함수는 35번에서 해소)
 - pg_catalog는 psql `\d` 계열과 기본 information_schema까지(재개 지점 40번). 드라이버와 ORM은 재개 지점 42번의 범위까지. GUI 도구는 실물로 확인하지 않았고 pg_dump는 되지 않는다.
 - SASLprep, VALID UNTIL, 접속 수 제한 없음. 권한은 테이블 단위만(컬럼 권한, WITH GRANT OPTION, 역할 멤버십 없음). (테이블 권한 GRANT는 재개 지점 32번, pg_terminate_backend, idle_in_transaction_session_timeout, 설정 reload는 재개 지점 30번에서, savepoint는 37번에서 해소)
 
@@ -780,8 +794,8 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - 커밋 `e05041c`(DESIGN r13 문서 커밋)에 키 잠금 코드가 함께 들어갔다 (다음 커밋 `a48db1b`가 그 설명).
 - NUMERIC(r31, 23번): DETAIL 줄 없음(SqlError에 DETAIL 필드가 없다). 입력의 `0x`/`0o`/`0b` 접두사 없음. 수만 자리끼리의 나눗셈은 느리다(digit마다 이진 탐색). numeric 함수는 abs/round/trunc/ceil/floor/sign/mod (sqrt, power, ln, exp, div, to_char 없음). `round(x)`/`trunc(x)`의 정수·unknown 인자는 PG처럼 float8 버전.
 - SI 트랜잭션의 첫 스냅샷은 테이블 lock 대기 전에 잡힌다 (PG는 lock 후).
-- 인덱스 스캔은 시작할 때 범위의 TID를 모두 모은다. hash join/집계/정렬/nested loop의 내부 입력은 전부 메모리 (r11).
-- 결과는 문장 단위로 모두 모은 뒤 반환한다 (extended의 max_rows도 다 실행한 결과를 나눠 보냄).
+- 인덱스 스캔은 시작할 때 범위의 TID를 모두 모은다. (44번에서 해소) hash join/집계/정렬/nested loop의 내부 입력은 전부 메모리 (r11).
+- (44번에서 메모리는 해소: work_mem을 넘으면 디스크에 둔다) 결과는 문장 단위로 모두 모은 뒤 반환한다 (extended의 max_rows도 다 실행한 결과를 나눠 보냄).
 - NOTICE/WARNING은 문자열 목록을 서버가 NoticeResponse로 바꾼다 (SQLSTATE는 01000/00000 고정).
 - 플래너는 Project/Aggregate 위의 조건을 내려보내지 않는다. 인덱스 선택은 `컬럼 op 상수`와 `컬럼 IN (상수, ...)`(인덱스마다 목록 하나, 재개 지점 36번)만. IS NULL과 타입 변환된 컬럼은 제외하되, 정수 컬럼을 더 넓은 정수와 비교하는 것은 된다.
 - (해소, 2026-12-16) HOT 갱신(DESIGN r35). 인덱스 키가 바뀌거나 같은 페이지에 자리가 없으면 모든 인덱스에 새 엔트리를 넣는다.

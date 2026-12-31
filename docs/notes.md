@@ -8,8 +8,17 @@ moved into `DESIGN.md`.
 
 To decide:
 
-- **json types.** SQLAlchemy's asyncpg dialect does not connect without a
-  `json` type, and its reflection of columns calls json_build_object().
+- **Memory of a statement (resume point 44).** r11 says that nothing goes to
+  disk. Now `work_mem` (32MB) is one budget for all of a statement, not one
+  for each operator as in PostgreSQL: the memory of a session is known, and a
+  query with many operators goes to disk earlier. An operator may always
+  keep an eighth of it. What cannot go to disk fails at
+  `statement_mem_limit` (512MB). Each statement has one unnamed temporary
+  file, so a crash leaves nothing. There is no limit for the whole server.
+- **json (resume point 44).** `json` is its text and `jsonb` a tree, decoded
+  as a whole (PostgreSQL can reach into its binary form). Nesting ends at 256
+  levels, where PostgreSQL has the depth of its stack. Without TOAST a value
+  has to fit in a page.
 - **Large scans and the buffer pool.** A scan larger than the pool replaces
   its contents; PostgreSQL uses a small ring of buffers for these.
 

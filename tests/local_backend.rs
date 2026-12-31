@@ -209,3 +209,39 @@ fn growing_relations_reserve_space_behind_their_end() {
         assert!(buf.iter().all(|&b| b == p as u8), "page {p}");
     }
 }
+
+/// Extending takes the space at once and the new part reads as zeros, also
+/// where the file had other bytes before it was cut.
+#[test]
+fn extending_a_file_adds_zeros_that_have_space() {
+    use std::os::unix::fs::MetadataExt;
+    const PAGE: usize = 8192;
+    let dir = tempdir();
+    let be = LocalDirBackend::open(dir.path()).unwrap();
+    let key = FileKey::Relation(RelFileId(1));
+    be.create(key, FENCE).unwrap();
+    let at = |p: usize| (p * PAGE) as u64;
+    for p in 0..40 {
+        be.extend(key, at(p), PAGE, FENCE).unwrap();
+        assert_eq!(be.file_len(key).unwrap(), at(p + 1));
+        be.write_at(key, at(p), &filled(PAGE, 7), FENCE).unwrap();
+    }
+    be.truncate(key, at(20), FENCE).unwrap();
+    be.extend(key, at(20), 30 * PAGE, FENCE).unwrap();
+    be.sync(key).unwrap();
+
+    let be = LocalDirBackend::open(dir.path()).unwrap();
+    assert_eq!(be.file_len(key).unwrap(), at(50));
+    let m = std::fs::metadata(dir.path().join("rel/1")).unwrap();
+    assert!(m.blocks() * 512 >= at(50), "{} blocks", m.blocks());
+    let mut buf = filled(PAGE, 1);
+    for p in 0..50 {
+        be.read_at(key, at(p), &mut buf).unwrap();
+        let byte = if p < 20 { 7 } else { 0 };
+        assert!(buf.iter().all(|&b| b == byte), "page {p}");
+    }
+    assert!(matches!(
+        be.extend(key, at(50) + 1, PAGE, FENCE),
+        Err(StorageError::Misaligned { .. })
+    ));
+}

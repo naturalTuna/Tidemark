@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use super::aligned::IO_ALIGN;
+use super::aligned::{AlignedBuf, IO_ALIGN};
 use super::backend::{FenceToken, FileKey, StorageBackend, check_io_alignment};
 use super::{Result, StorageError};
 
@@ -80,22 +80,20 @@ impl OpenFile {
         }
         let len = offset.min(MAX_RESERVE).max(end - offset);
         self.reserved.store(offset + len, Ordering::Relaxed);
-        let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
-        else {
-            return;
-        };
         // A failure (not supported, disk full) is ignored: the write that
         // follows takes the space it needs, or reports what is wrong.
+        self.allocate(libc::FALLOC_FL_KEEP_SIZE, offset, len);
+    }
+
+    /// fallocate(2); returns whether it succeeded.
+    fn allocate(&self, mode: libc::c_int, offset: u64, len: u64) -> bool {
+        let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+        else {
+            return false;
+        };
         // SAFETY: fallocate takes no pointers, and the descriptor is open
         // for as long as `self.file` is borrowed.
-        let _ = unsafe {
-            libc::fallocate(
-                self.file.as_raw_fd(),
-                libc::FALLOC_FL_KEEP_SIZE,
-                offset,
-                len,
-            )
-        };
+        unsafe { libc::fallocate(self.file.as_raw_fd(), mode, offset, len) == 0 }
     }
 }
 
@@ -205,6 +203,26 @@ impl StorageBackend for LocalDirBackend {
         }
         f.write_all_at(buf, offset)
             .map_err(|e| io_err("pwrite", &self.path(file), e))
+    }
+
+    /// Takes the space and moves the file's end without writing: a direct
+    /// write of zeros would wait for the device, for every page a relation
+    /// grows by, and the page is written again anyway.
+    fn extend(&self, file: FileKey, offset: u64, len: usize, fence: FenceToken) -> Result<()> {
+        let f = self.handle(file)?;
+        let bytes = len as u64;
+        if matches!(file, FileKey::Relation(_)) {
+            f.reserve(offset, offset + bytes);
+        }
+        if offset.is_multiple_of(IO_ALIGN as u64)
+            && len.is_multiple_of(IO_ALIGN)
+            && f.allocate(0, offset, bytes)
+        {
+            return Ok(());
+        }
+        // Not supported by the file system, or failed: the write succeeds
+        // or reports what is wrong.
+        self.write_at(file, offset, &AlignedBuf::new(len)?, fence)
     }
 
     fn create(&self, file: FileKey, _fence: FenceToken) -> Result<()> {

@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::aligned::AlignedBuf;
 use super::backend::{FenceToken, FileKey, RelFileId, StorageBackend};
 use super::checksum::{set_checksum, verify_checksum};
 use super::page::{self, BlockNumber, PAGE_SIZE, PageHeader, is_new_page};
@@ -154,7 +153,7 @@ impl DiskManager {
         self.extend_by(rel, 1, fence)
     }
 
-    /// Appends `count` all-zero pages (at least one) with one write and
+    /// Appends `count` all-zero pages (at least one) in one request and
     /// returns the block number of the first.
     pub fn extend_by(&self, rel: RelFileId, count: u32, fence: FenceToken) -> Result<BlockNumber> {
         let count = count.max(1);
@@ -166,9 +165,9 @@ impl DiskManager {
             });
         }
         let blk = BlockNumber(n);
-        let zero = AlignedBuf::new(PAGE_SIZE * count as usize)?;
+        let len = PAGE_SIZE * count as usize;
         self.backend
-            .write_at(FileKey::Relation(rel), blk.byte_offset(), &zero, fence)?;
+            .extend(FileKey::Relation(rel), blk.byte_offset(), len, fence)?;
         self.pending_sync.lock().insert(rel);
         Ok(blk)
     }

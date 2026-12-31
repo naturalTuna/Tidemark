@@ -307,7 +307,7 @@ impl BufferPool {
 
     /// Appends a new block to `rel` and returns it pinned.
     ///
-    /// The block is written to disk as an all-zero page and the frame is
+    /// The block is added to the file as an all-zero page and the frame is
     /// zero-filled without reading it back (PostgreSQL's
     /// `ExtendBufferedRel`). The caller initializes the page and marks it
     /// dirty.
@@ -320,7 +320,7 @@ impl BufferPool {
         Ok((blk, pin))
     }
 
-    /// Appends `count` new blocks to `rel` with one write and returns the
+    /// Appends `count` new blocks to `rel` in one request and returns the
     /// first of them, pinned. The others are in the pool too, so that using
     /// them soon reads nothing. At most an eighth of the pool is taken; the
     /// second value tells how many blocks were appended.

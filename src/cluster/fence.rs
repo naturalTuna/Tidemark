@@ -186,6 +186,11 @@ impl StorageBackend for FencedBackend {
         self.inner.write_at(file, offset, buf, fence)
     }
 
+    fn extend(&self, file: FileKey, offset: u64, len: usize, fence: FenceToken) -> Result<()> {
+        self.check("extend", file, fence)?;
+        self.inner.extend(file, offset, len, fence)
+    }
+
     fn create(&self, file: FileKey, fence: FenceToken) -> Result<()> {
         self.check("create", file, fence)?;
         self.inner.create(file, fence)
@@ -347,6 +352,7 @@ mod tests {
             "the write carries epoch 2, but the current epoch is 3"
         );
         fenced_reason(be.truncate(FILE, 0, old));
+        fenced_reason(be.extend(FILE, 0, IO_ALIGN, old));
         fenced_reason(be.remove(FILE, old));
         fenced_reason(be.create(FileKey::Relation(RelFileId(8)), old));
 
@@ -354,6 +360,7 @@ mod tests {
         lease.revoke();
         fenced_reason(be.write_at(FILE, 0, &block(0xCD), token));
         fenced_reason(be.truncate(FILE, 0, token));
+        fenced_reason(be.extend(FILE, 0, IO_ALIGN, token));
         fenced_reason(be.remove(FILE, token));
         let mut got = block(0);
         be.read_at(FILE, 0, &mut got).unwrap();

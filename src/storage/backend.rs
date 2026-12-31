@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use super::aligned::IO_ALIGN;
+use super::aligned::{AlignedBuf, IO_ALIGN};
 use super::{Result, StorageError};
 
 /// Writer epoch used to fence stale writers in ha mode.
@@ -91,6 +91,13 @@ pub trait StorageBackend: Send + Sync + fmt::Debug {
     /// Writes all of `buf` at `offset`, extending the file if needed.
     /// Not durable until [`StorageBackend::sync`].
     fn write_at(&self, file: FileKey, offset: u64, buf: &[u8], fence: FenceToken) -> Result<()>;
+
+    /// Makes a file that ends at `offset` longer by `len` bytes, which read
+    /// as zeros and have space on the device. Both are multiples of
+    /// [`IO_ALIGN`]. Not durable until [`StorageBackend::sync`].
+    fn extend(&self, file: FileKey, offset: u64, len: usize, fence: FenceToken) -> Result<()> {
+        self.write_at(file, offset, &AlignedBuf::new(len)?, fence)
+    }
 
     /// Creates an empty file; fails if it exists. Durable on return.
     fn create(&self, file: FileKey, fence: FenceToken) -> Result<()>;

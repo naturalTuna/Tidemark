@@ -375,6 +375,8 @@ fn a_standby_replays_the_primary_across_restarts() {
     let mut c = primary.client();
     c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
     insert(&mut c, 0..100);
+    create_few(&mut c);
+    insert_few(&mut c, 0..1000);
     c.query("SELECT label FROM tidemark_base_backup('b1')");
     insert(&mut c, 100..200);
     let o = tidemark(&[
@@ -404,6 +406,9 @@ fn a_standby_replays_the_primary_across_restarts() {
     c.query("DELETE FROM t WHERE id >= 290");
     standby.stop();
     insert(&mut c, 300..400);
+    insert_few(&mut c, 1000..5000);
+    c.query("DELETE FROM few WHERE id % 7 = 0");
+    c.query("VACUUM few");
     let mut standby = Server::spawn(&sb, sport, &standby_opts);
     standby.wait_log("consistent recovery state reached");
 
@@ -484,6 +489,8 @@ fn a_standby_replays_the_primary_across_restarts() {
         "0"
     );
     assert_eq!(c.one("SELECT sum(k) FROM u"), "6");
+    assert_eq!(c.one("SELECT count(*) FROM few"), "4285");
+    check_few(&mut c);
     // Writable, with the unique index replayed as well.
     c.query("INSERT INTO t VALUES (1000, 'new')");
     c.send(F::Query(Query::new(
@@ -1489,6 +1496,8 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     let mut c = writer.client();
     c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
     insert(&mut c, 0..300);
+    create_few(&mut c);
+    insert_few(&mut c, 0..2000);
 
     let mut reader = Server::spawn_reader(&data, &conf, qport);
     reader.wait_log("reader attached to the writer");
@@ -1512,6 +1521,11 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     let mut rc = Client::connect(qport);
     assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
     assert_eq!(rc.one("SELECT v FROM t WHERE id = 599"), "row 599");
+    check_few(&mut rc);
+    insert_few(&mut c, 2000..5000);
+    c.query("DELETE FROM few WHERE id % 7 = 0");
+    wait_reader_caught_up(&mut c);
+    check_few(&mut rc);
     c.query("BEGIN");
     insert(&mut c, 2000..2010);
     c.query("UPDATE t SET v = 'changed' WHERE id = 599");
@@ -1557,7 +1571,10 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     let mut c = writer.client();
     assert_eq!(c.one("SELECT count(*) FROM t"), "600");
     insert(&mut c, 600..900);
+    check_few(&mut c);
+    insert_few(&mut c, 5000..6000);
     wait_reader_caught_up(&mut c);
+    check_few(&mut rc);
     assert!(reader.child.try_wait().unwrap().is_none(), "reader is up");
     assert_eq!(rc.one("SELECT count(*) FROM t"), "900");
     drop(rc);
@@ -1894,6 +1911,89 @@ fn an_inverted_index_survives_kill_9() {
         c.query("DELETE FROM tags WHERE id >= 100000");
         c.query("VACUUM tags");
         check_tags(&mut c);
+    }
+    drop(c);
+    server.stop();
+}
+
+/// A table with an index whose keys have many rows each.
+fn create_few(c: &mut Client) {
+    c.query("CREATE TABLE few (id int PRIMARY KEY, k int, s text)");
+    c.query("CREATE INDEX ON few (k)");
+    c.query("CREATE INDEX ON few (s, k DESC)");
+}
+
+fn insert_few(c: &mut Client, ids: std::ops::Range<i32>) {
+    c.query(&format!(
+        "INSERT INTO few SELECT n, n * 31 % 13, 's' || n * 7 % 3 FROM generate_series({}, {}) n",
+        ids.start,
+        ids.end - 1
+    ));
+}
+
+/// The rows of each key, by the indexes and without them.
+fn check_few(c: &mut Client) {
+    for k in 0..13 {
+        for (cond, index) in [
+            (format!("k = {k}"), "few_k_idx"),
+            (format!("s = 's{}' AND k > {k}", k % 3), "few_s_k_idx"),
+        ] {
+            let ids = "SELECT count(*) || ' ' || coalesce(sum(id), 0) FROM few WHERE";
+            let plan = c.one(&format!("EXPLAIN SELECT id FROM few WHERE {cond}"));
+            assert!(plan.contains(index), "{plan}");
+            assert_eq!(
+                c.one(&format!("{ids} {cond}")),
+                c.one(&format!("{ids} ({cond}) IS TRUE")),
+                "{cond}"
+            );
+        }
+    }
+}
+
+/// kill -9 while rows of few keys are written, changed and vacuumed.
+#[test]
+fn an_index_of_few_keys_survives_kill_9() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let a = t.path().join("a");
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&a)])
+            .status
+            .success()
+    );
+    let port = free_port();
+    let opts = vec!["max_wal_size=4MB".to_owned()];
+    let mut server = Server::spawn(&a, port, &opts);
+    let mut c = server.client();
+    create_few(&mut c);
+    for round in 0..4 {
+        insert_few(&mut c, round * 3000..round * 3000 + 3000);
+        c.query(&format!("DELETE FROM few WHERE id % 7 = {round}"));
+        c.query("VACUUM few");
+        c.query("UPDATE few SET k = 3 WHERE id % 11 = 0");
+        check_few(&mut c);
+        // The kill meets one of these.
+        let what = match round % 2 {
+            0 => "INSERT INTO few SELECT n, n % 13, 's1' FROM generate_series(100000, 119999) n"
+                .to_owned(),
+            _ => "UPDATE few SET k = k + 1, s = 's2'".to_owned(),
+        };
+        let sum = "SELECT count(*) || ' ' || sum(k) FROM few";
+        let before = c.one(sum);
+        c.send(F::Query(Query::new(what.clone())));
+        std::thread::sleep(Duration::from_millis(10 + 25 * round as u64));
+        server.kill();
+        server = Server::spawn(&a, port, &opts);
+        c = server.client();
+        check_few(&mut c);
+        if c.one(sum) != before {
+            // It had committed: whole.
+            let n = c.one("SELECT count(*) FROM few WHERE id >= 100000");
+            let changed = c.one("SELECT count(*) FROM few WHERE s <> 's2'");
+            assert!(n == "20000" || changed == "0", "{what}: {n}, {changed}");
+        }
+        c.query("DELETE FROM few WHERE id >= 100000");
+        c.query("VACUUM few");
+        check_few(&mut c);
     }
     drop(c);
     server.stop();

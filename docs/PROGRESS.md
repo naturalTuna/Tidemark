@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-31 (질의 메모리 상한과 디스크 정렬·해시, json·jsonb; 세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-31 (한 페이지보다 큰 값(TOAST); 질의 메모리 상한과 디스크 정렬·해시, json·jsonb; 세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -442,16 +442,28 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    성능(2 vCPU, 20만 행, 이전 빌드 대비): 디스크를 쓰지 않으면 해시 조인은 차이 없음. 기본 32MB에서는 20만 행 해시 조인이 조금 넘쳐 디스크를 쓰며 약 1.1~1.3배. 메모리의 행이 필요 없는 컬럼 자리까지 갖고 있어(행당 약 300바이트) PG보다 일찍 넘친다. 다른 질의는 VM 잡음(±30%) 안이라 작은 차이는 가리지 못했다.
    남은 한계:
    - 메모리: 인덱스 스캔이 모으는 TID와 VACUUM의 죽은 TID는 예산에 들지 않는다. 같은 키의 행이 아주 많은 조인은 그 부분을 여러 번 읽는다. 서버 전체의 상한은 없다(접속 수 × work_mem).
-   - json: jsonpath(`@?`, `860개 이상`), GIN, json_to_record·populate_record, WITH ORDINALITY, UPDATE의 첨자 대입, `IS JSON`, 윈도 함수로 쓴 json 집계 없음. 중첩 256단계까지. 값은 한 페이지(약 8KB)에 들어가야 한다(TOAST 없음). `json_agg(t)`에서 외부 조인의 없는 행은 null이 아니라 null만 든 객체가 된다.
+   - json: jsonpath(`@?`, `860개 이상`), GIN, json_to_record·populate_record, WITH ORDINALITY, UPDATE의 첨자 대입, `IS JSON`, 윈도 함수로 쓴 json 집계 없음. 중첩 256단계까지. (한 페이지 제한은 45번에서 해소) `json_agg(t)`에서 외부 조인의 없는 행은 null이 아니라 null만 든 객체가 된다.
    - LATERAL은 FROM의 함수만. 서브쿼리의 LATERAL은 없다.
    전체 테스트 880개(단위 788, 통합 92; vCPU 3개까지), clippy, fmt 통과.
    다음 추천: (1) TOAST(8KB보다 큰 값; json에서 바로 부딪힌다), (2) jsonb GIN 인덱스, (3) 조인·정렬에서 필요한 컬럼만 메모리에 두기, (4) 4 vCPU 8 클라이언트 점 조회 격차.
 
+45. (완료, 2026-12-31) 한 페이지보다 큰 값(TOAST). 설계 판단은 `docs/notes.md`의 "Open"에 있다.
+   - 저장: 페이지 1/4을 넘는 행은 큰 값부터 LZ4로 압축하고, 그래도 크면 `sys_toast_<oid>` 테이블에 나눠 넣는다. 값은 1GB까지. INSERT, COPY, UPDATE, ON CONFLICT, ALTER TABLE, TRUNCATE, VACUUM, CREATE INDEX가 다룬다.
+   - 읽기: 스캔은 문장이 보는 컬럼의 큰 값만 읽는다. 다른 컬럼만 바꾸는 UPDATE는 값을 다시 쓰지 않는다. 읽은 값은 문장의 메모리 예산에 든다.
+   - 보기: `EXPLAIN ANALYZE`의 `Large values: N`, `tm_tables.large_values_bytes`, pg_table_size·pg_total_relation_size에 포함. 값이 손상되면 XX001.
+   - 이전 디렉터리: 그대로 열린다. 이전에 만든 테이블은 VACUUM(autovacuum 포함) 뒤부터 큰 값을 받고, 그 전에는 전처럼 54000이다. 큰 값이 든 디렉터리는 이전 바이너리로 읽을 수 없다.
+   - 함께 고친 것: 배열 타입(43번) 이후 실제 psql의 `\d 테이블`이 오류였다(카탈로그 컬럼 3개의 타입). psql 테스트가 `--ignored`라 그동안 몰랐다. `\d`가 쓰는 식을 평소 테스트에도 넣었다.
+   검증: kill -9, 대기 사본, rewind 뒤의 큰 값, 디스크를 쓰는 시험 모드의 SQL 테스트 전체, 실제 psql 테스트 4개, psycopg·asyncpg로 300KB text·json·1MB bytea(text·binary, COPY)와 60MB bytea, 이전 바이너리로 만든 디렉터리.
+   성능: `docs/BENCHMARK.md`의 "큰 값". PG보다 느린 것: 압축 안 되는 100KB 쓰기(약 1.8배), 4KB 값 읽기(2~3배, 원인 미확인), 적재(약 1.4~1.7배). 나머지는 비슷하거나 잡음 안이다.
+   남은 한계: 인덱스 키 약 2KB, 시스템 카탈로그의 행, pg_column_size 없음, pg_class.reltoastrelid는 0, 큰 값 하나를 읽는 중에는 취소되지 않음, 압축 방식 선택(SET STORAGE/COMPRESSION) 없음.
+   전체 테스트 901개(단위 808, 통합 93). 그중 `a_standby_leaves_a_frozen_writer_for_the_promoted_reader`는 병렬 전체 실행 5회 중 4회 실패, 단독으로는 매번 통과: 무관한 감시 프로세스도 네 vCPU에서 동시에 최대 16.9초 늦게 깨어났고, 마지막 실패는 그 지연이 끝난 순간(05:13:01.41 UTC) 두 노드의 heartbeat가 함께 끊긴 것이다(lease 2초). VM 문제로 분류. 지연이 없던 단독 실행에서 fencing 8개 모두 통과. clippy, fmt 통과.
+   다음 추천: 아래 후보의 2번(jsonb GIN)부터.
+
 ## 다음 작업 후보 (기록만, 2026-12-31 사용자 지시)
 
-44번을 마친 시점의 추천 순서와 조치 방향. 방향은 제안이며 설계는 시작할 때 정한다. 한계 전체는 44번의 "남은 한계".
+44번을 마친 시점의 추천 순서(1번은 45번에서 해소)와 조치 방향. 방향은 제안이며 설계는 시작할 때 정한다. 한계 전체는 44번의 "남은 한계".
 
-1. TOAST: 행이 한 페이지(약 8KB)를 넘지 못한다. json에서 먼저 부딪힌다. 방향: 큰 값의 압축과 별도 테이블 분할 저장. 디스크 형식이 바뀔 수 있어 설계 결정이 먼저 필요하다.
+1. (해소, 재개 지점 45번) TOAST: 행이 한 페이지(약 8KB)를 넘지 못한다. json에서 먼저 부딪힌다. 방향: 큰 값의 압축과 별도 테이블 분할 저장. 디스크 형식이 바뀔 수 있어 설계 결정이 먼저 필요하다.
 2. jsonb GIN 인덱스: `@>`, `?` 조회가 지금은 전체 스캔이다. 배열의 `@>`, `&&`에도 쓸 수 있다.
 3. 조인·정렬의 행에 필요한 컬럼만 두기: 지금은 안 쓰는 컬럼 자리까지 행당 약 300바이트라, 20만 행 해시 조인이 32MB를 넘어 디스크를 쓴다(약 1.1~1.3배).
 4. 서버 전체의 메모리 상한: 지금은 문장마다의 상한뿐이라 동시 문장 수만큼 곱해진다. 방향: 모든 문장의 합을 세고, 넘으면 일찍 디스크로 보내거나 53200.
@@ -459,7 +471,7 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
 6. json의 빠진 기능: jsonpath, json_to_record·populate_record, 첨자 대입, `IS JSON`, WITH ORDINALITY, 윈도 함수로 쓴 json 집계. 서브쿼리의 LATERAL.
 7. 4 vCPU 8 클라이언트 점 조회 격차(아래 "원인 미확인").
 
-문서에서 결정할 것: DESIGN r11의 "디스크로 넘기지 않는다"가 지금 구현과 다르다. `docs/notes.md`의 메모리·json 항목을 r48로 옮길지 사용자의 답을 기다린다.
+문서에서 결정할 것: `docs/notes.md`의 큰 값 저장(45번) 항목을 DESIGN으로 옮길지. (메모리·json은 r48로 옮김)
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 
@@ -815,7 +827,7 @@ bench/        비교 벤치마크 스크립트(README.md), results/(CSV)
 - (해소, 2026-12-16) HOT 갱신(DESIGN r35). 인덱스 키가 바뀌거나 같은 페이지에 자리가 없으면 모든 인덱스에 새 엔트리를 넣는다.
 - lock manager는 전역 mutex 하나 (PG는 16 파티션). 행 갱신 대기는 공정성 보장 없음 (r7).
 - 크래시 한 번마다 인덱스 엔트리 없는 미커밋 heap 행이 남을 수 있음 (보이지 않음, vacuum 대상).
-- TOAST 없음 (튜플은 한 페이지 이내).
+- (해소, 재개 지점 45번) TOAST 없음. 인덱스 키(약 2KB)와 시스템 카탈로그의 행은 여전히 제한이 있다.
 - smgr DROP 레코드 없음.
 - 복제 모드(r24): 동기 대상은 따라잡은 대기 사본 중 아무나 하나(이름별 우선순위 없음). 커밋 대기는 문장 취소·statement_timeout으로 멈출 수 있다(27번, 커밋은 로컬에 남고 WARNING). 기다리던 중 운영 노드가 죽으면 그 커밋은 재기동 뒤 로컬에 커밋되어 있다(PG와 같음). 강등된 동안의 커밋은 대기 사본에 없을 수 있다. replication_mode는 재시작해야 바뀐다.
 - fencing(r25, 18번 단위 3까지): 검사는 StorageBackend를 지나는 쓰기만 본다 — 아카이브 디렉터리와 베이스 백업 디렉터리 쓰기는 검사하지 않는다(옛 운영 노드의 아카이브는 r17의 내용 비교가 검출). 대기 사본은 lease 없이 쓴다(받은 WAL의 재생). lease 없이는 종료 체크포인트도 쓰지 못해, witness가 죽은 채 lease가 만료된 운영 노드의 정상 종료는 abort로 끝난다(다음 기동이 복구). ha 모드에서는 수동 승격이 없다(`tidemark promote` 거절, promote 파일 무시): 전환은 운영 노드의 정상 종료로 한다. 따라서 sync 대기 사본이 붙은 운영 노드는 설정 변경을 위한 재시작도 전환이 된다. 대기 사본의 heartbeat 주기는 1초 고정이다. witness가 재시작하면 sync 목록과 resign을 잊어, leader가 다시 갱신할 때까지 자동 승격이 없다. 강등 확인을 기다리는 커밋은 witness에 닿지 못하면 lease 만료(다음 쓰기의 abort)까지 풀리지 않는다.

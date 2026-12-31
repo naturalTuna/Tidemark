@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r48 (2026-12-31)
+  - [수정] hash join, 집계, 정렬, DISTINCT를 메모리 안에서만 처리한다는 결정([SQL 실행] r11)을 문장 단위 메모리 예산과 임시 파일로 대체: [질의 메모리] 추가 (재개 지점 44번). (구현 중 추천대로 정함, 사용자 승인으로 docs/notes.md에서 이동)
+  - [추가] [json] (재개 지점 44번). (위와 같음)
 - r47 (2026-12-31)
   - [수정] TimeZone을 UTC로 고정한다는 결정([세션 설정] r15, [데이터 타입] r44)을 세션별 실제 시간대로 대체: [시간대] 추가. (사용자 승인)
   - [수정] 배열은 텍스트이고 컬럼 타입이 될 수 없다는 결정([pg_catalog와 information_schema] r46)을 저장되는 1차원 배열 타입으로 대체: [배열] 추가. json은 별도 작업. (사용자 승인)
@@ -636,7 +639,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 9단계 범위: CREATE/DROP TABLE·INDEX, INSERT(VALUES, SELECT), SELECT(WHERE, INNER/LEFT JOIN, GROUP BY, 집계 count/sum/avg/min/max, HAVING, ORDER BY, LIMIT/OFFSET, DISTINCT), UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK와 격리 수준 지정.
   윈도 함수는 [윈도 함수](r43), 서브쿼리·CTE·UNION은 [서브쿼리와 CTE](r35), EXPLAIN은 [EXPLAIN](r35).
 - 플래너는 비용 기반 플래너(ANALYZE 포함, 단계 미정) 전까지 규칙 기반이다 (r14: 12단계에서 플래너 통계를 수집하지 않는다): WHERE에 인덱스 선두 컬럼의 등호·범위 조건이 있으면 index scan, 등호 조인은 hash join, 나머지는 nested loop. 인덱스 조건으로 고른 행도 WHERE 전체로 다시 검사한다.
-- hash join, 집계, 정렬, DISTINCT는 메모리 안에서만 처리한다 (work_mem 초과 시 디스크 spill 없음).
+- hash join, 집계, 정렬, DISTINCT는 메모리 예산을 넘으면 임시 파일을 쓴다: [질의 메모리](r48; r11에서는 메모리 안에서만 처리했다).
 - 타입 규칙은 PG를 따른다: 정수 리터럴은 int4(넘치면 int8), 문자열 리터럴은 문맥 타입으로 변환되는 unknown, 정수 나눗셈은 정수, 정수 overflow와 0 나누기는 오류, NULL은 3값 논리.
   소수 리터럴과 bigint를 넘는 정수 리터럴은 PG처럼 numeric이고, 암묵 승격은 int4 < int8 < numeric < float8이다. sum(int8|numeric)과 avg(정수|numeric)는 numeric이다 (r31; 그 전의 float8 문맥 한정 허용과 0A000 거부는 23단계에서 끝났다).
   근거: 다른 타입으로 계산하면 출력이 PG와 달라 sqllogictest 비교가 깨진다.
@@ -673,6 +676,19 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - `KeySet`은 키에 번호를 매기고 키를 버퍼 하나에 둔다(GROUP BY, DISTINCT, 집합 연산, hash join). 해시는 테이블마다 무작위 seed를 쓰는 곱셈-접기 방식으로, 충돌을 노린 키를 막지만 전에 쓰던 SipHash보다 약하다.
 - 인덱스 스캔은 같은 heap 페이지의 연속 엔트리를 함께 읽는다(1개에서 시작해 최대 64개). 호출자가 요청하기 전에 행이 복사될 수 있다(순차 스캔은 원래 그렇다).
 - top-N 정렬은 단순 컬럼 프로젝션 아래로 내려가고 EXPLAIN에 그대로 보인다.
+
+[질의 메모리] (r48, 재개 지점 44번; PG의 work_mem과 비교)
+- `work_mem`(기본 32MB, SET 가능)은 문장 하나 전체의 예산이다. PG는 연산자마다의 상한이라 연산자가 많은 질의는 몇 배를 쓴다.
+  근거: 세션 하나가 쓰는 메모리를 미리 알 수 있다. 대가: 연산자가 많은 질의는 PG보다 일찍 디스크를 쓴다. 연산자 하나는 언제나 예산의 1/8까지는 가질 수 있다.
+- 넘으면 정렬은 외부 병합, 해시 조인·집계·집합 연산은 분할, 나머지(DISTINCT, 결과, 커서, 윈도, 재귀)는 임시 파일로 간다.
+- 디스크로 옮길 수 없는 것(array_agg의 상태, IN 목록 등)은 `statement_mem_limit`(512MB)에서 53200으로 실패한다.
+- 임시 파일은 문장마다 이름 없는 파일 하나다. 크래시가 나도 남지 않는다. 상한은 `temp_file_limit`(8GB).
+- 한계: 서버 전체의 상한은 없다.
+
+[json] (r48, 재개 지점 44번; PG의 json·jsonb와 비교)
+- `json`은 받은 원문 그대로, `jsonb`는 PG와 같은 키 순서의 트리로 저장한다.
+- `jsonb` 값은 통째로 해석한다. PG는 이진 형식 안에서 필요한 부분만 찾아 읽을 수 있다.
+- 중첩은 256단계까지다. PG는 스택 깊이가 한계다.
 
 [EXPLAIN] (r35, 33단계)
 - `EXPLAIN <SELECT|INSERT|UPDATE|DELETE>`는 최적화된 계획을 `QUERY PLAN` 한 열의 행으로 돌려준다(태그 EXPLAIN). 바인딩은 실행할 때와 같은 lock을 잡고 DML은 실행하지 않는다. prepared 문장(실행마다의 파라미터 값)과 reader 노드에서도 동작한다.

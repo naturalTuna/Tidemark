@@ -1,6 +1,7 @@
-//! Access methods: heap tuples and files, B+Tree indexes.
+//! Access methods: heap tuples and files, B+Tree and inverted indexes.
 
 pub mod btree;
+pub mod gin;
 pub mod heap;
 pub mod sequence;
 pub mod toast;

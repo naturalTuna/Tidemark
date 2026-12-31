@@ -1253,6 +1253,8 @@ enum ScanState {
     Start,
     /// Forward: the block to read next.
     Next(u32),
+    /// Forward: from this entry on.
+    From(Vec<u8>),
     /// Backward: what is left are the entries below this one.
     Before(Vec<u8>),
     Done,
@@ -1305,6 +1307,21 @@ impl ScanCursor {
         }
     }
 
+    /// The entries of `key` alone, without their keys, from the one at `tid`
+    /// on.
+    pub fn of_key(key: Vec<u8>, tid: Tid) -> Self {
+        let mut from = key.clone();
+        encode_tid(tid, &mut from);
+        let mut c = Self::new(
+            Bound::Included(key.clone()),
+            Bound::Included(key),
+            false,
+            false,
+        );
+        c.state = ScanState::From(from);
+        c
+    }
+
     /// The qualifying entries of the next leaf of `tree` (maybe none);
     /// `None` at the end. After an error there is nothing more.
     pub fn next_leaf(&mut self, tree: &BTree) -> Result<Option<Entries>> {
@@ -1329,6 +1346,10 @@ impl ScanCursor {
                     Bound::Included(k) | Bound::Excluded(k) => k.clone(),
                     Bound::Unbounded => Vec::new(),
                 };
+                let pin = tree.descend(&target)?.0;
+                self.leaf_at(tree, pin, Some(&target)).map(Some)
+            }
+            ScanState::From(target) => {
                 let pin = tree.descend(&target)?.0;
                 self.leaf_at(tree, pin, Some(&target)).map(Some)
             }

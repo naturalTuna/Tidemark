@@ -315,6 +315,12 @@ impl From<BTreeError> for SqlError {
             BTreeError::Key(k) => k.into(),
             BTreeError::Buffer(BufferError::Dropped { .. }) => Self::recovery_conflict(),
             BTreeError::KeyTooLarge { .. } => Self::new(code::FEATURE_NOT_SUPPORTED, e.to_string()),
+            BTreeError::SortFile(io) => {
+                super::spill::io_error(&io, "temporary file of an index build")
+            }
+            BTreeError::SortLimit { .. } => {
+                Self::new(code::CONFIGURATION_LIMIT_EXCEEDED, e.to_string())
+            }
             BTreeError::External(inner) => match inner.downcast::<HeapError>() {
                 Ok(h) => (*h).into(),
                 Err(other) => Self::internal(other),

@@ -5,10 +5,13 @@
 //! duplicates. Pages use the slotted layout with ordered line pointers
 //! (see [`page`]).
 
+mod build;
 pub mod key;
 pub mod page;
+mod sort;
 mod tree;
 
+pub use sort::{EntrySorter, SortSpace, Sorted};
 pub use tree::{BTree, BTreeScan, InsertOutcome, RootHint, ScanCursor, UniqueCheck, info, redo};
 
 use crate::buffer::BufferError;
@@ -31,6 +34,12 @@ pub enum BTreeError {
 
     #[error("index entry already exists")]
     Duplicate,
+
+    #[error("temporary file of an index build: {0}")]
+    SortFile(#[source] std::io::Error),
+
+    #[error("temporary file size exceeds temp_file_limit ({}kB)", limit >> 10)]
+    SortLimit { limit: u64 },
 
     #[error("relation is not a btree index")]
     NotABTree,

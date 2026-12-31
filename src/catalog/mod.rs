@@ -26,12 +26,18 @@ pub use view::ViewDef;
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
-use crate::access::btree::key::{KeyError, KeyOrder, encode_key, encode_part};
-use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint, UniqueCheck};
+use parking_lot::Mutex;
+
+use crate::access::btree::key::{KeyError, KeyOrder, TID_LEN, encode_key, encode_part};
+use crate::access::btree::{
+    BTree, BTreeError, EntrySorter, InsertOutcome, RootHint, SortSpace, UniqueCheck,
+};
 use crate::access::gin::GinOps;
 use crate::access::heap::TmResult;
 use crate::access::heap::{HeapError, HeapFile};
-use crate::access::tuple::{Tid, TupleDesc, TupleError, deform_tuple, form_tuple};
+use crate::access::tuple::{
+    Columns, Tid, TupleDesc, TupleError, deform_columns, deform_tuple, form_tuple,
+};
 use crate::access::visibility::Me;
 use crate::buffer::{BufferPool, FlushControl};
 use crate::lock::LockMode;
@@ -387,39 +393,6 @@ impl IndexInfo {
     /// of an inverted index are not.
     pub fn pins(&self, i: usize) -> bool {
         self.gin.is_none() && self.columns.iter().any(|&c| usize::from(c) == i + 1)
-    }
-}
-
-/// Entries of an inverted index being built, put in the tree in the order of
-/// their keys: a row's keys are all over it.
-#[derive(Default)]
-struct GinBuild {
-    entries: Vec<(Vec<u8>, Tid)>,
-    bytes: usize,
-}
-
-impl GinBuild {
-    const MOST: usize = 64 << 20;
-
-    fn add(&mut self, keys: Vec<Vec<u8>>, tid: Tid) {
-        for k in keys {
-            self.bytes += k.capacity() + size_of::<(Vec<u8>, Tid)>();
-            self.entries.push((k, tid));
-        }
-    }
-
-    fn flush(&mut self, txn: &Transaction, tree: &BTree) -> Result<()> {
-        self.entries.sort_unstable();
-        // Versions of one HOT chain have the same TID.
-        self.entries.dedup();
-        for (i, (k, tid)) in self.entries.drain(..).enumerate() {
-            if i % 1024 == 0 {
-                txn.check_interrupt()?;
-            }
-            tree.insert(&k, tid)?;
-        }
-        self.bytes = 0;
-        Ok(())
     }
 }
 
@@ -786,6 +759,7 @@ pub struct Catalog {
     cache: Option<CatalogCache>,
     /// Makes the conditions of partial indexes from their text.
     predicates: OnceLock<PredicateBinder>,
+    sort_space: Mutex<SortSpace>,
 }
 
 /// What a catalog read sees: a snapshot and the reading transaction.
@@ -840,6 +814,7 @@ impl Catalog {
             view: HeapFile::open(SYS_VIEW, pool.clone())?,
             indexes,
             predicates: OnceLock::new(),
+            sort_space: Mutex::default(),
             cache: engine.as_ref().map(|_| CatalogCache::default()),
             pool,
             tm,
@@ -1539,7 +1514,6 @@ impl Catalog {
         self.insert_row_checked(txn, SYS_INDEX, &index_row(oid, t.oid, &def, primary), name)?;
         self.engine()?.create_relation(rel)?;
         txn.drop_on_abort(rel);
-        let tree = BTree::create(rel, self.pool.clone())?;
         let info = IndexInfo {
             oid,
             name: name.to_owned(),
@@ -1562,19 +1536,38 @@ impl Catalog {
         // index check the key of the version they find (PostgreSQL indexes
         // one key per chain and hides the index from older snapshots with
         // indcheckxmin instead).
+        let entries = self.collect_entries(txn, t, &info)?;
+        self.fill_index(txn, &info, entries)?;
+        txn.next_command();
+        Ok(info)
+    }
+
+    /// The entries the index `info` has to have for the rows of `t`. Those
+    /// that count are of rows that no other may equal in a unique index.
+    fn collect_entries(
+        &self,
+        txn: &mut Transaction,
+        t: &RelationInfo,
+        info: &IndexInfo,
+    ) -> Result<EntrySorter> {
+        let xid = txn.write_xid()?;
         let heap = HeapFile::open(t.rel, self.pool.clone())?;
+        let toast = self.open_toast(t);
         let horizon = txn.tm().oldest_xmin();
         let desc = t.desc();
+        let reads = |i| info.reads(i);
+        let cols = Columns::new(&desc, (0..desc.attrs.len()).map(reads).collect());
+        let mut row = vec![Value::Null; desc.attrs.len()];
+        let mut key = Vec::new();
+        let mut entries = EntrySorter::new(self.sort_space.lock().clone());
         let end = heap.nblocks()?;
         let mut ahead = crate::buffer::ReadAhead::default();
-        let mut inverted = GinBuild::default();
-        for blk in 0..end {
+        let mut blk = 0;
+        'pages: while blk < end {
             // Between pages: a cancel aborts the transaction, which
             // deletes the new index file.
             txn.check_interrupt()?;
             heap.read_ahead(&mut ahead, blk, end);
-            let mut done: std::collections::HashSet<(crate::access::tuple::Tid, Vec<u8>)> =
-                std::collections::HashSet::new();
             for (root, _, tuple) in heap.page_chains(crate::storage::page::BlockNumber(blk))? {
                 let h =
                     crate::access::tuple::TupleHeader::decode(&tuple).map_err(HeapError::from)?;
@@ -1583,28 +1576,70 @@ impl Catalog {
                 {
                     continue;
                 }
-                let row = self.row_for_index(t, &desc, &info, &tuple)?;
+                deform_columns(&desc, &tuple, &cols, &mut row)?;
+                toast.read_columns(&desc, &mut row, reads)?;
+                if !info.covers(&row)? {
+                    continue;
+                }
                 if info.gin.is_some() {
-                    if info.covers(&row)? {
-                        inverted.add(info.gin_keys(t, &row)?, root);
+                    for key in info.gin_keys(t, &row)? {
+                        entries.add(&key, root, false)?;
                     }
                     continue;
                 }
-                if done.insert((root, Self::index_key(t, &info, &row)?)) {
-                    self.insert_entry(txn, t, &info, &tree, &heap, &row, root)
-                        .map_err(|e| match e {
-                            CatalogError::UniqueViolation(n) => CatalogError::DuplicateRows(n),
-                            e => e,
-                        })?;
-                }
+                // NULLs never conflict in a unique index.
+                let mut columns = info.columns.iter();
+                let null = columns.any(|&c| row[usize::from(c) - 1].is_null());
+                let counts = info.unique
+                    && !null
+                    && match crate::access::heap::unique_state(&h, Some(xid), txn.tm())? {
+                        UniqueCheck::Live => true,
+                        UniqueCheck::Ignore => false,
+                        UniqueCheck::Wait(x) => {
+                            // Adding entries of the page again does no harm.
+                            txn.wait_for(x)?;
+                            continue 'pages;
+                        }
+                    };
+                Self::index_key_into(t, info, &row, &mut key)?;
+                entries.add(&key, root, counts)?;
             }
-            if inverted.bytes >= GinBuild::MOST {
-                inverted.flush(txn, &tree)?;
-            }
+            blk += 1;
         }
-        inverted.flush(txn, &tree)?;
-        txn.next_command();
-        Ok(info)
+        Ok(entries)
+    }
+
+    /// Makes the file of the index `info` from its entries.
+    fn fill_index(&self, txn: &Transaction, info: &IndexInfo, entries: EntrySorter) -> Result<()> {
+        let mut entries = entries.finish()?;
+        let mut n = 0u32;
+        // The key of the last entry that counts.
+        let mut last: Option<Vec<u8>> = None;
+        BTree::build(info.rel, self.pool.clone(), &mut |entry| -> Result<bool> {
+            n = n.wrapping_add(1);
+            if n.is_multiple_of(1024) {
+                txn.check_interrupt()?;
+            }
+            let Some(counts) = entries.next(entry)? else {
+                return Ok(false);
+            };
+            if counts {
+                let key = &entry[..entry.len() - TID_LEN];
+                if last.as_deref() == Some(key) {
+                    return Err(CatalogError::DuplicateRows(info.name.clone()));
+                }
+                let last = last.get_or_insert_default();
+                last.clear();
+                last.extend_from_slice(key);
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    /// Sets what building an index may use of memory and disk.
+    pub fn set_sort_space(&self, space: SortSpace) {
+        *self.sort_space.lock() = space;
     }
 
     /// Drops index `name` within `txn` (file deleted at commit).

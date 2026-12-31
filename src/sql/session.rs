@@ -45,6 +45,7 @@ use super::sysviews;
 use super::view;
 use super::writer::{TableWriter, Writer};
 use crate::access::btree::BTree;
+use crate::access::btree::SortSpace;
 use crate::access::gin::GinOps;
 use crate::access::heap::{HeapError, HeapFile, TmResult};
 use crate::access::tuple::{TupleHeader, deform_tuple};
@@ -94,6 +95,15 @@ pub struct Database {
     /// On a reader node: the node whose pool and snapshots the catalogs
     /// are read with. Sessions are read-only there.
     reader: Option<Arc<Reader>>,
+}
+
+/// What building an index may use: as much disk as a statement.
+fn sort_space(limits: &Limits) -> SortSpace {
+    SortSpace {
+        directory: limits.directory.clone(),
+        limit: limits.temp_file,
+        ..SortSpace::default()
+    }
 }
 
 fn read_only(what: &str) -> SqlError {
@@ -253,6 +263,7 @@ impl Database {
         opts: DbOptions,
     ) -> Result<Arc<Self>> {
         catalog.set_predicate_binder(super::binder::index_predicate);
+        catalog.set_sort_space(sort_space(&opts.limits));
         Ok(Arc::new(Self {
             catalog,
             reader,
@@ -500,6 +511,7 @@ impl Database {
     /// Open sessions follow at their next statement, except for what they
     /// have SET; an open transaction keeps its lock_timeout.
     pub fn set_defaults(&self, d: SessionDefaults) {
+        self.catalog.set_sort_space(sort_space(&d.limits));
         *self.defaults.lock() = d;
         self.generation.fetch_add(1, Ordering::SeqCst);
     }

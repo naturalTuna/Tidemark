@@ -805,7 +805,7 @@ impl HeapFile {
 
 /// A version's state for a unique index check (see
 /// [`HeapFile::unique_check`]).
-fn unique_state(
+pub(crate) fn unique_state(
     h: &TupleHeader,
     me: Option<Xid>,
     tm: &dyn TransactionManager,

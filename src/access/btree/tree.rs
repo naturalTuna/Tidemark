@@ -46,7 +46,7 @@ use crate::txn::Xid;
 use crate::wal::log_and_stamp;
 use crate::wal::record::{BlockRef, Record, RmgrId};
 
-const META_BLOCK: u32 = 0;
+pub(super) const META_BLOCK: u32 = 0;
 
 /// `info` values of B+Tree WAL records.
 pub mod info {
@@ -72,6 +72,8 @@ pub mod info {
     /// Main data: has-left flag. Blocks: [left sibling (`next u32`)], the
     /// leaf (DELETED), the right sibling (`prev u32`).
     pub const UNLINK: u8 = 7;
+    /// Pages of an index built from sorted entries (images).
+    pub const BUILD: u8 = 8;
 
     /// SPLIT main-data flag: an old right sibling block follows.
     pub const SPLIT_HAS_SIBLING: u8 = 0x01;
@@ -227,6 +229,10 @@ impl BTree {
     /// first descent that has no usable hint.
     pub fn open_shared(rel: RelFileId, pool: Arc<BufferPool>, root: Arc<RootHint>) -> Self {
         Self::new(rel, pool, root)
+    }
+
+    pub(super) fn set_root_hint(&self, blk: u32) {
+        self.root.set(blk);
     }
 
     /// Number of levels (1 = the root is a leaf).
@@ -1036,7 +1042,7 @@ impl BTree {
 
 /// A block reference carrying a full image of `page` (a page built from
 /// scratch, so redo just restores it).
-fn image_block(rel: RelFileId, blk: u32, page: &[u8]) -> BlockRef {
+pub(super) fn image_block(rel: RelFileId, blk: u32, page: &[u8]) -> BlockRef {
     let mut b = BlockRef::new(rel, BlockNumber(blk));
     b.image = Some(page.to_vec());
     b
@@ -1182,6 +1188,13 @@ pub fn redo(rec: &Record, idx: usize, page: &mut [u8]) -> Result<()> {
 
 /// Builds `key || tid`, rejecting entries that are too large.
 fn entry_key(key: &[u8], tid: Tid) -> Result<Vec<u8>> {
+    let mut e = Vec::with_capacity(key.len() + TID_LEN);
+    entry_key_into(key, tid, &mut e)?;
+    Ok(e)
+}
+
+/// As [`entry_key`], behind what `out` holds.
+pub(super) fn entry_key_into(key: &[u8], tid: Tid, out: &mut Vec<u8>) -> Result<()> {
     let len = key.len() + TID_LEN;
     if len > MAX_ITEM_SIZE {
         return Err(BTreeError::KeyTooLarge {
@@ -1189,10 +1202,9 @@ fn entry_key(key: &[u8], tid: Tid) -> Result<Vec<u8>> {
             max: MAX_ITEM_SIZE,
         });
     }
-    let mut e = Vec::with_capacity(len);
-    e.extend_from_slice(key);
-    encode_tid(tid, &mut e);
-    Ok(e)
+    out.extend_from_slice(key);
+    encode_tid(tid, out);
+    Ok(())
 }
 
 /// Picks `k` so that `items[..k]` stay left and `items[k..]` move right.
@@ -2021,7 +2033,7 @@ mod tests {
         }
     }
 
-    fn setup_wal() -> (Arc<MemBackend>, Arc<BufferPool>, BTree) {
+    fn pool_wal() -> (Arc<MemBackend>, Arc<BufferPool>) {
         let mem = Arc::new(MemBackend::default());
         let disk = Arc::new(DiskManager::new(mem.clone()));
         disk.create_relation(REL, FENCE).unwrap();
@@ -2032,6 +2044,11 @@ mod tests {
                 .unwrap()
                 .with_wal(wal),
         );
+        (mem, pool)
+    }
+
+    fn setup_wal() -> (Arc<MemBackend>, Arc<BufferPool>, BTree) {
+        let (mem, pool) = pool_wal();
         let tree = BTree::create(REL, pool.clone()).unwrap();
         (mem, pool, tree)
     }
@@ -2058,7 +2075,7 @@ mod tests {
 
     #[test]
     fn wal_replay_reproduces_tree() {
-        let (mem, pool, tree) = setup_wal();
+        let (mem, _pool, tree) = setup_wal();
         let mut x: u64 = 777;
         let mut inserted = Vec::new();
         for i in 0..1500u32 {
@@ -2074,9 +2091,14 @@ mod tests {
         }
         assert!(tree.height().unwrap() >= 2);
         check_invariants(&tree);
-        pool.wal().unwrap().flush_all();
-        let replayed = replay(&mem);
-        for blk in 0..pool.nblocks(REL).unwrap() {
+        replays(&mem, &tree);
+    }
+
+    /// Checks that the WAL makes the pages that `tree` has.
+    fn replays(mem: &Arc<MemBackend>, tree: &BTree) {
+        tree.pool.wal().unwrap().flush_all();
+        let replayed = replay(mem);
+        for blk in 0..tree.pool.nblocks(REL).unwrap() {
             let pin = tree.fetch(blk).unwrap();
             let mut live = pin.read().to_vec();
             live[8..12].fill(0);
@@ -2087,6 +2109,72 @@ mod tests {
             want[8..12].fill(0);
             assert_eq!(live, want, "block {blk} differs after replay");
         }
+    }
+
+    /// Builds an index of `entries` in the empty file [`REL`].
+    fn built(pool: &Arc<BufferPool>, entries: &BTreeSet<Vec<u8>>) -> BTree {
+        let mut entries = entries.iter();
+        BTree::build(REL, pool.clone(), &mut |e| -> Result<bool> {
+            let next = entries.next();
+            next.inspect(|n| e.extend_from_slice(n));
+            Ok(next.is_some())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_built_index_is_that_of_its_entries_and_takes_more() {
+        // Sizes at which pages have room for their high key or do not.
+        for (n, pads) in [
+            (0, &[0][..]),
+            (1, &[0]),
+            (200, &[0]),
+            (20_000, &[0, 3]),
+            (1500, &[1990]),
+            (3000, &[0, 1990, 700, 0, 0, 1500, 1900]),
+        ] {
+            let (mem, pool) = pool_wal();
+            let entries: BTreeSet<_> = (0..n)
+                .map(|i| entry_key(&key(i * 2, pads[i as usize % pads.len()]), tid(i as u32)))
+                .collect::<Result<_>>()
+                .unwrap();
+            let tree = built(&pool, &entries);
+            assert_eq!(check_invariants(&tree), Vec::from_iter(entries.clone()));
+            replays(&mem, &tree);
+            // Every page is used.
+            let pages = pool.nblocks(REL).unwrap();
+            for blk in 1..pages {
+                assert!(!is_new_page(&tree.fetch(blk).unwrap().read()), "{blk}");
+            }
+            if n == 20_000 {
+                assert!(tree.height().unwrap() == 3 || pages < 200, "{pages}");
+            }
+            assert_eq!(
+                BTree::open(REL, pool.clone()).unwrap().height().unwrap(),
+                tree.height().unwrap()
+            );
+
+            let mut entries = entries;
+            for i in (0..n.min(2000)).chain([n * 2, n * 2 + 1]) {
+                let k = key(i * 2 + 1, pads[i as usize % pads.len()]);
+                tree.insert(&k, tid(i as u32)).unwrap();
+                entries.insert(entry_key(&k, tid(i as u32)).unwrap());
+            }
+            assert_eq!(check_invariants(&tree), Vec::from_iter(entries));
+            replays(&mem, &tree);
+        }
+    }
+
+    #[test]
+    fn entries_out_of_order_build_nothing() {
+        let (_mem, pool) = pool_wal();
+        let mut n = 10;
+        let r = BTree::build(REL, pool, &mut |e| -> Result<bool> {
+            n -= 1;
+            *e = entry_key(&key(n, 0), tid(1))?;
+            Ok(true)
+        });
+        assert!(matches!(r, Err(BTreeError::Corrupt(_))));
     }
 
     /// First page (in block order) with INCOMPLETE_SPLIT set.

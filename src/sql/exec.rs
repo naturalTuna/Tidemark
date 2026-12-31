@@ -36,7 +36,7 @@ use super::window::Window;
 use crate::access::btree::{BTree, ScanCursor};
 use crate::access::heap::{HeapFile, PageRows};
 use crate::access::toast::Toast;
-use crate::access::tuple::{Columns, Tid, TupleDesc, TupleHeader, deform_columns};
+use crate::access::tuple::{Columns, Tid, TupleDesc, deform_columns, has_stored};
 use crate::access::visibility::Me;
 use crate::buffer::{BufferPool, ReadAhead};
 use crate::catalog::{Catalog, IndexInfo, RelationInfo};
@@ -371,7 +371,7 @@ impl RowReader {
             row.clear();
             row.resize(width, Value::Null);
         }
-        let stored = TupleHeader::decode(tuple)?.has_stored();
+        let stored = has_stored(tuple);
         deform_columns(&self.desc, tuple, &self.deciding, row)?;
         if stored {
             self.read_stored(row, &self.deciding)?;

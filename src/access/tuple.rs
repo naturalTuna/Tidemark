@@ -169,10 +169,6 @@ impl TupleHeader {
         self.infomask & infomask::HAS_NULL != 0
     }
 
-    pub fn has_stored(&self) -> bool {
-        self.infomask & infomask::HAS_STORED != 0
-    }
-
     pub fn is_heap_only(&self) -> bool {
         self.infomask & infomask::HEAP_ONLY != 0
     }
@@ -185,6 +181,14 @@ impl TupleHeader {
             && self.infomask & (infomask::XMAX_INVALID | infomask::XMIN_INVALID) == 0
             && self.xmax.is_valid()
     }
+}
+
+/// Whether some value of `tuple` is compressed or not in the row. Looks at
+/// nothing else: scans ask for every row.
+#[inline]
+pub fn has_stored(tuple: &[u8]) -> bool {
+    const BIT: u8 = (infomask::HAS_STORED & 0xFF) as u8;
+    tuple.get(off::INFOMASK).is_some_and(|b| b & BIT != 0)
 }
 
 /// The length [`form_tuple`] would give a tuple of `values`, which need not

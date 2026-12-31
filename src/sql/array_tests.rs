@@ -420,9 +420,10 @@ fn a_parameter_array_uses_the_index() {
     let mut run = |sql: &str, ty: ParamType, value: Option<&str>| {
         let stmt = super::session::parse(sql).unwrap().remove(0);
         let raw = vec![value.map(str::to_owned)];
-        let r = s
+        let mut r = s
             .run_prepared(&stmt, &[ty], raw, &mut PlanCache::default())
             .unwrap();
+        r.load().unwrap();
         let rows = r.rows.iter();
         let text = |v| super::datum::format_value(v).unwrap_or_default();
         rows.map(|r| text(&r[0])).collect::<Vec<_>>().join("\n")

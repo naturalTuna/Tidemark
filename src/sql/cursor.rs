@@ -3,14 +3,15 @@
 //! A cursor keeps the operators of its plan, with the snapshot of its
 //! DECLARE, and takes rows from them as they are fetched; the transaction
 //! keeps vacuum from removing what that snapshot sees
-//! ([`crate::txn::Transaction::pin_snapshot`]). The rest of the rows is read into
-//! memory where the plan cannot stay open: at the commit that a cursor WITH
+//! ([`crate::txn::Transaction::pin_snapshot`]). The rest of the rows is read
+//! at once where the plan cannot stay open: at the commit that a cursor WITH
 //! HOLD survives, before a statement that changes relations, for a query
 //! that locks rows, and on a reader node, whose pages replay changes.
 //!
 //! Only a cursor declared SCROLL keeps the rows it returned, to move
 //! backward; PostgreSQL allows that also for some plans without the word.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -22,6 +23,7 @@ use sqlparser::tokenizer::Token;
 use super::error::{Result, SqlError, code};
 use super::exec::Operator;
 use super::plan::OutCol;
+use super::spill::{Memory, RowCursor, RowStore, Rows};
 use crate::types::{TimestampMicros, Value};
 
 type Row = Vec<Value>;
@@ -39,7 +41,7 @@ pub enum Direction {
 /// Where a cursor's rows come from.
 enum Source {
     Plan(Box<dyn Operator>),
-    Rows(std::vec::IntoIter<Row>),
+    Rows(Rows),
     /// Reading it failed.
     Failed,
 }
@@ -57,7 +59,10 @@ pub struct Cursor {
     depth: usize,
     source: Source,
     /// Of a SCROLL cursor: the rows read so far.
-    rows: Vec<Row>,
+    rows: RowStore,
+    /// What was read of them from disk last.
+    blocks: RowCursor,
+    memory: Memory,
     /// The number of the current row, from 1; 0 before the first, and one
     /// more than there are after the last.
     pos: u64,
@@ -78,6 +83,7 @@ impl Cursor {
         (scroll, hold): (bool, bool),
         depth: usize,
         created: TimestampMicros,
+        memory: Memory,
     ) -> Self {
         Self {
             statement,
@@ -88,7 +94,9 @@ impl Cursor {
             held: false,
             depth,
             source: Source::Failed,
-            rows: Vec::new(),
+            rows: RowStore::indexed(&memory),
+            blocks: RowCursor::default(),
+            memory,
             pos: 0,
             done: false,
         }
@@ -99,8 +107,8 @@ impl Cursor {
         self
     }
 
-    pub fn read_rows(mut self, rows: Vec<Row>) -> Self {
-        self.source = Source::Rows(rows.into_iter());
+    pub fn read_rows(mut self, rows: Rows) -> Self {
+        self.source = Source::Rows(rows);
         self
     }
 
@@ -111,7 +119,7 @@ impl Cursor {
         }
         let r = match &mut self.source {
             Source::Plan(p) => p.next(),
-            Source::Rows(r) => Ok(r.next()),
+            Source::Rows(r) => r.next_row(),
             Source::Failed => {
                 return Err(SqlError::new(
                     code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -123,24 +131,31 @@ impl Cursor {
             Ok(Some(_)) => {}
             Ok(None) => {
                 self.done = true;
-                self.source = Source::Rows(Vec::new().into_iter());
+                self.source = Source::Rows(Rows::of(Vec::new(), None));
             }
             Err(_) => self.source = Source::Failed,
         }
         r
     }
 
-    /// Reads what is left into memory and closes the plan.
+    /// Row `i` of those read so far.
+    fn kept(&mut self, i: usize) -> Result<Option<Row>> {
+        let row = self.rows.get(i, &mut self.blocks)?;
+        Ok(row.map(Cow::into_owned))
+    }
+
+    /// Reads what is left (into memory, or a temporary file) and closes the
+    /// plan.
     fn read_rest(&mut self) -> Result<()> {
         if !matches!(self.source, Source::Plan(_)) {
             return Ok(());
         }
-        let mut rows = Vec::new();
+        let mut rows = RowStore::new(&self.memory);
         while let Some(r) = self.pull()? {
-            rows.push(r);
+            rows.push(r)?;
         }
         self.done = false;
-        self.source = Source::Rows(rows.into_iter());
+        self.source = Source::Rows(rows.into_rows());
         Ok(())
     }
 
@@ -156,7 +171,7 @@ impl Cursor {
         let next = usize::try_from(self.pos).unwrap_or(usize::MAX);
         if self.scroll && next < self.rows.len() {
             self.pos += 1;
-            return Ok(Some(self.rows[next].clone()));
+            return self.kept(next);
         }
         if self.scroll && next > self.rows.len() {
             return Ok(None); // after the last already
@@ -165,7 +180,7 @@ impl Cursor {
             Some(r) => {
                 self.pos += 1;
                 if self.scroll {
-                    self.rows.push(r.clone());
+                    self.rows.push(r.clone())?;
                 }
                 Ok(Some(r))
             }
@@ -184,53 +199,48 @@ impl Cursor {
     }
 
     /// Up to `n` rows ahead; the count without the rows for MOVE.
-    fn forward(&mut self, n: Option<u64>, keep: bool) -> Result<(Vec<Row>, u64)> {
-        let (mut out, mut count) = (Vec::new(), 0);
+    fn forward(&mut self, n: Option<u64>, keep: bool) -> Result<(RowStore, u64)> {
+        let (mut out, mut count) = (RowStore::new(&self.memory), 0);
         while n.is_none_or(|n| count < n) {
             let Some(r) = self.step()? else {
                 break;
             };
             count += 1;
             if keep {
-                out.push(r);
+                out.push(r)?;
             }
         }
         Ok((out, count))
     }
 
-    fn backward(&mut self, n: Option<u64>, keep: bool) -> Result<(Vec<Row>, u64)> {
+    fn backward(&mut self, n: Option<u64>, keep: bool) -> Result<(RowStore, u64)> {
         if !self.scroll {
             return Err(Self::only_forward());
         }
-        let (mut out, mut count) = (Vec::new(), 0);
+        let (mut out, mut count) = (RowStore::new(&self.memory), 0);
         while self.pos > 0 && n.is_none_or(|n| count < n) {
             self.pos -= 1;
             let Some(i) = self.pos.checked_sub(1) else {
                 break;
             };
             count += 1;
-            if keep {
-                out.extend(
-                    usize::try_from(i)
-                        .ok()
-                        .and_then(|i| self.rows.get(i))
-                        .cloned(),
-                );
+            if keep && let Some(r) = self.kept(usize::try_from(i).unwrap_or(usize::MAX))? {
+                out.push(r)?;
             }
         }
         Ok((out, count))
     }
 
     /// The current row again.
-    fn again(&mut self, keep: bool) -> Result<(Vec<Row>, u64)> {
+    fn again(&mut self, keep: bool) -> Result<(RowStore, u64)> {
         let on_row = self.pos > 0
             && match self.scroll {
                 true => self.pos <= self.rows.len() as u64,
                 false => !self.done,
             };
         match (on_row, keep) {
-            (false, _) => Ok((Vec::new(), 0)),
-            (true, false) => Ok((Vec::new(), 1)),
+            (false, _) => Ok((RowStore::new(&self.memory), 0)),
+            (true, false) => Ok((RowStore::new(&self.memory), 1)),
             (true, true) if self.scroll => {
                 self.pos -= 1;
                 self.forward(Some(1), true)
@@ -240,7 +250,7 @@ impl Cursor {
     }
 
     /// FETCH, or MOVE if not `keep`: the rows, and how many there were.
-    fn go(&mut self, to: Direction, keep: bool) -> Result<(Vec<Row>, u64)> {
+    fn go(&mut self, to: Direction, keep: bool) -> Result<(RowStore, u64)> {
         match to {
             Direction::Forward(Some(0)) | Direction::Backward(Some(0)) | Direction::Relative(0) => {
                 self.again(keep)
@@ -268,7 +278,7 @@ impl Cursor {
                 }
                 if n == 0 {
                     self.pos = 0;
-                    return Ok((Vec::new(), 0));
+                    return Ok((RowStore::new(&self.memory), 0));
                 }
                 self.forward(Some(1), keep)
             }
@@ -321,7 +331,7 @@ impl Cursors {
         self.open.insert(name, c);
     }
 
-    pub fn fetch(&mut self, name: &str, to: Direction, keep: bool) -> Result<(Vec<Row>, u64)> {
+    pub fn fetch(&mut self, name: &str, to: Direction, keep: bool) -> Result<(RowStore, u64)> {
         let c = self.open.get_mut(name).ok_or_else(|| no_cursor(name))?;
         c.go(to, keep)
     }

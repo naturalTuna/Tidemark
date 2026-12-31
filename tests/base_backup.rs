@@ -114,6 +114,7 @@ fn sql_base_backup_restores_rows() {
                 statement_timeout: None,
                 time_zone: tidemark::types::zone::utc(),
                 idle_in_transaction_session_timeout: None,
+                limits: tidemark::sql::spill::Limits::default(),
                 max_connections: 10,
                 max_key_locks: 1000,
                 backup_directory: backups,

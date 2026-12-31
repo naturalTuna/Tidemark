@@ -1,17 +1,24 @@
 //! The window operator: reads its input, sorted by PARTITION BY and ORDER
 //! BY, one partition at a time and appends the results of the window
 //! functions to each row.
+//!
+//! A partition is kept as rows, on disk if it is large; what is known about
+//! the current row (its peers, the state of the aggregates) moves with it,
+//! so nothing else grows with the partition.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::error::{Result, SqlError, code};
 use super::exec::{
-    CHECK_EVERY, ExecEnv, Operator, Row, acc_init, acc_result, acc_row, compare_keys, eval_all,
-    group_key,
+    Acc, CHECK_EVERY, ExecEnv, Operator, Row, acc_init, acc_result, acc_row, compare_keys,
+    eval_all, group_key,
 };
 use super::expr::Expr;
 use super::plan::{AggCall, Frame, FrameBound, SortKey, WindowCall, WindowFunc};
+use super::spill::{Account, Memory, RowCursor, RowStore};
 use crate::types::Value;
 
 pub(super) struct Window {
@@ -20,50 +27,82 @@ pub(super) struct Window {
     order: Vec<SortKey>,
     calls: Vec<WindowCall>,
     env: Arc<ExecEnv>,
+    memory: Memory,
     /// The first row of the next partition and its partition key.
     ahead: Option<(Vec<u8>, Row)>,
     done: bool,
-    out: std::vec::IntoIter<Row>,
+    current: Option<Partition>,
 }
 
-/// The rows of one partition in order, and which of them are peers (equal
-/// in ORDER BY; all of them without one).
+/// The rows of one partition in order, and the state of each call at the
+/// current one.
 struct Partition {
-    rows: Vec<Row>,
-    /// For each row, its peer group in `peers`.
-    group: Vec<usize>,
-    /// The first row of each peer group, then the number of rows.
-    peers: Vec<usize>,
+    rows: RowStore,
+    /// Blocks read last from disk.
+    blocks: RefCell<RowCursor>,
+    calls: Vec<Running>,
+    /// The current row, and its peers (the rows equal to it in ORDER BY;
+    /// all of them without one).
+    at: usize,
+    peers: std::ops::Range<usize>,
+    /// How many groups of peers there are up to that one.
+    group: usize,
+}
+
+/// A window call while its partition is gone through.
+struct Running {
+    frame: Bounds,
+    agg: Option<AggState>,
+    /// ntile: the number of buckets, read from the first row.
+    buckets: Option<i32>,
+}
+
+/// The state of an aggregate over the rows `lo..hi`.
+struct AggState {
+    acc: Acc,
+    lo: usize,
+    hi: usize,
+    result: Option<Value>,
+    account: Account,
 }
 
 impl Partition {
-    fn new(rows: Vec<Row>, order: &[SortKey]) -> Result<Self> {
-        let mut group = Vec::with_capacity(rows.len());
-        let mut peers = Vec::new();
-        let mut last: Option<Row> = None;
-        for (i, r) in rows.iter().enumerate() {
-            let keys = order
-                .iter()
-                .map(|k| k.expr.eval(r))
-                .collect::<Result<Row>>()?;
-            if !last.is_some_and(|l| compare_keys(&l, &keys, order) == Ordering::Equal) {
-                peers.push(i);
-            }
-            last = Some(keys);
-            group.push(peers.len() - 1);
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn row(&self, i: usize) -> Result<Cow<'_, [Value]>> {
+        self.rows
+            .get(i, &mut self.blocks.borrow_mut())?
+            .ok_or_else(|| SqlError::internal("row of a window partition"))
+    }
+
+    /// Finds the peers of the current row if it is the first after those of
+    /// the row before.
+    fn find_peers(&mut self, order: &[SortKey], env: &ExecEnv) -> Result<()> {
+        if self.at < self.peers.end {
+            return Ok(());
         }
-        peers.push(rows.len());
-        Ok(Self { rows, group, peers })
-    }
-
-    /// The first row of row `i`'s peer group.
-    fn peer_start(&self, i: usize) -> usize {
-        self.peers[self.group[i]]
-    }
-
-    /// The end of row `i`'s peer group.
-    fn peer_end(&self, i: usize) -> usize {
-        self.peers[self.group[i] + 1]
+        let keys =
+            |row: &[Value]| -> Result<Row> { order.iter().map(|k| k.expr.eval(row)).collect() };
+        self.group += 1;
+        self.peers = self.at..self.at + 1;
+        if order.is_empty() {
+            self.peers.end = self.len();
+            return Ok(());
+        }
+        let first = keys(&self.row(self.at)?)?;
+        while self.peers.end < self.len() {
+            if self.peers.end.is_multiple_of(CHECK_EVERY) {
+                env.check()?;
+            }
+            let next = keys(&self.row(self.peers.end)?)?;
+            if compare_keys(&first, &next, order) != Ordering::Equal {
+                break;
+            }
+            self.peers.end += 1;
+        }
+        Ok(())
     }
 }
 
@@ -109,18 +148,19 @@ impl Bounds {
         })
     }
 
-    /// The rows of row `i`'s frame, from the first to before the second.
-    fn rows(&self, p: &Partition, i: usize) -> (usize, usize) {
-        let n = p.rows.len();
+    /// The rows of the current row's frame, from the first to before the
+    /// second.
+    fn rows(&self, p: &Partition) -> (usize, usize) {
+        let (n, i) = (p.len(), p.at);
         let clamp = |at: i64| usize::try_from(at.max(0)).unwrap_or(n).min(n);
         let start = match self.start {
             Bound::Unbounded => 0,
-            Bound::At(_) if !self.by_row => p.peer_start(i),
+            Bound::At(_) if !self.by_row => p.peers.start,
             Bound::At(by) => clamp((i as i64).saturating_add(by)),
         };
         let end = match self.end {
             Bound::Unbounded => n,
-            Bound::At(_) if !self.by_row => p.peer_end(i),
+            Bound::At(_) if !self.by_row => p.peers.end,
             Bound::At(by) => clamp((i as i64).saturating_add(by).saturating_add(1)),
         };
         (start, end.max(start))
@@ -134,6 +174,7 @@ impl Window {
         order: Vec<SortKey>,
         calls: Vec<WindowCall>,
         env: Arc<ExecEnv>,
+        memory: Memory,
     ) -> Self {
         Self {
             input,
@@ -141,9 +182,10 @@ impl Window {
             order,
             calls,
             env,
+            memory,
             ahead: None,
             done: false,
-            out: Vec::new().into_iter(),
+            current: None,
         }
     }
 
@@ -157,132 +199,158 @@ impl Window {
         Ok(Some((key, row)))
     }
 
-    /// The rows of the next partition.
-    fn next_partition(&mut self) -> Result<Vec<Row>> {
+    /// Reads the next partition; `None` after the last one.
+    fn next_partition(&mut self) -> Result<Option<Partition>> {
         let first = match self.ahead.take() {
             Some(r) => Some(r),
             None if self.done => None,
             None => self.pull()?,
         };
         let Some((key, row)) = first else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        let mut rows = vec![row];
+        let mut rows = RowStore::indexed(&self.memory);
+        rows.push(row)?;
         while let Some((k, row)) = self.pull()? {
             if k != key {
                 self.ahead = Some((k, row));
                 break;
             }
-            rows.push(row);
+            rows.push(row)?;
         }
-        Ok(rows)
+        let mut p = Partition {
+            rows,
+            blocks: RefCell::default(),
+            calls: Vec::with_capacity(self.calls.len()),
+            at: 0,
+            peers: 0..0,
+            group: 0,
+        };
+        for c in &self.calls {
+            self.env.check()?;
+            let call = Running {
+                frame: Bounds::new(&c.frame)?,
+                agg: match &c.func {
+                    WindowFunc::Agg(a) => Some(AggState {
+                        acc: acc_init(a),
+                        lo: 0,
+                        hi: 0,
+                        result: None,
+                        account: self.memory.account(),
+                    }),
+                    _ => None,
+                },
+                buckets: match c.func {
+                    WindowFunc::Ntile => arg_int(c, 0, &p.row(0)?)?,
+                    _ => None,
+                },
+            };
+            p.calls.push(call);
+        }
+        Ok(Some(p))
     }
+}
 
-    /// `call` over each row's frame. A frame that only grew at its end
-    /// adds the new rows to the last one's state; any other is computed
-    /// from its first row.
-    fn aggregate(&self, call: &AggCall, frame: &Bounds, p: &Partition) -> Result<Vec<Value>> {
-        let mut out: Vec<Value> = Vec::with_capacity(p.rows.len());
-        let mut acc = acc_init(call);
-        let mut seen = None;
-        let (mut lo, mut hi) = (0, 0);
-        let mut added = 0;
-        for i in 0..p.rows.len() {
-            let (start, end) = frame.rows(p, i);
-            if (start, end) == (lo, hi)
-                && let Some(last) = out.last()
-            {
-                out.push(last.clone());
-                continue;
-            }
-            if start != lo || end < hi {
-                acc = acc_init(call);
-                hi = start;
-            }
-            lo = start;
-            for row in &p.rows[hi..end] {
-                added += 1;
-                if added % CHECK_EVERY == 0 {
-                    self.env.check()?;
-                }
-                acc_row(&mut acc, &mut seen, call, row)?;
-            }
-            hi = end;
-            out.push(acc_result(acc.clone(), call)?);
-        }
-        Ok(out)
+/// `call` over the current row's frame, `start..end`. A frame that only
+/// grew at its end adds the new rows to the last one's state; any other is
+/// computed from its first row.
+fn aggregate(
+    call: &AggCall,
+    s: &mut AggState,
+    (start, end): (usize, usize),
+    p: &Partition,
+    env: &ExecEnv,
+) -> Result<Value> {
+    if let Some(last) = &s.result
+        && (start, end) == (s.lo, s.hi)
+    {
+        return Ok(last.clone());
     }
+    if start != s.lo || end < s.hi {
+        s.acc = acc_init(call);
+        s.account.clear();
+        s.hi = start;
+    }
+    s.lo = start;
+    while s.hi < end {
+        if s.hi.is_multiple_of(CHECK_EVERY) {
+            env.check()?;
+        }
+        let grown = acc_row(&mut s.acc, call, &p.row(s.hi)?)?;
+        s.account.grow(grown)?;
+        s.hi += 1;
+    }
+    let v = acc_result(s.acc.clone(), call)?;
+    s.result = Some(v.clone());
+    Ok(v)
+}
 
-    /// The results of `call` for each row of `p`.
-    fn call(&self, call: &WindowCall, p: &Partition) -> Result<Vec<Value>> {
-        let n = p.rows.len();
-        let int = |i: usize| Value::Int8(i as i64);
-        let frame = Bounds::new(&call.frame)?;
-        if let WindowFunc::Agg(a) = &call.func {
-            return self.aggregate(a, &frame, p);
+/// The result of `call` for the current row of `p`.
+fn result(
+    call: &WindowCall,
+    state: &mut Running,
+    p: &Partition,
+    row: &[Value],
+    env: &ExecEnv,
+) -> Result<Value> {
+    let (n, i) = (p.len(), p.at);
+    let int = |i: usize| Value::Int8(i as i64);
+    Ok(match &call.func {
+        WindowFunc::Agg(a) => {
+            let s = (state.agg.as_mut()).ok_or_else(|| SqlError::internal("aggregate window"))?;
+            aggregate(a, s, state.frame.rows(p), p, env)?
         }
-        (0..n)
-            .map(|i| {
-                Ok(match call.func {
-                    WindowFunc::Agg(_) => return Err(SqlError::internal("aggregate window")),
-                    WindowFunc::RowNumber => int(i + 1),
-                    WindowFunc::Rank => int(p.peer_start(i) + 1),
-                    WindowFunc::DenseRank => int(p.group[i] + 1),
-                    WindowFunc::PercentRank if n == 1 => Value::Float8(0.0),
-                    WindowFunc::PercentRank => {
-                        Value::Float8(p.peer_start(i) as f64 / (n - 1) as f64)
+        WindowFunc::RowNumber => int(i + 1),
+        WindowFunc::Rank => int(p.peers.start + 1),
+        WindowFunc::DenseRank => int(p.group),
+        WindowFunc::PercentRank if n == 1 => Value::Float8(0.0),
+        WindowFunc::PercentRank => Value::Float8(p.peers.start as f64 / (n - 1) as f64),
+        WindowFunc::CumeDist => Value::Float8(p.peers.end as f64 / n as f64),
+        WindowFunc::Ntile => match state.buckets {
+            None => Value::Null,
+            Some(b) => Value::Int4(ntile(i, n, b)?),
+        },
+        WindowFunc::Lag | WindowFunc::Lead => {
+            let by = match call.args.len() {
+                1 => Some(1),
+                _ => arg_int(call, 1, row)?,
+            };
+            let Some(by) = by else {
+                return Ok(Value::Null);
+            };
+            let by = i64::from(by);
+            let at = match call.func {
+                WindowFunc::Lag => i as i64 - by,
+                _ => i as i64 + by,
+            };
+            match usize::try_from(at).ok().filter(|&at| at < n) {
+                Some(at) => arg(call, 0, &p.row(at)?)?,
+                None if call.args.len() > 2 => arg(call, 2, row)?,
+                None => Value::Null,
+            }
+        }
+        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
+            let (start, end) = state.frame.rows(p);
+            let at = match call.func {
+                WindowFunc::FirstValue => Some(start),
+                WindowFunc::LastValue => end.checked_sub(1),
+                _ => match arg_int(call, 1, row)? {
+                    None => None,
+                    Some(k @ 1..) => Some(start + k as usize - 1),
+                    Some(_) => {
+                        return Err(SqlError::new(
+                            code::INVALID_ARGUMENT_FOR_NTH_VALUE,
+                            "argument of nth_value must be greater than zero",
+                        ));
                     }
-                    WindowFunc::CumeDist => Value::Float8(p.peer_end(i) as f64 / n as f64),
-                    // The number of buckets is read from the first row.
-                    WindowFunc::Ntile => match arg_int(call, 0, &p.rows[0])? {
-                        None => Value::Null,
-                        Some(b) => Value::Int4(ntile(i, n, b)?),
-                    },
-                    WindowFunc::Lag | WindowFunc::Lead => {
-                        let row = &p.rows[i];
-                        let by = match call.args.len() {
-                            1 => Some(1),
-                            _ => arg_int(call, 1, row)?,
-                        };
-                        let Some(by) = by else {
-                            return Ok(Value::Null);
-                        };
-                        let by = i64::from(by);
-                        let at = match call.func {
-                            WindowFunc::Lag => i as i64 - by,
-                            _ => i as i64 + by,
-                        };
-                        match usize::try_from(at).ok().and_then(|at| p.rows.get(at)) {
-                            Some(r) => arg(call, 0, r)?,
-                            None if call.args.len() > 2 => arg(call, 2, row)?,
-                            None => Value::Null,
-                        }
-                    }
-                    WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
-                        let (start, end) = frame.rows(p, i);
-                        let at = match call.func {
-                            WindowFunc::FirstValue => Some(start),
-                            WindowFunc::LastValue => end.checked_sub(1),
-                            _ => match arg_int(call, 1, &p.rows[i])? {
-                                None => None,
-                                Some(k @ 1..) => Some(start + k as usize - 1),
-                                Some(_) => {
-                                    return Err(SqlError::new(
-                                        code::INVALID_ARGUMENT_FOR_NTH_VALUE,
-                                        "argument of nth_value must be greater than zero",
-                                    ));
-                                }
-                            },
-                        };
-                        match at.filter(|at| (start..end).contains(at)) {
-                            Some(at) => arg(call, 0, &p.rows[at])?,
-                            None => Value::Null,
-                        }
-                    }
-                })
-            })
-            .collect()
-    }
+                },
+            };
+            match at.filter(|at| (start..end).contains(at)) {
+                Some(at) => arg(call, 0, &p.row(at)?)?,
+                None => Value::Null,
+            }
+        }
+    })
 }
 
 /// Argument `i` of `call` for `row`.
@@ -325,25 +393,29 @@ fn ntile(i: usize, n: usize, buckets: i32) -> Result<i32> {
 
 impl Operator for Window {
     fn next(&mut self) -> Result<Option<Row>> {
-        if let Some(r) = self.out.next() {
-            return Ok(Some(r));
-        }
-        let rows = self.next_partition()?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut p = Partition::new(rows, &self.order)?;
-        let mut results = Vec::with_capacity(self.calls.len());
-        for c in &self.calls {
-            self.env.check()?;
-            results.push(self.call(c, &p)?);
-        }
-        for r in results {
-            for (row, v) in p.rows.iter_mut().zip(r) {
+        loop {
+            let Some(p) = &mut self.current else {
+                self.current = self.next_partition()?;
+                if self.current.is_none() {
+                    return Ok(None);
+                }
+                continue;
+            };
+            if p.at == p.len() {
+                self.current = None;
+                continue;
+            }
+            p.find_peers(&self.order, &self.env)?;
+            let mut calls = std::mem::take(&mut p.calls);
+            let mut row = p.row(p.at)?.into_owned();
+            let width = row.len();
+            for (c, state) in self.calls.iter().zip(&mut calls) {
+                let v = result(c, state, p, &row[..width], &self.env)?;
                 row.push(v);
             }
+            p.calls = calls;
+            p.at += 1;
+            return Ok(Some(row));
         }
-        self.out = p.rows.into_iter();
-        Ok(self.out.next())
     }
 }

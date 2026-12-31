@@ -9,6 +9,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::OnceLock;
 
 /// Numbers in a slot take the low bits, the rest is the top of the hash.
 const NUMBER: u64 = (1 << 40) - 1;
@@ -38,7 +39,12 @@ impl Default for KeySet {
 }
 
 impl KeySet {
-    fn key(&self, number: usize) -> &[u8] {
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// The key with this number.
+    pub fn key(&self, number: usize) -> &[u8] {
         let start = match number {
             0 => 0,
             n => self.keys[n - 1].1,
@@ -115,6 +121,22 @@ fn slot(hash: u64, number: usize) -> u64 {
 fn fold(a: u64, b: u64) -> u64 {
     let p = u128::from(a) * u128::from(b);
     (p as u64) ^ ((p >> 64) as u64)
+}
+
+/// The memory a key of `len` bytes takes: itself, its entry in `keys` and
+/// its share of the slots, which are half to three quarters full.
+pub fn key_size(len: usize) -> usize {
+    len + 16 + 2 * 24
+}
+
+/// A hash of `key` that divides rows into parts, another one at each level.
+pub fn partition_hash(level: u32, key: &[u8]) -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| RandomState::new().hash_one(1u8));
+    hash(
+        seed ^ fold(u64::from(level) + 1, 0xa076_1d64_78bd_642f),
+        key,
+    )
 }
 
 fn hash(seed: u64, key: &[u8]) -> u64 {

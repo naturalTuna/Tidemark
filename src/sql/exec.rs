@@ -1,6 +1,7 @@
 //! Volcano-style executor: each plan node becomes an operator pulling rows
 //! from its inputs. Hash tables, sorts, and the inner side of nested loops
-//! are kept in memory (DESIGN r11: no spill).
+//! are kept in memory as far as the statement's budget goes, and beyond that
+//! on disk ([`super::spill`]).
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -18,11 +19,16 @@ use super::error::{Result, SqlError};
 use super::expr::{
     BinOp, Expr, SubKind, SubPlan, SubResult, arith, compare, compare_nulls_last, in_set,
 };
-use super::keys::KeySet;
+use super::hash::Dedup;
+use super::keys::{KeySet, key_size};
 use super::lock_rows::LockRows;
 use super::plan::{
     AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SetCall, SortKey, TableFunc, WindowCall,
     tid_value,
+};
+use super::spill::{
+    Account, Memory, NodeUse, Partitions, RowCursor, RowStore, SharedRows, Tape, TapeReader,
+    row_size, value_size,
 };
 use super::window::Window;
 use crate::access::btree::{BTree, ScanCursor};
@@ -152,6 +158,8 @@ pub struct ExecEnv {
     pub interrupt: Option<Interrupt>,
     /// Takes row locks (`None`: a reader node, where nothing is locked).
     pub locker: Option<RowLocker>,
+    /// The statement's memory.
+    pub mem: Memory,
 }
 
 impl ExecEnv {
@@ -962,10 +970,14 @@ impl Operator for Project {
     }
 }
 
-fn collect(op: &mut dyn Operator) -> Result<Vec<Row>> {
-    let mut rows = Vec::new();
+fn collect(op: &mut dyn Operator, env: &ExecEnv, memory: &Memory) -> Result<RowStore> {
+    let mut rows = RowStore::new(memory);
     while let Some(r) = op.next()? {
-        rows.push(r);
+        rows.push(r)?;
+        // Not every input is a scan, which checks by itself.
+        if rows.len().is_multiple_of(CHECK_EVERY) {
+            env.check()?;
+        }
     }
     Ok(rows)
 }
@@ -984,60 +996,49 @@ fn join_nulls(left: &[Value], width: usize, out: &mut Row) {
     out.resize(left.len() + width, Value::Null);
 }
 
-/// The right input of a join, with which of its rows have matched (kept
-/// only for a join that returns the others at the end).
-struct Inner {
-    rows: Vec<Row>,
-    matched: Vec<bool>,
-    left_width: usize,
-    /// The next row to look at once the left input has ended.
-    pos: usize,
-}
-
-impl Inner {
-    fn new(rows: Vec<Row>, kind: JoinKind, left_width: usize) -> Self {
-        let kept = if kind.keeps_right() { rows.len() } else { 0 };
-        Self {
-            rows,
-            matched: vec![false; kept],
-            left_width,
-            pos: 0,
-        }
-    }
-
-    fn mark(&mut self, i: usize) {
-        if let Some(m) = self.matched.get_mut(i) {
-            *m = true;
-        }
-    }
-
-    /// Puts the next row nothing matched in `out`, with NULLs on the left.
-    fn next_unmatched(&mut self, out: &mut Row) -> bool {
-        while let Some(&m) = self.matched.get(self.pos) {
-            self.pos += 1;
-            if !m {
-                join_nulls(&[], self.left_width, out);
-                out.extend_from_slice(&self.rows[self.pos - 1]);
-                return true;
-            }
-        }
-        false
-    }
-}
-
 /// Nested loop join over the materialized right input.
 struct NestedLoop {
     left: Box<dyn Operator>,
-    right: Inner,
+    right: RowStore,
+    /// The next right row to look at.
+    at: RowCursor,
+    pos: usize,
+    /// Which right rows have matched (kept only for a join that returns
+    /// the others at the end), and whether it is the time for those.
+    right_matched: Vec<bool>,
+    ending: bool,
+    left_width: usize,
     right_width: usize,
     kind: JoinKind,
     on: Option<Expr>,
     /// The left row being joined, if `active`.
     current: Row,
     active: bool,
-    pos: usize,
     matched: bool,
     env: Arc<ExecEnv>,
+}
+
+impl NestedLoop {
+    /// Puts the next right row nothing matched in `out`, with NULLs on the
+    /// left.
+    fn next_unmatched(&mut self, out: &mut Row) -> Result<bool> {
+        if !self.kind.keeps_right() {
+            return Ok(false);
+        }
+        if !std::mem::replace(&mut self.ending, true) {
+            self.at.rewind();
+            self.pos = 0;
+        }
+        while let Some(right) = self.right.next(&mut self.at)? {
+            self.pos += 1;
+            if !self.right_matched[self.pos - 1] {
+                join_nulls(&[], self.left_width, out);
+                out.extend_from_slice(right);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl Operator for NestedLoop {
@@ -1049,15 +1050,16 @@ impl Operator for NestedLoop {
     fn next_into(&mut self, out: &mut Row) -> Result<bool> {
         loop {
             if !self.active {
-                if !self.left.next_into(&mut self.current)? {
-                    return Ok(self.right.next_unmatched(out));
+                if self.ending || !self.left.next_into(&mut self.current)? {
+                    return self.next_unmatched(out);
                 }
                 self.active = true;
+                self.at.rewind();
                 self.pos = 0;
                 self.matched = false;
             }
             join_into(&self.current, &[], out);
-            while let Some(right) = self.right.rows.get(self.pos) {
+            while let Some(right) = self.right.next(&mut self.at)? {
                 if self.pos.is_multiple_of(CHECK_EVERY) {
                     self.env.check()?;
                 }
@@ -1066,7 +1068,9 @@ impl Operator for NestedLoop {
                 self.pos += 1;
                 if passes(&self.on, out)? {
                     self.matched = true;
-                    self.right.mark(self.pos - 1);
+                    if let Some(m) = self.right_matched.get_mut(self.pos - 1) {
+                        *m = true;
+                    }
                     return Ok(true);
                 }
             }
@@ -1079,20 +1083,103 @@ impl Operator for NestedLoop {
     }
 }
 
-/// Hash join: builds on the right input, probes with the left.
-struct HashJoin {
-    left: Box<dyn Operator>,
-    right: Inner,
-    /// The keys of the right rows; at each one's number, the first row in
-    /// `right` with it.
+/// The hash table of a join.
+struct JoinTable {
+    rows: Vec<Row>,
+    /// Which rows have matched (kept only for a join that returns the
+    /// others at the end), and the next one to look at then.
+    matched: Vec<bool>,
+    pos: usize,
+    /// The keys of the rows; at each one's number, the first and the last
+    /// row with it.
     keys: KeySet,
     first: Vec<usize>,
-    /// For each right row, the next one with the same key ([`NO_ROW`]:
-    /// none).
+    last: Vec<usize>,
+    /// For each row, the next one with the same key ([`NO_ROW`]: none).
     next: Vec<usize>,
+    account: Account,
+}
+
+const NO_ROW: usize = usize::MAX;
+
+impl JoinTable {
+    fn new(memory: &Memory) -> Self {
+        Self {
+            rows: Vec::new(),
+            matched: Vec::new(),
+            pos: 0,
+            keys: KeySet::default(),
+            first: Vec::new(),
+            last: Vec::new(),
+            next: Vec::new(),
+            account: memory.account(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.matched.clear();
+        self.pos = 0;
+        self.keys = KeySet::default();
+        self.first.clear();
+        self.last.clear();
+        self.next.clear();
+        self.account.clear();
+    }
+
+    /// Adds a row; `key`: `None` for one that matches nothing. `kept`:
+    /// the join returns unmatched rows.
+    fn add(&mut self, key: Option<&[u8]>, row: Row, kept: bool) -> Result<()> {
+        let at = self.rows.len();
+        let mut size = row_size(&row) + 2 * size_of::<usize>();
+        if let Some(key) = key {
+            let (number, new) = self.keys.insert(key);
+            if new {
+                self.first.push(at);
+                self.last.push(at);
+                size += key_size(key.len()) + 2 * size_of::<usize>();
+            } else {
+                self.next[self.last[number]] = at;
+                self.last[number] = at;
+            }
+        }
+        self.rows.push(row);
+        self.next.push(NO_ROW);
+        if kept {
+            self.matched.push(false);
+        }
+        self.account.grow(size)
+    }
+
+    /// Puts the next row nothing matched in `out`, with NULLs on the left.
+    fn next_unmatched(&mut self, left_width: usize, out: &mut Row) -> bool {
+        while let Some(&m) = self.matched.get(self.pos) {
+            self.pos += 1;
+            if !m {
+                join_nulls(&[], left_width, out);
+                out.extend_from_slice(&self.rows[self.pos - 1]);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Hash join: builds on the right input, probes with the left.
+///
+/// If the right input does not fit in memory, both are divided by the hash
+/// of the key and the parts joined one after the other. A right part that
+/// is still too large (many rows with one key, which no division takes
+/// apart) is loaded piece by piece, each joined to the whole left part.
+struct HashJoin {
+    left: Option<Box<dyn Operator>>,
+    table: JoinTable,
+    parts: Option<JoinParts>,
+    left_width: usize,
     right_width: usize,
     kind: JoinKind,
     left_keys: Vec<Expr>,
+    right_keys: Vec<Expr>,
     residual: Option<Expr>,
     /// The left row being joined, if `active`; the next right row with its
     /// key; and whether one before was joined to it.
@@ -1101,58 +1188,183 @@ struct HashJoin {
     at: usize,
     matched: bool,
     key: Vec<u8>,
+    memory: Memory,
 }
 
-const NO_ROW: usize = usize::MAX;
+/// The two inputs of a hash join on disk.
+struct JoinParts {
+    /// The right input while it is divided, then the parts not yet joined,
+    /// right and left.
+    right: Option<Partitions>,
+    waiting: Vec<(Tape, Tape)>,
+    /// The parts being joined.
+    build: Option<TapeReader>,
+    probe: Option<TapeReader>,
+    /// More of the right part follows after what is in the table.
+    more: bool,
+    /// The number of the current row in the left part.
+    row: usize,
+    /// If the right part comes in pieces: which left rows have matched.
+    matched: Option<Vec<bool>>,
+}
 
 impl HashJoin {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         left: Box<dyn Operator>,
         mut right: Box<dyn Operator>,
         (left_width, right_width): (usize, usize),
         kind: JoinKind,
         left_keys: Vec<Expr>,
-        right_keys: &[Expr],
+        right_keys: Vec<Expr>,
         residual: Option<Expr>,
+        memory: Memory,
     ) -> Result<Self> {
-        let mut rows = Vec::new();
-        let mut keys = KeySet::default();
-        let (mut first, mut last, mut next) = (Vec::new(), Vec::new(), Vec::new());
+        let mut table = JoinTable::new(&memory);
+        let mut parts: Option<Partitions> = None;
         let mut key = Vec::new();
         while let Some(r) = right.next()? {
             // NULL never equals anything.
-            let can_match = key_into(right_keys, &r, &mut key)?;
-            if can_match {
-                let (number, new) = keys.insert(&key);
-                if new {
-                    first.push(rows.len());
-                    last.push(rows.len());
-                } else {
-                    next[last[number]] = rows.len();
-                    last[number] = rows.len();
-                }
+            let can_match = key_into(&right_keys, &r, &mut key)?;
+            if !can_match && !kind.keeps_right() {
+                continue;
             }
-            if can_match || kind.keeps_right() {
-                rows.push(r);
-                next.push(NO_ROW);
+            if let Some(p) = &mut parts {
+                p.push(&key, &r)?;
+                continue;
+            }
+            table.add(can_match.then_some(&key), r, kind.keeps_right())?;
+            if table.account.full() {
+                let mut p = Partitions::new(&memory, 0);
+                for r in table.rows.drain(..) {
+                    key_into(&right_keys, &r, &mut key)?;
+                    p.push(&key, &r)?;
+                }
+                table.clear();
+                parts = Some(p);
             }
         }
         Ok(Self {
-            left,
-            right: Inner::new(rows, kind, left_width),
-            keys,
-            first,
-            next,
+            left: Some(left),
+            table,
+            parts: parts.map(|right| JoinParts {
+                right: Some(right),
+                waiting: Vec::new(),
+                build: None,
+                probe: None,
+                more: false,
+                row: 0,
+                matched: None,
+            }),
+            left_width,
             right_width,
             kind,
             left_keys,
+            right_keys,
             residual,
             current: Row::new(),
             active: false,
             at: NO_ROW,
             matched: false,
             key,
+            memory,
         })
+    }
+
+    /// Divides the left input as the right one was.
+    fn divide_left(&mut self) -> Result<()> {
+        let (Some(parts), Some(mut left)) = (&mut self.parts, self.left.take()) else {
+            return Ok(());
+        };
+        let mut divided = Partitions::new(&self.memory, 0);
+        while left.next_into(&mut self.current)? {
+            let can_match = key_into(&self.left_keys, &self.current, &mut self.key)?;
+            if can_match || self.kind.keeps_left() {
+                divided.push(&self.key, &self.current)?;
+            }
+        }
+        let right = parts.right.take().map(Partitions::into_tapes);
+        parts.waiting = (right.unwrap_or_default().into_iter())
+            .zip(divided.into_tapes())
+            .filter(|(r, l)| {
+                !(l.is_empty() && !self.kind.keeps_right()
+                    || r.is_empty() && !self.kind.keeps_left())
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// Loads what the left rows are to be joined with next: the next piece
+    /// of the right part or, after its last one, the next part. False if
+    /// there is none.
+    fn next_table(&mut self) -> Result<bool> {
+        let Some(parts) = &mut self.parts else {
+            return Ok(false);
+        };
+        self.table.clear();
+        if parts.more {
+            if let Some(p) = &mut parts.probe {
+                p.rewind();
+            }
+        } else {
+            let Some((right, left)) = parts.waiting.pop() else {
+                return Ok(false);
+            };
+            parts.build = Some(right.into_reader());
+            parts.probe = Some(left.into_rereader());
+            parts.matched = None;
+        }
+        parts.row = 0;
+        parts.more = false;
+        let Some(build) = &mut parts.build else {
+            return Ok(false);
+        };
+        let mut row = Row::new();
+        while build.next_into(&mut row)? {
+            let can_match = key_into(&self.right_keys, &row, &mut self.key)?;
+            let key = can_match.then_some(self.key.as_slice());
+            self.table
+                .add(key, std::mem::take(&mut row), self.kind.keeps_right())?;
+            if self.table.account.full() {
+                parts.more = true;
+                parts.matched.get_or_insert_default();
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    fn next_left(&mut self) -> Result<bool> {
+        match (&mut self.left, &mut self.parts) {
+            (Some(left), _) => left.next_into(&mut self.current),
+            (None, Some(parts)) => {
+                let Some(probe) = &mut parts.probe else {
+                    return Ok(false);
+                };
+                parts.row += 1;
+                probe.next_into(&mut self.current)
+            }
+            (None, None) => Ok(false),
+        }
+    }
+
+    /// Notes that the current left row has matched, and whether it did in
+    /// an earlier piece of the right part.
+    fn matched_in_parts(&mut self, now: bool) -> bool {
+        let Some(JoinParts {
+            matched: Some(m),
+            row,
+            ..
+        }) = &mut self.parts
+        else {
+            return false;
+        };
+        let i = *row - 1;
+        if m.len() <= i {
+            m.resize(i + 1, false);
+        }
+        m[i] |= now;
+        m[i]
     }
 }
 
@@ -1163,30 +1375,49 @@ impl Operator for HashJoin {
     }
 
     fn next_into(&mut self, out: &mut Row) -> Result<bool> {
+        if self.parts.is_some() && self.left.is_some() {
+            self.divide_left()?;
+        }
         loop {
             while self.at != NO_ROW {
                 let i = self.at;
-                self.at = self.next[i];
-                join_into(&self.current, &self.right.rows[i], out);
+                self.at = self.table.next[i];
+                join_into(&self.current, &self.table.rows[i], out);
                 if passes(&self.residual, out)? {
-                    self.matched = true;
-                    self.right.mark(i);
+                    if !self.matched {
+                        self.matched = true;
+                        self.matched_in_parts(true);
+                    }
+                    if let Some(m) = self.table.matched.get_mut(i) {
+                        *m = true;
+                    }
                     return Ok(true);
                 }
             }
-            if std::mem::take(&mut self.active) && self.kind.keeps_left() && !self.matched {
+            if std::mem::take(&mut self.active)
+                && self.kind.keeps_left()
+                && !self.matched
+                && !self.parts.as_ref().is_some_and(|p| p.more)
+                && !self.matched_in_parts(false)
+            {
                 join_nulls(&self.current, self.right_width, out);
                 return Ok(true);
             }
-            if !self.left.next_into(&mut self.current)? {
-                return Ok(self.right.next_unmatched(out));
+            if !self.next_left()? {
+                if self.table.next_unmatched(self.left_width, out) {
+                    return Ok(true);
+                }
+                if !self.next_table()? {
+                    return Ok(false);
+                }
+                continue;
             }
             self.active = true;
             self.matched = false;
             if key_into(&self.left_keys, &self.current, &mut self.key)?
-                && let Some(number) = self.keys.get(&self.key)
+                && let Some(number) = self.table.keys.get(&self.key)
             {
-                self.at = self.first[number];
+                self.at = self.table.first[number];
             }
         }
     }
@@ -1406,86 +1637,125 @@ pub(super) fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
     })
 }
 
-/// Adds `row` to the aggregate `call`. `seen` holds the values a DISTINCT
-/// aggregate has had.
-pub(super) fn acc_row(
-    acc: &mut Acc,
-    seen: &mut Option<KeySet>,
-    call: &AggCall,
-    row: &[Value],
-) -> Result<()> {
+/// What `row` gives the aggregate `call`: a value and, for string_agg and
+/// array_agg, the separator. `None` if nothing.
+fn acc_input<'r>(
+    call: &'r AggCall,
+    row: &'r [Value],
+) -> Result<Option<(Cow<'r, Value>, Option<Value>)>> {
     if !passes(&call.filter, row)? {
-        return Ok(());
+        return Ok(None);
     }
     let v = match &call.arg {
         Some(a) => a.eval_ref(row)?,
         None => Cow::Owned(Value::Null),
     };
-    let array = call.func == AggFunc::ArrayAgg;
-    if call.distinct || call.separator.is_some() || array {
-        let separator = match &call.separator {
-            Some(s) => s.eval(row)?,
-            None => Value::Null,
-        };
-        if call.distinct {
-            if v.is_null() && !array {
-                return Ok(());
-            }
-            let mut dk = Vec::new();
-            group_key_value(&v, &mut dk);
-            if call.separator.is_some() {
-                group_key_value(&separator, &mut dk);
-            }
-            if !seen.get_or_insert_default().insert(&dk).1 {
-                return Ok(());
-            }
-        }
-        if let Acc::Strings(pieces) = acc {
-            if !v.is_null() || array {
-                pieces.push(Piece {
-                    value: v.into_owned(),
-                    separator: match separator {
-                        Value::Text(s) => s,
-                        _ => String::new(),
-                    },
-                    keys: call
-                        .order
-                        .iter()
-                        .map(|k| k.expr.eval(row))
-                        .collect::<Result<_>>()?,
-                });
-            }
-            return Ok(());
-        }
+    let separator = match &call.separator {
+        Some(s) => Some(s.eval(row)?),
+        None => None,
+    };
+    if v.is_null() && !matches!(call.func, AggFunc::CountStar | AggFunc::ArrayAgg) {
+        return Ok(None);
     }
-    acc_add(acc, call.func, &v)
+    Ok(Some((v, separator)))
+}
+
+/// Adds what [`acc_input`] returned to the state of `call`, with the values
+/// of the call's ORDER BY. Returns the memory the state grew by.
+fn acc_value(
+    acc: &mut Acc,
+    call: &AggCall,
+    v: Cow<'_, Value>,
+    separator: Option<Value>,
+    keys: impl FnOnce() -> Result<Row>,
+) -> Result<usize> {
+    let Acc::Strings(pieces) = acc else {
+        acc_add(acc, call.func, &v)?;
+        return Ok(0);
+    };
+    let piece = Piece {
+        value: v.into_owned(),
+        separator: match separator {
+            Some(Value::Text(s)) => s,
+            _ => String::new(),
+        },
+        keys: keys()?,
+    };
+    let size = value_size(&piece.value) + piece.separator.len() + row_size(&piece.keys);
+    pieces.push(piece);
+    Ok(size)
+}
+
+/// Adds `row` to the aggregate `call` (without DISTINCT). Returns the
+/// memory its state grew by.
+pub(super) fn acc_row(acc: &mut Acc, call: &AggCall, row: &[Value]) -> Result<usize> {
+    match acc_input(call, row)? {
+        Some((v, separator)) => acc_value(acc, call, v, separator, || sort_key(row, &call.order)),
+        None => Ok(0),
+    }
 }
 
 struct Group {
     keys: Row,
     accs: Vec<Acc>,
-    /// Seen argument values of DISTINCT aggregates.
-    seen: Vec<Option<KeySet>>,
 }
 
 /// Hash aggregation, computed fully when first pulled.
+///
+/// Once the groups fill the memory, rows of other groups are put aside on
+/// disk, divided by their key, and each part is aggregated by itself after
+/// the groups in memory are returned.
 struct Aggregate {
     input: Option<Box<dyn Operator>>,
     group_by: Vec<Expr>,
     aggs: Vec<AggCall>,
-    out: std::vec::IntoIter<Row>,
+    parts: Vec<(Tape, u32)>,
+    out: std::vec::IntoIter<Group>,
+    /// The memory of the groups being returned.
+    account: Account,
+    memory: Memory,
+}
+
+/// Where an aggregation reads its rows.
+enum Source {
+    Input(Box<dyn Operator>),
+    Part(TapeReader),
+}
+
+impl Source {
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        match self {
+            Source::Input(op) => op.next_into(row),
+            Source::Part(t) => t.next_into(row),
+        }
+    }
+}
+
+/// The columns of the rows by which a DISTINCT aggregate finds duplicates:
+/// the group's number, the value, and string_agg's separator. The values of
+/// its ORDER BY follow them.
+fn distinct_width(call: &AggCall) -> usize {
+    2 + usize::from(call.separator.is_some())
 }
 
 impl Aggregate {
-    fn compute(&mut self, mut input: Box<dyn Operator>) -> Result<Vec<Row>> {
+    /// The groups of the rows of `input`, which was divided `level` times.
+    fn compute(&mut self, mut input: Source, level: u32) -> Result<Vec<Group>> {
         let new_group = |keys: Row, aggs: &[AggCall]| Group {
             keys,
             accs: aggs.iter().map(acc_init).collect(),
-            seen: vec![None; aggs.len()],
         };
+        self.account.clear();
         // Each group at the number of its key.
         let mut keys = KeySet::default();
         let mut groups: Vec<Group> = Vec::new();
+        let mut aside: Option<Partitions> = None;
+        let mut distinct: Vec<Option<Dedup>> = (self.aggs.iter())
+            .map(|a| {
+                a.distinct
+                    .then(|| Dedup::new(&self.memory, distinct_width(a)))
+            })
+            .collect();
         let one = self.group_by.is_empty();
         if one {
             groups.push(new_group(Vec::new(), &self.aggs));
@@ -1493,51 +1763,353 @@ impl Aggregate {
         let mut row = Row::new();
         let mut key = Vec::new();
         while input.next_into(&mut row)? {
+            let mut grown = 0;
             let number = if one {
                 0
             } else {
                 key_into(&self.group_by, &row, &mut key)?;
-                let (number, new) = keys.insert(&key);
-                if new {
-                    groups.push(new_group(eval_all(&self.group_by, &row)?, &self.aggs));
+                if let Some(aside) = &mut aside {
+                    let Some(number) = keys.get(&key) else {
+                        aside.push(&key, &row)?;
+                        continue;
+                    };
+                    number
+                } else {
+                    let (number, new) = keys.insert(&key);
+                    if new {
+                        let g = new_group(eval_all(&self.group_by, &row)?, &self.aggs);
+                        grown += key_size(key.len())
+                            + size_of::<Group>()
+                            + row_size(&g.keys)
+                            + g.accs.capacity() * size_of::<Acc>();
+                        groups.push(g);
+                    }
+                    number
                 }
-                number
             };
             let g = &mut groups[number];
-            for ((acc, seen), call) in g.accs.iter_mut().zip(&mut g.seen).zip(&self.aggs) {
-                acc_row(acc, seen, call, &row)?;
+            for ((acc, distinct), call) in g.accs.iter_mut().zip(&mut distinct).zip(&self.aggs) {
+                let Some(distinct) = distinct else {
+                    grown += acc_row(acc, call, &row)?;
+                    continue;
+                };
+                let Some((v, separator)) = acc_input(call, &row)? else {
+                    continue;
+                };
+                let mut record = vec![Value::Int8(number as i64), v.into_owned()];
+                record.extend(separator);
+                for k in &call.order {
+                    record.push(k.expr.eval(&row)?);
+                }
+                if distinct.offer(&record)? {
+                    grown += acc_record(acc, call, record)?;
+                }
+            }
+            if grown > 0 {
+                self.account.grow(grown)?;
+                if !one && aside.is_none() && self.account.full() {
+                    aside = Some(Partitions::new(&self.memory, level));
+                }
             }
         }
-        groups
-            .into_iter()
-            .map(|g| {
-                let mut r = g.keys;
-                for (acc, call) in g.accs.into_iter().zip(&self.aggs) {
-                    r.push(acc_result(acc, call)?);
-                }
-                Ok(r)
-            })
-            .collect()
+        for (i, (distinct, call)) in distinct.into_iter().zip(&self.aggs).enumerate() {
+            let Some(mut distinct) = distinct else {
+                continue;
+            };
+            let mut record = Row::new();
+            while distinct.next_deferred(&mut record)? {
+                let Some(Value::Int8(number)) = record.first() else {
+                    return Err(SqlError::internal("distinct aggregate"));
+                };
+                let acc = &mut groups[*number as usize].accs[i];
+                let grown = acc_record(acc, call, std::mem::take(&mut record))?;
+                self.account.grow(grown)?;
+            }
+        }
+        self.parts
+            .extend(aside.into_iter().flat_map(|a| a.into_parts()));
+        Ok(groups)
     }
+}
+
+/// Adds a row of [`distinct_width`] to the state of a DISTINCT aggregate.
+fn acc_record(acc: &mut Acc, call: &AggCall, mut record: Row) -> Result<usize> {
+    let keys = record.split_off(distinct_width(call));
+    let separator = call.separator.is_some().then(|| record.pop()).flatten();
+    let v = record.pop().unwrap_or(Value::Null);
+    acc_value(acc, call, Cow::Owned(v), separator, || Ok(keys))
 }
 
 impl Operator for Aggregate {
     fn next(&mut self) -> Result<Option<Row>> {
-        if let Some(input) = self.input.take() {
-            self.out = self.compute(input)?.into_iter();
+        loop {
+            if let Some(g) = self.out.next() {
+                let mut r = g.keys;
+                for (acc, call) in g.accs.into_iter().zip(&self.aggs) {
+                    r.push(acc_result(acc, call)?);
+                }
+                return Ok(Some(r));
+            }
+            let groups = match (self.input.take(), self.parts.pop()) {
+                (Some(input), _) => self.compute(Source::Input(input), 0)?,
+                (None, Some((part, level))) => {
+                    self.compute(Source::Part(part.into_reader()), level)?
+                }
+                (None, None) => return Ok(None),
+            };
+            self.out = groups.into_iter();
         }
-        Ok(self.out.next())
     }
 }
 
-/// In-memory sort, done when first pulled.
+/// Sort, done when first pulled. Rows that do not fit in memory are written
+/// to disk in sorted runs, which are merged as the result is read.
 struct Sort {
     input: Option<Box<dyn Operator>>,
     keys: Vec<SortKey>,
     top: Option<u64>,
-    rows: Vec<Row>,
-    /// The places in `rows` of those not returned yet, in order.
-    order: std::vec::IntoIter<usize>,
+    sorted: SortedRows,
+    memory: Memory,
+    account: Account,
+    env: Arc<ExecEnv>,
+}
+
+enum SortedRows {
+    /// The rows, and the places in them of those not returned yet, in
+    /// order.
+    Memory(Vec<Row>, std::vec::IntoIter<usize>),
+    Merge(Merge),
+}
+
+/// What sorting takes for a row besides the row itself.
+const SORT_ENTRY: usize = size_of::<(Lead, usize)>();
+
+impl Sort {
+    fn start(&mut self, input: &mut dyn Operator) -> Result<SortedRows> {
+        let mut rows = Vec::new();
+        if let Some(n) = self.top.and_then(|n| usize::try_from(n).ok()) {
+            let (top, all) = top_rows(input, &self.keys, n, &mut self.account)?;
+            if all {
+                let order: Vec<usize> = (0..top.len()).collect();
+                return Ok(SortedRows::Memory(top, order.into_iter()));
+            }
+            // Too many to keep: the rest is sorted like any input.
+            rows = top;
+        }
+        let computed = (self.keys.iter())
+            .filter(|k| !matches!(k.expr, Expr::Column(_)))
+            .count();
+        let entry = SORT_ENTRY + computed * size_of::<Value>();
+        let mut runs = Vec::new();
+        loop {
+            if self.account.full() {
+                self.env.check()?;
+                runs.push(self.write_run(&mut rows)?);
+            }
+            let Some(r) = input.next()? else { break };
+            self.account.grow(row_size(&r) + entry)?;
+            rows.push(r);
+        }
+        if runs.is_empty() {
+            let order = sort_order(&rows, &self.keys)?.0;
+            return Ok(SortedRows::Memory(rows, order.into_iter()));
+        }
+        if !rows.is_empty() {
+            runs.push(self.write_run(&mut rows)?);
+        }
+        drop(rows);
+        let keys: Arc<[MergeKey]> = self.merge_keys().into();
+        let fan_in = self.memory.fan_in();
+        // Neighbouring runs are merged, so that equal rows stay in order.
+        while runs.len() > fan_in {
+            let mut merged = Vec::new();
+            let mut rest = runs.into_iter();
+            loop {
+                let some: Vec<Run> = rest.by_ref().take(fan_in).collect();
+                match some.len() {
+                    0 => break,
+                    1 => merged.extend(some),
+                    _ => merged.push(self.merge_runs(some, &keys)?),
+                }
+            }
+            runs = merged;
+        }
+        Ok(SortedRows::Merge(Merge::new(runs, keys)?))
+    }
+
+    /// Writes `rows` in order, each followed by the values of the keys that
+    /// are not columns.
+    fn write_run(&mut self, rows: &mut Vec<Row>) -> Result<Run> {
+        let (order, values) = sort_order(rows, &self.keys)?;
+        let computed = values.len() / rows.len().max(1);
+        let mut tape = self.memory.tape();
+        for i in order {
+            tape.push(&rows[i], &values[i * computed..(i + 1) * computed])?;
+        }
+        let width = rows.first().map_or(0, Vec::len);
+        rows.clear();
+        self.account.clear();
+        Ok(Run { tape, width })
+    }
+
+    /// Where a run's rows have the sort keys.
+    fn merge_keys(&self) -> Vec<MergeKey> {
+        let mut computed = 0;
+        (self.keys.iter())
+            .map(|k| MergeKey {
+                key: k.clone(),
+                place: match k.expr {
+                    Expr::Column(c) => KeyPlace::Column(c),
+                    _ => {
+                        computed += 1;
+                        KeyPlace::Computed(computed - 1)
+                    }
+                },
+            })
+            .collect()
+    }
+
+    fn merge_runs(&self, runs: Vec<Run>, keys: &Arc<[MergeKey]>) -> Result<Run> {
+        let width = runs.first().map_or(0, |r| r.width);
+        let mut merge = Merge::new(runs, keys.clone())?;
+        let mut tape = self.memory.tape();
+        let mut row = Row::new();
+        let mut n = 0;
+        while merge.next_with_keys(&mut row)? {
+            tape.push(&row, &[])?;
+            n += 1;
+            if n % CHECK_EVERY == 0 {
+                self.env.check()?;
+            }
+        }
+        Ok(Run { tape, width })
+    }
+}
+
+/// Sorted rows on disk, of `width` columns before the computed keys.
+struct Run {
+    tape: Tape,
+    width: usize,
+}
+
+struct MergeKey {
+    key: SortKey,
+    place: KeyPlace,
+}
+
+enum KeyPlace {
+    Column(usize),
+    /// Behind the row's columns.
+    Computed(usize),
+}
+
+/// The first row of a run not returned yet.
+struct Head {
+    lead: Lead,
+    row: Row,
+    /// The place of the run among those merged.
+    run: usize,
+    rest: TapeReader,
+}
+
+impl MergeKey {
+    /// The value of the key in a row of a run.
+    fn of<'r>(&self, row: &'r [Value], width: usize) -> &'r Value {
+        let i = match self.place {
+            KeyPlace::Column(c) => c,
+            KeyPlace::Computed(n) => width + n,
+        };
+        row.get(i).unwrap_or(&Value::Null)
+    }
+}
+
+impl Head {
+    /// Reads the next row of the run; false at its end.
+    fn advance(&mut self, keys: &[MergeKey], width: usize) -> Result<bool> {
+        if !self.rest.next_into(&mut self.row)? {
+            return Ok(false);
+        }
+        if let Some(k) = keys.first() {
+            self.lead = Lead::new(k.of(&self.row, width), &k.key).0;
+        }
+        Ok(true)
+    }
+}
+
+/// Merges sorted runs; of equal rows, those of an earlier run come first.
+struct Merge {
+    /// A heap: no element is before its parent, the one at half its place.
+    heads: Vec<Head>,
+    keys: Arc<[MergeKey]>,
+    width: usize,
+}
+
+impl Merge {
+    fn new(runs: Vec<Run>, keys: Arc<[MergeKey]>) -> Result<Self> {
+        let mut m = Self {
+            width: runs.first().map_or(0, |r| r.width),
+            heads: Vec::with_capacity(runs.len()),
+            keys,
+        };
+        for (run, r) in runs.into_iter().enumerate() {
+            let mut head = Head {
+                lead: Lead::default(),
+                row: Row::new(),
+                run,
+                rest: r.tape.into_reader(),
+            };
+            if head.advance(&m.keys, m.width)? {
+                m.heads.push(head);
+            }
+        }
+        for i in (0..m.heads.len() / 2).rev() {
+            m.sink(i);
+        }
+        Ok(m)
+    }
+
+    fn before(&self, a: &Head, b: &Head) -> bool {
+        let o = a.lead.cmp(&b.lead).then_with(|| {
+            (self.keys.iter())
+                .map(|k| {
+                    let (x, y) = (k.of(&a.row, self.width), k.of(&b.row, self.width));
+                    compare_key(x, y, &k.key)
+                })
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+        });
+        o.then(a.run.cmp(&b.run)).is_lt()
+    }
+
+    /// Moves the element at `i` down to where it belongs.
+    fn sink(&mut self, mut i: usize) {
+        loop {
+            let mut least = i;
+            for child in [2 * i + 1, 2 * i + 2] {
+                if child < self.heads.len() && self.before(&self.heads[child], &self.heads[least]) {
+                    least = child;
+                }
+            }
+            if least == i {
+                return;
+            }
+            self.heads.swap(i, least);
+            i = least;
+        }
+    }
+
+    /// The next row, with the computed keys behind its columns.
+    fn next_with_keys(&mut self, row: &mut Row) -> Result<bool> {
+        let Some(first) = self.heads.first_mut() else {
+            return Ok(false);
+        };
+        std::mem::swap(row, &mut first.row);
+        if !first.advance(&self.keys, self.width)? {
+            self.heads.swap_remove(0);
+        }
+        self.sink(0);
+        Ok(true)
+    }
 }
 
 /// Orders two values of one sort key.
@@ -1583,35 +2155,54 @@ fn sort_key(row: &[Value], keys: &[SortKey]) -> Result<Vec<Value>> {
 /// rows would put first, also among equal ones. Keeps at most 2 `n` rows (or
 /// a few): once there are that many, it sorts them and drops all but `n`,
 /// and from then on also every row not below the last of those.
-fn top_rows(input: &mut dyn Operator, keys: &[SortKey], n: usize) -> Result<Vec<Row>> {
+///
+/// Stops when those it keeps fill the memory, and then returns them (and
+/// false) in an order that leaves equal rows as they came.
+fn top_rows(
+    input: &mut dyn Operator,
+    keys: &[SortKey],
+    n: usize,
+    account: &mut Account,
+) -> Result<(Vec<Row>, bool)> {
     const FEW: usize = 64;
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
     let most = n.saturating_mul(2).max(FEW);
     let mut kept: Vec<(Vec<Value>, Row)> = Vec::new();
     let mut cut = false;
-    let shrink = |kept: &mut Vec<(Vec<Value>, Row)>| {
+    let size = |(key, row): &(Vec<Value>, Row)| row_size(key) + row_size(row);
+    let shrink = |kept: &mut Vec<(Vec<Value>, Row)>, account: &mut Account| {
         kept.sort_by(|(a, _), (b, _)| compare_keys(a, b, keys));
+        account.shrink(kept.iter().skip(n).map(size).sum());
         kept.truncate(n);
     };
+    let mut all = true;
     let mut row = Row::new();
     while input.next_if(&mut row, &mut |row| {
         Ok(!cut || compare_row(row, &kept[n - 1].0, keys)?.is_lt())
     })? {
-        kept.push((sort_key(&row, keys)?, std::mem::take(&mut row)));
+        let new = (sort_key(&row, keys)?, std::mem::take(&mut row));
+        account.grow(size(&new))?;
+        kept.push(new);
         if kept.len() >= most {
-            shrink(&mut kept);
+            shrink(&mut kept, account);
             cut = true;
         }
+        if account.full() {
+            all = false;
+            break;
+        }
     }
-    shrink(&mut kept);
-    Ok(kept.into_iter().map(|(_, r)| r).collect())
+    if all {
+        shrink(&mut kept, account);
+    }
+    Ok((kept.into_iter().map(|(_, r)| r).collect(), all))
 }
 
 /// The start of a sort key's value, for [`sort_order`]: where two rows
 /// differ in it, that is their order.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Lead {
     /// NULLs before (0) or after (2) the other values (1).
     class: u8,
@@ -1657,9 +2248,9 @@ impl Lead {
 
 /// The order of `rows` by `keys`, equal rows as they came. Sorts numbers
 /// with the start of the first key beside them, so most comparisons look at
-/// no row.
-fn sort_order(rows: &[Row], keys: &[SortKey]) -> Result<Vec<usize>> {
-    // The values of the keys that are not columns, row by row.
+/// no row. Also returns the values of the keys that are not columns, row by
+/// row.
+fn sort_order(rows: &[Row], keys: &[SortKey]) -> Result<(Vec<usize>, Vec<Value>)> {
     let computed: Vec<&SortKey> = (keys.iter())
         .filter(|k| !matches!(k.expr, Expr::Column(_)))
         .collect();
@@ -1710,31 +2301,42 @@ fn sort_order(rows: &[Row], keys: &[SortKey]) -> Result<Vec<usize>> {
         }
         o.then(i.cmp(j))
     });
-    Ok(order.into_iter().map(|(_, row)| row).collect())
+    let order = order.into_iter().map(|(_, row)| row).collect();
+    Ok((order, values))
 }
 
 impl Operator for Sort {
     fn next(&mut self) -> Result<Option<Row>> {
+        let mut row = Row::new();
+        Ok(self.next_into(&mut row)?.then_some(row))
+    }
+
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
         if let Some(mut input) = self.input.take() {
-            match self.top.and_then(|n| usize::try_from(n).ok()) {
-                Some(n) => {
-                    self.rows = top_rows(input.as_mut(), &self.keys, n)?;
-                    self.order = (0..self.rows.len()).collect::<Vec<_>>().into_iter();
-                }
-                None => {
-                    self.rows = collect(input.as_mut())?;
-                    self.order = sort_order(&self.rows, &self.keys)?.into_iter();
-                }
+            self.sorted = self.start(input.as_mut())?;
+        }
+        match &mut self.sorted {
+            SortedRows::Memory(rows, order) => {
+                let Some(i) = order.next() else {
+                    return Ok(false);
+                };
+                *row = std::mem::take(&mut rows[i]);
+                // Whoever keeps the row books it.
+                self.account.shrink(row_size(row));
+                Ok(true)
+            }
+            SortedRows::Merge(m) => {
+                let more = m.next_with_keys(row)?;
+                row.truncate(m.width);
+                Ok(more)
             }
         }
-        Ok(self.order.next().map(|i| std::mem::take(&mut self.rows[i])))
     }
 }
 
 struct Distinct {
-    input: Box<dyn Operator>,
-    seen: KeySet,
-    key: Vec<u8>,
+    input: Option<Box<dyn Operator>>,
+    dedup: Dedup,
 }
 
 impl Operator for Distinct {
@@ -1744,14 +2346,15 @@ impl Operator for Distinct {
     }
 
     fn next_into(&mut self, row: &mut Row) -> Result<bool> {
-        while self.input.next_into(row)? {
-            self.key.clear();
-            group_key(row, &mut self.key);
-            if self.seen.insert(&self.key).1 {
-                return Ok(true);
+        if let Some(input) = &mut self.input {
+            while input.next_into(row)? {
+                if self.dedup.offer(row)? {
+                    return Ok(true);
+                }
             }
+            self.input = None;
         }
-        Ok(false)
+        self.dedup.next_deferred(row)
     }
 }
 
@@ -1804,68 +2407,168 @@ impl Operator for Append {
 }
 
 /// INTERSECT and EXCEPT: the right input's rows are counted in a hash
-/// table when the first row is pulled, then the left input streams.
+/// table when the first row is pulled, then the left input streams. If the
+/// table does not fit in memory, both inputs are divided by the hash of
+/// their rows and the parts dealt with one after the other.
 struct SetOp {
-    left: Box<dyn Operator>,
+    left: Option<Source>,
     right: Option<Box<dyn Operator>>,
     /// The right input's rows, and at each one's number how often it came
     /// (with ALL, less those matched so far).
     keys: KeySet,
     counts: Vec<u64>,
-    /// Left rows already returned or decided (without ALL).
-    seen: KeySet,
+    account: Account,
+    /// The parts not dealt with yet, right and left, and how often they
+    /// were divided. A right one has the keys of its rows and how often
+    /// each came.
+    parts: Vec<(Tape, Tape, u32)>,
+    /// Left rows already returned (without ALL).
+    dedup: Dedup,
     except: bool,
     all: bool,
+    memory: Memory,
+}
+
+impl SetOp {
+    /// Counts `count` more right rows with `key`. Once the table is full,
+    /// moves it to the parts returned.
+    fn count(&mut self, key: &[u8], count: u64, level: u32) -> Result<Option<Partitions>> {
+        let (number, new) = self.keys.insert(key);
+        if new {
+            self.counts.push(0);
+            self.account.grow(key_size(key.len()) + size_of::<u64>())?;
+        }
+        self.counts[number] += count;
+        // A single key cannot be divided.
+        if !new || self.keys.len() == 1 || !self.account.full() {
+            return Ok(None);
+        }
+        let mut parts = Partitions::new(&self.memory, level);
+        for (number, &count) in self.counts.iter().enumerate() {
+            push_count(&mut parts, self.keys.key(number), count)?;
+        }
+        self.clear();
+        Ok(Some(parts))
+    }
+
+    fn clear(&mut self) {
+        self.keys = KeySet::default();
+        self.counts.clear();
+        self.account.clear();
+    }
+
+    /// Divides what is left of the left input as `right` was.
+    fn divide(&mut self, right: Partitions, mut left: Source, level: u32) -> Result<()> {
+        let mut divided = Partitions::new(&self.memory, level);
+        let (mut row, mut key) = (Row::new(), Vec::new());
+        while left.next_into(&mut row)? {
+            key.clear();
+            group_key(&row, &mut key);
+            divided.push(&key, &row)?;
+        }
+        let pairs = right.into_tapes().into_iter().zip(divided.into_tapes());
+        let pairs = pairs.filter(|(_, left)| !left.is_empty());
+        self.parts.extend(pairs.map(|(r, l)| (r, l, level + 1)));
+        Ok(())
+    }
+
+    /// Counts the right input.
+    fn start(&mut self, mut right: Box<dyn Operator>) -> Result<()> {
+        let (mut row, mut key) = (Row::new(), Vec::new());
+        let mut parts = None;
+        while right.next_into(&mut row)? {
+            key.clear();
+            group_key(&row, &mut key);
+            match &mut parts {
+                None => parts = self.count(&key, 1, 0)?,
+                Some(p) => push_count(p, &key, 1)?,
+            }
+        }
+        if let Some(parts) = parts
+            && let Some(left) = self.left.take()
+        {
+            self.divide(parts, left, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Goes on to the next part; false if there is none.
+    fn next_part(&mut self) -> Result<bool> {
+        let Some((right, left, level)) = self.parts.pop() else {
+            return Ok(false);
+        };
+        self.clear();
+        let left = Source::Part(left.into_reader());
+        let mut right = right.into_reader();
+        let mut row = Row::new();
+        let mut parts = None;
+        while right.next_into(&mut row)? {
+            let [Value::Bytea(key), Value::Int8(count)] = row.as_slice() else {
+                return Err(SqlError::internal("counted row"));
+            };
+            let count = *count as u64;
+            match &mut parts {
+                None => parts = self.count(key, count, level)?,
+                Some(p) => push_count(p, key, count)?,
+            }
+        }
+        match parts {
+            Some(parts) => self.divide(parts, left, level)?,
+            None => self.left = Some(left),
+        }
+        Ok(true)
+    }
+}
+
+fn push_count(parts: &mut Partitions, key: &[u8], count: u64) -> Result<()> {
+    let row = [Value::Bytea(key.to_vec()), Value::Int8(count as i64)];
+    parts.push(key, &row)
 }
 
 impl Operator for SetOp {
     fn next(&mut self) -> Result<Option<Row>> {
-        let mut k = Vec::new();
-        if let Some(mut right) = self.right.take() {
-            let mut row = Row::new();
-            while right.next_into(&mut row)? {
+        if let Some(right) = self.right.take() {
+            self.start(right)?;
+        }
+        let (mut row, mut k) = (Row::new(), Vec::new());
+        loop {
+            while let Some(left) = &mut self.left {
+                if !left.next_into(&mut row)? {
+                    self.left = None;
+                    break;
+                }
                 k.clear();
                 group_key(&row, &mut k);
-                let (number, new) = self.keys.insert(&k);
-                if new {
-                    self.counts.push(0);
-                }
-                self.counts[number] += 1;
-            }
-        }
-        let mut row = Row::new();
-        while self.left.next_into(&mut row)? {
-            k.clear();
-            group_key(&row, &mut k);
-            let on_right = match self.keys.get(&k) {
-                Some(number) if self.counts[number] > 0 => {
-                    // With ALL each right row matches one left row.
-                    if self.all {
-                        self.counts[number] -= 1;
+                let on_right = match self.keys.get(&k) {
+                    Some(number) if self.counts[number] > 0 => {
+                        // With ALL each right row matches one left row.
+                        if self.all {
+                            self.counts[number] -= 1;
+                        }
+                        true
                     }
-                    true
+                    _ => false,
+                };
+                if on_right != self.except && (self.all || self.dedup.offer(&row)?) {
+                    return Ok(Some(row));
                 }
-                _ => false,
-            };
-            if on_right != self.except && (self.all || self.seen.insert(&k).1) {
-                return Ok(Some(row));
+            }
+            if !self.next_part()? {
+                return Ok(self.dedup.next_deferred(&mut row)?.then_some(row));
             }
         }
-        Ok(None)
     }
 }
 
 /// The rows of the previous round of a recursive union.
 struct WorkTable {
-    rows: Arc<Vec<Row>>,
-    pos: usize,
+    rows: SharedRows,
+    at: RowCursor,
 }
 
 impl Operator for WorkTable {
     fn next(&mut self) -> Result<Option<Row>> {
-        let r = self.rows.get(self.pos).cloned();
-        self.pos += 1;
-        Ok(r)
+        Ok(self.rows.0.next(&mut self.at)?.map(<[Value]>::to_vec))
     }
 }
 
@@ -1886,8 +2589,10 @@ struct RecursiveUnion {
     distinct: bool,
     /// UNION: the rows produced so far.
     seen: KeySet,
+    account: Account,
     /// The rows of the round being produced: the next round reads them.
-    produced: Vec<Row>,
+    produced: RowStore,
+    memory: Memory,
     round: Option<Round>,
     env: Arc<ExecEnv>,
     /// EXPLAIN ANALYZE: the statistics of the step's nodes, in pre-order.
@@ -1895,7 +2600,7 @@ struct RecursiveUnion {
 }
 
 /// Sets the rows of work table `id` in `plan`.
-fn set_work_table(plan: &mut Plan, id: usize, set: &Arc<Vec<Row>>) {
+fn set_work_table(plan: &mut Plan, id: usize, set: &SharedRows) {
     if let Plan::WorkTable { id: i, rows, .. } = plan
         && *i == id
     {
@@ -1909,16 +2614,17 @@ fn set_work_table(plan: &mut Plan, id: usize, set: &Arc<Vec<Row>>) {
 impl RecursiveUnion {
     /// Whether `row` is new (always, for UNION ALL); keeps it for the next
     /// round if so.
-    fn keep(&mut self, row: &Row) -> bool {
+    fn keep(&mut self, row: &Row) -> Result<bool> {
         if self.distinct {
             let mut k = Vec::new();
             group_key(row, &mut k);
             if !self.seen.insert(&k).1 {
-                return false;
+                return Ok(false);
             }
+            self.account.grow(key_size(k.len()))?;
         }
-        self.produced.push(row.clone());
-        true
+        self.produced.push(row.clone())?;
+        Ok(true)
     }
 
     fn end_round(&mut self) {
@@ -1941,7 +2647,7 @@ impl Operator for RecursiveUnion {
         loop {
             if let Some(base) = &mut self.base {
                 match base.next()? {
-                    Some(row) if self.keep(&row) => return Ok(Some(row)),
+                    Some(row) if self.keep(&row)? => return Ok(Some(row)),
                     Some(_) => {}
                     None => self.base = None,
                 }
@@ -1949,7 +2655,7 @@ impl Operator for RecursiveUnion {
             }
             if let Some(round) = &mut self.round {
                 match round.op.next()? {
-                    Some(row) if self.keep(&row) => return Ok(Some(row)),
+                    Some(row) if self.keep(&row)? => return Ok(Some(row)),
                     Some(_) => {}
                     None => self.end_round(),
                 }
@@ -1959,7 +2665,8 @@ impl Operator for RecursiveUnion {
                 return Ok(None);
             }
             self.env.check()?;
-            let rows = Arc::new(std::mem::take(&mut self.produced));
+            let next = RowStore::new(&self.memory);
+            let rows = SharedRows(Arc::new(std::mem::replace(&mut self.produced, next)));
             let mut plan = Box::new(self.step.clone());
             set_work_table(&mut plan, self.id, &rows);
             let mut ins = self.stats.as_ref().map(|_| Instrument::default());
@@ -1983,6 +2690,10 @@ pub struct NodeStats {
     /// Runs of the node summed here (a correlated subquery's nodes run
     /// once per outer row); 0 for a node built once.
     pub loops: u64,
+    /// The most memory it held at a time, and what it wrote to disk, in
+    /// bytes.
+    pub memory: u64,
+    pub disk: u64,
 }
 
 impl NodeStats {
@@ -1995,6 +2706,8 @@ impl NodeStats {
         self.rows += run.rows;
         self.total += run.total;
         self.loops += 1;
+        self.memory = self.memory.max(run.memory);
+        self.disk += run.disk;
     }
 
     /// Accounts one call that took `took` and produced a row or not.
@@ -2014,22 +2727,35 @@ impl NodeStats {
 /// the plan must stay in place between running and reporting).
 #[derive(Debug, Default)]
 pub struct Instrument {
-    nodes: HashMap<usize, Arc<Mutex<NodeStats>>>,
+    nodes: HashMap<usize, NodeRun>,
+}
+
+#[derive(Debug, Default)]
+struct NodeRun {
+    stats: Arc<Mutex<NodeStats>>,
+    /// The memory and disk it uses.
+    used: Arc<NodeUse>,
 }
 
 impl Instrument {
     fn node(&mut self, plan: &Plan) -> Arc<Mutex<NodeStats>> {
-        self.nodes
+        self.run(plan).stats.clone()
+    }
+
+    fn run(&mut self, plan: &Plan) -> &mut NodeRun {
+        (self.nodes)
             .entry(std::ptr::from_ref(plan).addr())
             .or_default()
-            .clone()
     }
 
     /// The statistics of `plan` (`None`: never built).
     pub fn get(&self, plan: &Plan) -> Option<NodeStats> {
-        self.nodes
-            .get(&std::ptr::from_ref(plan).addr())
-            .map(|s| *s.lock())
+        let run = self.nodes.get(&std::ptr::from_ref(plan).addr())?;
+        let mut stats = *run.stats.lock();
+        let (memory, disk) = run.used.get();
+        stats.memory = stats.memory.max(memory);
+        stats.disk += disk;
+        Some(stats)
     }
 
     /// Sets the statistics shown for `plan`.
@@ -2101,6 +2827,7 @@ fn build_checked(
     checked: Need,
 ) -> Result<Box<dyn Operator>> {
     let start = Instant::now();
+    let memory = (env.mem).at(ins.as_deref_mut().map(|i| i.run(plan).used.clone()));
     let op: Box<dyn Operator> = match plan {
         Plan::Scan { .. } | Plan::IndexScan { .. } => match open_scan(plan, env, need, checked)? {
             TableScan::Seq(s) => s,
@@ -2131,9 +2858,18 @@ fn build_checked(
         } => {
             let (lneed, rneed) = need.and(on).split(left.width());
             let mut r = build_for(right, env, ins.as_deref_mut(), rneed)?;
+            let left_op = build_for(left, env, ins.as_deref_mut(), lneed)?;
+            let rows = collect(r.as_mut(), env, &memory)?;
             Box::new(NestedLoop {
-                left: build_for(left, env, ins.as_deref_mut(), lneed)?,
-                right: Inner::new(collect(r.as_mut())?, *kind, left.width()),
+                left: left_op,
+                right_matched: match kind.keeps_right() {
+                    true => vec![false; rows.len()],
+                    false => Vec::new(),
+                },
+                right: rows,
+                at: RowCursor::default(),
+                ending: false,
+                left_width: left.width(),
                 right_width: right.width(),
                 kind: *kind,
                 on: on.clone(),
@@ -2159,8 +2895,9 @@ fn build_checked(
                 (left.width(), right.width()),
                 *kind,
                 left_keys.clone(),
-                right_keys,
+                right_keys.clone(),
                 residual.clone(),
+                memory,
             )?)
         }
         Plan::Aggregate {
@@ -2173,7 +2910,10 @@ fn build_checked(
                 input: Some(build_for(input, env, ins.as_deref_mut(), need)?),
                 group_by: group_by.clone(),
                 aggs: aggs.clone(),
+                parts: Vec::new(),
                 out: Vec::new().into_iter(),
+                account: memory.account(),
+                memory,
             })
         }
         Plan::Window {
@@ -2194,6 +2934,7 @@ fn build_checked(
                 order.clone(),
                 calls.clone(),
                 env.clone(),
+                memory,
             ))
         }
         Plan::ProjectSet { input, calls } => {
@@ -2213,14 +2954,15 @@ fn build_checked(
                 top: *top,
                 input: Some(build_checked(input, env, ins.as_deref_mut(), need, keyed)?),
                 keys: keys.clone(),
-                rows: Vec::new(),
-                order: Vec::new().into_iter(),
+                sorted: SortedRows::Memory(Vec::new(), Vec::new().into_iter()),
+                account: memory.account(),
+                memory,
+                env: env.clone(),
             })
         }
         Plan::Distinct { input } => Box::new(Distinct {
-            input: build_with(input, env, ins.as_deref_mut())?,
-            seen: KeySet::default(),
-            key: Vec::new(),
+            input: Some(build_with(input, env, ins.as_deref_mut())?),
+            dedup: Dedup::new(&memory, plan.width()),
         }),
         Plan::Limit {
             input,
@@ -2250,13 +2992,16 @@ fn build_checked(
             except,
             all,
         } => Box::new(SetOp {
-            left: build_with(left, env, ins.as_deref_mut())?,
+            left: Some(Source::Input(build_with(left, env, ins.as_deref_mut())?)),
             right: Some(build_with(right, env, ins.as_deref_mut())?),
             keys: KeySet::default(),
             counts: Vec::new(),
-            seen: KeySet::default(),
+            account: memory.account(),
+            parts: Vec::new(),
+            dedup: Dedup::new(&memory, plan.width()),
             except: *except,
             all: *all,
+            memory,
         }),
         Plan::RecursiveUnion {
             base,
@@ -2276,7 +3021,9 @@ fn build_checked(
                 id: *id,
                 distinct: *distinct,
                 seen: KeySet::default(),
-                produced: Vec::new(),
+                account: memory.account(),
+                produced: RowStore::new(&memory),
+                memory,
                 round: None,
                 env: env.clone(),
                 stats,
@@ -2286,7 +3033,7 @@ fn build_checked(
             rows: rows
                 .clone()
                 .ok_or_else(|| SqlError::internal(format!("work table of \"{name}\" not set")))?,
-            pos: 0,
+            at: RowCursor::default(),
         }),
     };
     Ok(match ins {
@@ -2341,7 +3088,7 @@ fn run_subplan(
     }
     run_subplans(&mut sp.plan, env, ins.as_deref_mut())?;
     let mut op = build_with(&sp.plan, env, ins)?;
-    sp.result = Some(sub_result(&sp.kind, op.as_mut())?);
+    sp.result = Some(sub_result(&sp.kind, op.as_mut(), &env.mem)?);
     Ok(())
 }
 
@@ -2408,7 +3155,7 @@ pub fn eval_correlated(sp: &SubPlan, c: &Correlated, row: &[Value]) -> Result<Va
     let mut fresh = state.stats.as_ref().map(|_| Instrument::default());
     run_subplans(&mut plan, &state.env, fresh.as_mut())?;
     let mut op = build_with(&plan, &state.env, fresh.as_mut())?;
-    let result = sub_result(&sp.kind, op.as_mut())?;
+    let result = sub_result(&sp.kind, op.as_mut(), &state.env.mem)?;
     drop(op);
     state.loops.fetch_add(1, AtomicOrdering::Relaxed);
     if let (Some(stats), Some(fresh)) = (&state.stats, &fresh) {
@@ -2432,7 +3179,8 @@ pub fn eval_correlated(sp: &SubPlan, c: &Correlated, row: &[Value]) -> Result<Va
 }
 
 /// The result of a subquery from its plan's rows.
-fn sub_result(kind: &SubKind, op: &mut dyn Operator) -> Result<SubResult> {
+fn sub_result(kind: &SubKind, op: &mut dyn Operator, memory: &Memory) -> Result<SubResult> {
+    let mut account = memory.account();
     Ok(match kind {
         SubKind::Scalar => match op.next()? {
             None => SubResult::Value(Value::Null),
@@ -2450,7 +3198,9 @@ fn sub_result(kind: &SubKind, op: &mut dyn Operator) -> Result<SubResult> {
         SubKind::Array => {
             let mut items = Vec::new();
             while let Some(row) = op.next()? {
-                items.extend(row.into_iter().next());
+                let v = row.into_iter().next().unwrap_or(Value::Null);
+                account.grow(value_size(&v))?;
+                items.push(v);
             }
             SubResult::Value(arrays::value(items))
         }
@@ -2463,6 +3213,7 @@ fn sub_result(kind: &SubKind, op: &mut dyn Operator) -> Result<SubResult> {
                     Some(v) => {
                         let mut k = Vec::new();
                         group_key(std::slice::from_ref(v), &mut k);
+                        account.grow(key_size(k.len()))?;
                         keys.insert(k);
                     }
                 }
@@ -2476,15 +3227,15 @@ fn sub_result(kind: &SubKind, op: &mut dyn Operator) -> Result<SubResult> {
 }
 
 /// Runs `plan` to completion.
-pub fn run(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Vec<Row>> {
+pub fn run(plan: &Plan, env: &Arc<ExecEnv>) -> Result<RowStore> {
     let mut op = build(plan, env)?;
-    collect(op.as_mut())
+    collect(op.as_mut(), env, &env.mem)
 }
 
 /// Runs `plan` to completion, timing every node into `ins`.
-pub fn run_instrumented(plan: &Plan, env: &Arc<ExecEnv>, ins: &mut Instrument) -> Result<Vec<Row>> {
+pub fn run_instrumented(plan: &Plan, env: &Arc<ExecEnv>, ins: &mut Instrument) -> Result<RowStore> {
     let mut op = build_with(plan, env, Some(ins))?;
-    collect(op.as_mut())
+    collect(op.as_mut(), env, &env.mem)
 }
 
 #[cfg(test)]
@@ -2584,7 +3335,7 @@ mod sort_tests {
             }
             let mut expected: Vec<usize> = (0..rows.len()).collect();
             expected.sort_by(|&a, &b| compare_keys(&rows[a], &rows[b], &keys));
-            prop_assert_eq!(sort_order(&rows, &keys).unwrap(), expected);
+            prop_assert_eq!(sort_order(&rows, &keys).unwrap().0, expected);
         }
     }
 

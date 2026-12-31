@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{Expr, SubPlan};
+use super::spill::SharedRows;
 use crate::access::tuple::Tid;
 use crate::catalog::{IndexInfo, RelationInfo};
 use crate::storage::page::BlockNumber;
@@ -424,7 +425,7 @@ pub enum Plan {
         id: usize,
         name: String,
         columns: Vec<String>,
-        rows: Option<std::sync::Arc<Vec<Vec<Value>>>>,
+        rows: Option<SharedRows>,
     },
 }
 

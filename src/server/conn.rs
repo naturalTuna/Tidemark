@@ -3,7 +3,7 @@
 //! encoded and decoded with pgwire's codec; the loop itself is ours.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::rc::Rc;
@@ -51,6 +51,7 @@ use crate::sql::params::{self, ParamType, PlanCache};
 use crate::sql::plan::OutCol;
 use crate::sql::session::Deallocate;
 use crate::sql::settings::SERVER_VERSION;
+use crate::sql::spill::Rows;
 use crate::sql::{CopyOut, Database, QueryResult, Session};
 use crate::types::{DataType, Value};
 
@@ -65,6 +66,10 @@ pub enum ConnError {
 
     #[error("protocol violation: {0}")]
     Protocol(String),
+
+    /// The rows of a result, read from a temporary file.
+    #[error("could not send the result: {0}")]
+    Result(#[from] SqlError),
 
     #[error("idle-in-transaction timeout")]
     IdleInTransaction,
@@ -118,7 +123,7 @@ impl Prepared {
 
 /// Rows of a portal not sent yet (Execute with a row limit).
 struct Pending {
-    rows: VecDeque<Vec<Value>>,
+    rows: Rows,
     columns: Vec<OutCol>,
     tag: String,
 }
@@ -907,6 +912,9 @@ impl Conn {
         for row in &r.rows {
             self.send(B::DataRow(data_row(row, &types, formats)?))?;
         }
+        if let Some(s) = &r.spilled {
+            s.for_each(|row| self.send(B::DataRow(data_row(row, &types, formats)?)))?;
+        }
         if let Some(c) = &r.copy_out {
             self.copy_out(c)?;
         }
@@ -923,16 +931,17 @@ impl Conn {
     /// The data of a COPY TO STDOUT: CopyOutResponse, a CopyData per
     /// line, CopyDone (CommandComplete follows).
     fn copy_out(&mut self, c: &CopyOut) -> Result<()> {
-        let n = i16::try_from(c.columns)
+        let columns = c.columns.len();
+        let n = i16::try_from(columns)
             .map_err(|_| ConnError::Protocol("too many columns for COPY".into()))?;
         self.send(B::CopyOutResponse(CopyOutResponse::new(
             0,
             n,
-            vec![0; c.columns],
+            vec![0; columns],
         )))?;
-        for line in &c.lines {
-            self.send(B::CopyData(CopyData::new(Bytes::copy_from_slice(line))))?;
-        }
+        c.for_each_line(|line| {
+            self.send(B::CopyData(CopyData::new(Bytes::copy_from_slice(line))))
+        })?;
         self.send(B::CopyDone(CopyDone::new()))
     }
 
@@ -1160,8 +1169,6 @@ impl Conn {
             return Err(SqlError::internal("portal without results"));
         };
         let n = limit.unwrap_or(pending.rows.len()).min(pending.rows.len());
-        let batch: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
-        let done = pending.rows.is_empty();
         let types: Vec<DataType> = pending.columns.iter().map(|c| c.ty).collect();
         let tag = if pending.tag.starts_with("SELECT") {
             format!("SELECT {n}")
@@ -1169,11 +1176,14 @@ impl Conn {
             pending.tag.clone()
         };
         let _zone = session.enter_zone();
-        for row in &batch {
-            let dr = data_row(row, &types, &formats).map_err(io_to_sql)?;
+        for _ in 0..n {
+            let Some(row) = pending.rows.next_row()? else {
+                break;
+            };
+            let dr = data_row(&row, &types, &formats).map_err(io_to_sql)?;
             self.send(B::DataRow(dr)).map_err(io_to_sql)?;
         }
-        if done {
+        if pending.rows.is_empty() {
             p.pending = None;
             p.stmt = None;
             return self
@@ -1223,6 +1233,7 @@ impl Conn {
         if let Some(c) = &r.copy_out {
             // COPY TO STDOUT runs to the end whatever max_rows says,
             // as in PostgreSQL.
+            let _zone = session.enter_zone();
             self.copy_out(c).map_err(io_to_sql)?;
             p.stmt = None;
             self.send(B::CommandComplete(CommandComplete::new(r.tag)))
@@ -1230,9 +1241,9 @@ impl Conn {
             return Ok(true);
         }
         p.pending = Some(Pending {
-            rows: r.rows.into(),
-            columns: r.columns,
-            tag: r.tag,
+            columns: r.columns.clone(),
+            tag: r.tag.clone(),
+            rows: r.into_rows(),
         });
         Ok(false)
     }
@@ -1270,21 +1281,21 @@ impl Conn {
                 if p.pending.is_none() && p.stmt.is_some() {
                     self.start(session, statements, p)?;
                 }
-                let (mut rows, mut columns) = (Vec::new(), Vec::new());
-                if let Some(pending) = p.pending.as_mut() {
-                    let n = n.and_then(|n| usize::try_from(n).ok());
-                    let n = n.unwrap_or(usize::MAX).min(pending.rows.len());
-                    rows.extend(pending.rows.drain(..n));
-                    columns.clone_from(&pending.columns);
+                let Some(pending) = p.pending.as_mut() else {
+                    let verb = if keep { "FETCH" } else { "MOVE" };
+                    return Ok(Some(QueryResult::tag(format!("{verb} 0"))));
+                };
+                let n = n.and_then(|n| usize::try_from(n).ok());
+                let n = n.unwrap_or(usize::MAX).min(pending.rows.len());
+                if !keep {
+                    for _ in 0..n {
+                        pending.rows.next_row()?;
+                    }
+                    return Ok(Some(QueryResult::tag(format!("MOVE {n}"))));
                 }
-                Ok(Some(match keep {
-                    true => QueryResult {
-                        tag: format!("FETCH {}", rows.len()),
-                        columns,
-                        rows,
-                        ..QueryResult::tag("")
-                    },
-                    false => QueryResult::tag(format!("MOVE {}", rows.len())),
+                Ok(Some(QueryResult {
+                    columns: pending.columns.clone(),
+                    ..session.take_rows("FETCH", &mut pending.rows, n)?
                 }))
             }
             _ => Ok(None),

@@ -30,7 +30,10 @@ fn exec(s: &mut Session, p: &mut Stmt, values: &[Option<&str>]) -> Result<QueryR
     s.begin_group(false);
     let r = s.run_prepared(&p.stmt, &p.types, raw, &mut p.cache);
     s.end_group(r.is_ok()).unwrap();
-    r
+    r.and_then(|mut r| {
+        r.load()?;
+        Ok(r)
+    })
 }
 
 fn text_rows(r: &QueryResult) -> Vec<Vec<String>> {

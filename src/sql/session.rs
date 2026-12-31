@@ -40,6 +40,7 @@ use super::plan::{OutCol, Plan};
 use super::planner;
 use super::sequence::{self, SessionSequences};
 use super::settings::{self, Current, LocalSettings, ServerSetting, Settings};
+use super::spill::{Limits, Memory, RowStore, Rows, SharedRows};
 use super::sysviews;
 use super::view;
 use super::writer::{TableWriter, Writer};
@@ -188,6 +189,9 @@ pub struct SessionDefaults {
     pub statement_timeout: Option<Duration>,
     pub time_zone: Arc<zone::Zone>,
     pub idle_in_transaction_session_timeout: Option<Duration>,
+    /// What a statement may use of memory and disk; SET changes only the
+    /// `work_mem`.
+    pub limits: Limits,
 }
 
 /// Settings of a database instance.
@@ -201,6 +205,8 @@ pub struct DbOptions {
     pub time_zone: Arc<zone::Zone>,
     /// Default idle_in_transaction_session_timeout of sessions.
     pub idle_in_transaction_session_timeout: Option<Duration>,
+    /// What each statement may use of memory and disk.
+    pub limits: Limits,
     /// Shown by SHOW max_connections (the server enforces it).
     pub max_connections: usize,
     pub max_key_locks: usize,
@@ -219,6 +225,7 @@ impl Database {
                 statement_timeout: None,
                 time_zone: zone::utc(),
                 idle_in_transaction_session_timeout: None,
+                limits: Limits::default(),
                 max_connections: 100,
                 max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
                 backup_directory: None,
@@ -254,6 +261,7 @@ impl Database {
                 statement_timeout: opts.statement_timeout,
                 time_zone: opts.time_zone.clone(),
                 idle_in_transaction_session_timeout: opts.idle_in_transaction_session_timeout,
+                limits: opts.limits,
             }),
             server_settings: Mutex::new(Vec::new()),
             reload: OnceLock::new(),
@@ -458,6 +466,7 @@ impl Database {
         let mut s = Settings::new(d.policy.lock_timeout, d.policy.deadlock_timeout);
         s.statement_timeout = d.statement_timeout;
         s.time_zone = d.time_zone;
+        s.work_mem = d.limits.work_mem;
         s.idle_in_transaction_session_timeout = d.idle_in_transaction_session_timeout;
         s
     }
@@ -531,6 +540,9 @@ pub struct QueryResult {
     /// Result columns (empty for statements returning no rows).
     pub columns: Vec<OutCol>,
     pub rows: Vec<Vec<Value>>,
+    /// The rows after those, if they did not all fit in the statement's
+    /// memory (see [`QueryResult::load`]).
+    pub spilled: Option<SharedRows>,
     /// Command tag (CommandComplete), e.g. `SELECT 2`, `INSERT 0 1`.
     pub tag: String,
     /// NOTICE/WARNING messages raised by the statement.
@@ -551,12 +563,42 @@ pub enum Deallocate {
     One(String),
 }
 
-/// The output of COPY TO STDOUT.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The output of COPY TO STDOUT, formatted line by line as it is sent.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CopyOut {
-    pub columns: usize,
-    /// One formatted line per row (a header line first if asked for).
-    pub lines: Vec<Vec<u8>>,
+    pub columns: Vec<OutCol>,
+    rows: Vec<Vec<Value>>,
+    spilled: Option<SharedRows>,
+    format: copy::CopyFormat,
+}
+
+impl CopyOut {
+    /// Calls `f` with a line for each row, after a header line if one was
+    /// asked for. Times are shown in the zone of the thread.
+    pub fn for_each_line<E: From<SqlError>>(
+        &self,
+        mut f: impl FnMut(&[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut line = Vec::new();
+        if self.format.header {
+            let names: Vec<Option<&str>> =
+                self.columns.iter().map(|c| Some(c.name.as_str())).collect();
+            copy::write_line(&self.format, &names, &mut line);
+            f(&line)?;
+        }
+        let mut row = |row: &[Value]| {
+            let text: Vec<Option<String>> = row.iter().map(format_value).collect();
+            let fields: Vec<Option<&str>> = text.iter().map(Option::as_deref).collect();
+            line.clear();
+            copy::write_line(&self.format, &fields, &mut line);
+            f(&line)
+        };
+        self.rows.iter().try_for_each(|r| row(r))?;
+        match &self.spilled {
+            Some(s) => s.for_each(row),
+            None => Ok(()),
+        }
+    }
 }
 
 impl QueryResult {
@@ -565,6 +607,7 @@ impl QueryResult {
             copy_out: None,
             columns: Vec::new(),
             rows: Vec::new(),
+            spilled: None,
             tag: tag.into(),
             notices: Vec::new(),
             reports: Vec::new(),
@@ -572,13 +615,32 @@ impl QueryResult {
         }
     }
 
-    /// The rows of a query.
-    fn rows(rows: Vec<Vec<Value>>) -> Self {
-        let tag = format!("SELECT {}", rows.len());
+    /// The rows of a statement whose tag is `verb` and their number.
+    fn rows(verb: &str, rows: RowStore) -> Self {
+        let tag = format!("{verb} {}", rows.len());
+        let (rows, spilled) = rows.split();
         Self {
             rows,
+            spilled,
             ..Self::tag(tag)
         }
+    }
+
+    /// Brings all the rows into `rows`, however many there are.
+    pub fn load(&mut self) -> Result<()> {
+        if let Some(s) = self.spilled.take() {
+            self.rows.reserve(s.0.len());
+            s.for_each(|r| {
+                self.rows.push(r.to_vec());
+                Ok::<_, SqlError>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The rows, to be taken out one by one.
+    pub fn into_rows(self) -> Rows {
+        Rows::of(self.rows, self.spilled)
     }
 
     pub(super) fn with_notice(mut self, n: impl Into<String>) -> Self {
@@ -1254,20 +1316,14 @@ impl Session {
         }
     }
 
-    fn fetched(
-        &self,
-        name: &str,
-        rows: Vec<Vec<Value>>,
-        count: u64,
-        keep: bool,
-    ) -> Result<QueryResult> {
+    fn fetched(&self, name: &str, rows: RowStore, count: u64, keep: bool) -> Result<QueryResult> {
         if !keep {
             return Ok(QueryResult::tag(format!("MOVE {count}")));
         }
         Ok(QueryResult {
             columns: self.cursors.get(name)?.columns.clone(),
-            rows,
-            ..QueryResult::tag(format!("FETCH {count}"))
+            tag: format!("FETCH {count}"),
+            ..QueryResult::rows("FETCH", rows)
         })
     }
 
@@ -1303,6 +1359,7 @@ impl Session {
             options,
             txn.savepoint_depth(),
             now_micros(),
+            self.memory(),
         );
         let mut at_once = self.db.reader.is_some();
         if let Bound::Query { plan, signals, .. } = &bound {
@@ -1310,7 +1367,7 @@ impl Session {
             plan.walk(&mut |p| at_once |= matches!(p, Plan::LockRows { .. }));
         }
         if at_once {
-            let rows = self.execute_optimized(txn, bound)?.rows;
+            let rows = self.execute_optimized(txn, bound)?.into_rows();
             return Ok(cursor.read_rows(rows));
         }
         let env = self.env(txn);
@@ -1341,7 +1398,8 @@ impl Session {
     }
 
     /// Runs every statement in `sql` as one message group (as a simple
-    /// query message), stopping at the first error.
+    /// query message), stopping at the first error. All the rows are in
+    /// memory then, also those of a large result.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         let stmts = match parse(sql) {
             Ok(s) => s,
@@ -1352,7 +1410,14 @@ impl Session {
         };
         self.begin_statement(sql);
         self.begin_group(stmts.len() > 1);
-        let r: Result<Vec<QueryResult>> = stmts.iter().map(|s| self.run(s)).collect();
+        let r: Result<Vec<QueryResult>> = stmts
+            .iter()
+            .map(|s| {
+                let mut r = self.run(s)?;
+                r.load()?;
+                Ok(r)
+            })
+            .collect();
         let ended = self.end_group(r.is_ok());
         self.end_statement();
         let mut r = r?;
@@ -2998,6 +3063,25 @@ impl Session {
         planner::optimize(plan, &mut |t| Ok(cat.bound_indexes(txn, t)?))
     }
 
+    /// The next `n` rows of `rows` as the result of a `verb`.
+    pub fn take_rows(&self, verb: &str, rows: &mut Rows, n: usize) -> Result<QueryResult> {
+        let mut out = RowStore::new(&self.memory());
+        while out.len() < n
+            && let Some(r) = rows.next_row()?
+        {
+            out.push(r)?;
+        }
+        Ok(QueryResult::rows(verb, out))
+    }
+
+    /// The memory of one statement.
+    fn memory(&self) -> Memory {
+        Memory::new(Limits {
+            work_mem: self.settings.work_mem,
+            ..self.db.defaults.lock().limits.clone()
+        })
+    }
+
     fn env(&self, txn: &mut Transaction) -> Arc<ExecEnv> {
         Arc::new(ExecEnv {
             pool: self.db.catalog.pool().clone(),
@@ -3008,6 +3092,7 @@ impl Session {
                 cid: txn.command_id(),
             },
             interrupt: txn.interrupt().cloned(),
+            mem: self.memory(),
             locker: (self.db.reader.is_none() && !txn.read_only()).then(|| txn.row_locker()),
         })
     }
@@ -3111,8 +3196,7 @@ impl Session {
     }
 
     /// COPY TO STDOUT: the table's rows (the columns named, or all) or
-    /// the query's, formatted. The whole output is built before it is
-    /// sent, as a query's rows are.
+    /// the query's, formatted.
     fn copy_to(
         &self,
         txn: &mut Transaction,
@@ -3157,32 +3241,17 @@ impl Session {
             return Err(SqlError::internal("COPY source bound as DML"));
         }
         let r = self.execute_bound(txn, bound)?;
-        let mut lines = Vec::with_capacity(r.rows.len() + 1);
-        if fmt.header {
-            let names: Vec<Option<&str>> =
-                r.columns.iter().map(|c| Some(c.name.as_str())).collect();
-            let mut line = Vec::new();
-            copy::write_line(fmt, &names, &mut line);
-            lines.push(line);
-        }
-        for row in &r.rows {
-            self.interrupt.check()?;
-            let text: Vec<Option<String>> = row.iter().map(format_value).collect();
-            let fields: Vec<Option<&str>> = text.iter().map(Option::as_deref).collect();
-            let mut line = Vec::new();
-            copy::write_line(fmt, &fields, &mut line);
-            lines.push(line);
-        }
-        let mut out = QueryResult::tag(format!("COPY {}", r.rows.len()));
+        let mut out = QueryResult::tag(r.tag.replacen("SELECT", "COPY", 1));
         out.notices = r.notices;
+        let data = CopyOut {
+            columns: r.columns,
+            rows: r.rows,
+            spilled: r.spilled,
+            format: fmt.clone(),
+        };
         match path {
-            None => {
-                out.copy_out = Some(CopyOut {
-                    columns: r.columns.len(),
-                    lines,
-                });
-            }
-            Some(path) => write_copy_file(path, &lines)?,
+            None => out.copy_out = Some(data),
+            Some(path) => write_copy_file(path, &data, &self.interrupt)?,
         }
         Ok(out)
     }
@@ -3268,12 +3337,26 @@ impl Session {
                 Bound::Query {
                     columns, signals, ..
                 },
-                Outcome::Rows(mut rows),
-            ) => QueryResult {
-                notices: self.signal_rows(txn, &signals, &mut rows)?,
+                Outcome::Rows(rows),
+            ) if signals.is_empty() => QueryResult {
                 columns,
-                ..QueryResult::rows(rows)
+                ..QueryResult::rows("SELECT", rows)
             },
+            (
+                Bound::Query {
+                    columns, signals, ..
+                },
+                Outcome::Rows(rows),
+            ) => {
+                let mut rows = rows.into_vec()?;
+                QueryResult {
+                    notices: self.signal_rows(txn, &signals, &mut rows)?,
+                    columns,
+                    tag: format!("SELECT {}", rows.len()),
+                    rows,
+                    ..QueryResult::tag("")
+                }
+            }
             (bound, outcome) => {
                 let verb = match &bound {
                     Bound::Insert { .. } => "INSERT 0",
@@ -3281,14 +3364,13 @@ impl Session {
                     Bound::Delete { .. } => "DELETE",
                     _ => return Err(SqlError::internal("statement outcome")),
                 };
-                let (n, rows) = match outcome {
-                    Outcome::Rows(rows) => (rows.len() as u64, rows),
-                    Outcome::Count(n) => (n, Vec::new()),
+                let result = match outcome {
+                    Outcome::Rows(rows) => QueryResult::rows(verb, rows),
+                    Outcome::Count(n) => QueryResult::tag(format!("{verb} {n}")),
                 };
                 QueryResult {
                     columns: bound.columns().map(<[OutCol]>::to_vec).unwrap_or_default(),
-                    rows,
-                    ..QueryResult::tag(format!("{verb} {n}"))
+                    ..result
                 }
             }
         })
@@ -3333,9 +3415,10 @@ impl Session {
                 let rows = run(txn, source, ins)?;
                 let mut w = Writer::new(&self.db.catalog);
                 let tw = w.table(txn, table, Some(rules.clone()))?;
-                let mut out = Written::new(returning);
+                let mut out = Written::new(returning, &self.memory());
                 let first_cid = txn.command_id();
-                for row in &rows {
+                let mut rows = rows.into_rows();
+                while let Some(row) = &rows.next_row()? {
                     match conflict {
                         None => {
                             w.insert(txn, &tw, row)?;
@@ -3545,7 +3628,7 @@ impl Session {
         let mut w = Writer::new(&self.db.catalog);
         let tw = w.table(txn, table, Some(rules.clone()))?;
         let desc = table.desc();
-        let mut out = Written::new(returning);
+        let mut out = Written::new(returning, &env.mem);
         loop {
             let start = started.map(|_| Instant::now());
             let next = rows.next_with_tid()?;
@@ -3615,7 +3698,7 @@ impl Session {
 /// What running a statement produced: a query's rows or the number of
 /// rows a DML statement changed.
 enum Outcome {
-    Rows(Vec<exec::Row>),
+    Rows(RowStore),
     Count(u64),
 }
 
@@ -3624,15 +3707,15 @@ enum Outcome {
 struct Written<'a> {
     returning: Option<&'a [Expr]>,
     count: u64,
-    rows: Vec<exec::Row>,
+    rows: RowStore,
 }
 
 impl<'a> Written<'a> {
-    fn new(returning: &'a Option<Returning>) -> Self {
+    fn new(returning: &'a Option<Returning>, memory: &Memory) -> Self {
         Self {
             returning: returning.as_ref().map(|r| r.exprs.as_slice()),
             count: 0,
-            rows: Vec::new(),
+            rows: RowStore::new(memory),
         }
     }
 
@@ -3640,7 +3723,7 @@ impl<'a> Written<'a> {
         self.count += 1;
         if let Some(exprs) = self.returning {
             self.rows
-                .push(exprs.iter().map(|e| e.eval(row)).collect::<Result<_>>()?);
+                .push(exprs.iter().map(|e| e.eval(row)).collect::<Result<_>>()?)?;
         }
         Ok(())
     }
@@ -3680,7 +3763,7 @@ impl CopySource for FileSource {
 
 /// Writes COPY TO output to the server file `path` (created with mode
 /// 0644, or truncated).
-fn write_copy_file(path: &str, lines: &[Vec<u8>]) -> Result<()> {
+fn write_copy_file(path: &str, data: &CopyOut, interrupt: &Interrupt) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let what = format!("could not open file \"{path}\" for writing");
@@ -3692,10 +3775,11 @@ fn write_copy_file(path: &str, lines: &[Vec<u8>]) -> Result<()> {
         .open(path)
         .map_err(|e| file_error(&e, &what))?;
     let mut w = std::io::BufWriter::new(f);
-    for l in lines {
+    data.for_each_line(|l| {
+        interrupt.check()?;
         w.write_all(l)
-            .map_err(|e| file_error(&e, "could not write to COPY file"))?;
-    }
+            .map_err(|e| file_error(&e, "could not write to COPY file"))
+    })?;
     w.flush()
         .map_err(|e| file_error(&e, "could not write to COPY file"))
 }

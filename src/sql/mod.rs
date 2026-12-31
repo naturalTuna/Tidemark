@@ -18,6 +18,7 @@ pub mod cursor;
 pub mod exec;
 pub mod explain;
 pub mod funcs;
+mod hash;
 pub mod infoschema;
 mod keys;
 mod lock_rows;
@@ -30,6 +31,7 @@ pub mod ri;
 pub mod sequence;
 pub mod session;
 pub mod settings;
+pub mod spill;
 pub mod sysviews;
 mod to_char;
 pub mod view;
@@ -72,6 +74,8 @@ mod savepoint_tests;
 mod sequence_tests;
 #[cfg(test)]
 mod settings_tests;
+#[cfg(test)]
+mod spill_tests;
 #[cfg(test)]
 mod subquery_tests;
 #[cfg(test)]

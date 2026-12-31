@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::error::{Result, SqlError, code};
+use super::spill::{Limits, MIN_WORK_MEM};
 use crate::txn::Isolation;
 use crate::types::zone::{self, Zone};
 
@@ -54,6 +55,8 @@ pub struct Settings {
     /// The second half of DateStyle (MDY, DMY, YMD); output is always ISO.
     pub date_order: String,
     pub time_zone: Arc<Zone>,
+    /// Bytes of memory from which on a statement uses the disk.
+    pub work_mem: usize,
     /// Parameters this session has SET: a reload of the server's settings
     /// does not change them.
     explicit: BTreeSet<&'static str>,
@@ -73,6 +76,7 @@ impl Settings {
             search_path: "\"$user\", public".to_owned(),
             date_order: "MDY".to_owned(),
             time_zone: zone::utc(),
+            work_mem: Limits::default().work_mem,
             explicit: BTreeSet::new(),
         }
     }
@@ -82,6 +86,9 @@ impl Settings {
         let own = |n: &str| self.explicit.contains(n);
         if !own("TimeZone") {
             self.time_zone = defaults.time_zone.clone();
+        }
+        if !own("work_mem") {
+            self.work_mem = defaults.work_mem;
         }
         let (lock, statement, idle) = (
             own("lock_timeout"),
@@ -176,6 +183,10 @@ const PARAMETERS: &[(&str, &str)] = &[
         "transaction_read_only",
         "Whether the current transaction refuses to write.",
     ),
+    (
+        "work_mem",
+        "Memory a statement uses before its sorts and hash tables go to disk.",
+    ),
 ];
 
 /// The canonical spelling of parameter `name` (case-insensitive), or
@@ -199,6 +210,10 @@ pub fn describe(name: &str, shown: &str) -> (String, &'static str, Option<&'stat
         // What `format_ms` wrote is always read back.
         let ms = parse_ms(name, shown).map_or(0, |d| d.as_millis());
         return (ms.to_string(), "integer", Some("ms"));
+    }
+    if name == "work_mem" {
+        let kb = parse_kb(name, shown).unwrap_or_default();
+        return (kb.to_string(), "integer", Some("kB"));
     }
     let kind = match shown {
         "on" | "off" => "bool",
@@ -323,6 +338,33 @@ fn parse_ms(name: &str, v: &str) -> Result<Duration> {
         _ => None,
     };
     ms.map(Duration::from_millis)
+        .ok_or_else(|| invalid(name, v))
+}
+
+/// A memory setting as PostgreSQL shows it.
+fn format_kb(bytes: usize) -> String {
+    let kb = bytes >> 10;
+    match kb {
+        _ if kb.is_multiple_of(1 << 20) => format!("{}GB", kb >> 20),
+        _ if kb.is_multiple_of(1 << 10) => format!("{}MB", kb >> 10),
+        _ => format!("{kb}kB"),
+    }
+}
+
+/// The kilobytes of a memory setting: a bare number is that.
+fn parse_kb(name: &str, v: &str) -> Result<usize> {
+    let v = v.trim();
+    let end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    let n: usize = v[..end].parse().map_err(|_| invalid(name, v))?;
+    let kb = match v[end..].trim() {
+        "B" => Some(n >> 10),
+        "" | "kB" => Some(n),
+        "MB" => n.checked_mul(1 << 10),
+        "GB" => n.checked_mul(1 << 20),
+        "TB" => n.checked_mul(1 << 30),
+        _ => None,
+    };
+    kb.filter(|kb| kb.checked_mul(1 << 10).is_some())
         .ok_or_else(|| invalid(name, v))
 }
 
@@ -471,6 +513,7 @@ impl Settings {
                         defaults.idle_in_transaction_session_timeout;
                 }
                 "TimeZone" => self.time_zone = defaults.time_zone.clone(),
+                "work_mem" => self.work_mem = defaults.work_mem,
                 "client_encoding" | "IntervalStyle" => {}
                 _ => return Err(cannot_change(name)),
             }
@@ -505,6 +548,20 @@ impl Settings {
                     .ok_or_else(|| invalid(name, v))?;
             }
             "search_path" => self.search_path = v.to_owned(),
+            "work_mem" => {
+                let bytes = parse_kb(name, v)? << 10;
+                if bytes < MIN_WORK_MEM {
+                    return Err(SqlError::new(
+                        code::INVALID_PARAMETER_VALUE,
+                        format!(
+                            "{} kB is outside the valid range for parameter \"work_mem\" (at least {} kB)",
+                            bytes >> 10,
+                            MIN_WORK_MEM >> 10
+                        ),
+                    ));
+                }
+                self.work_mem = bytes;
+            }
             "client_encoding" => {
                 // PostgreSQL ignores all but letters and digits, too: some
                 // clients (asyncpg) send the name in quotes.
@@ -568,6 +625,7 @@ impl Settings {
                 format_ms(self.idle_in_transaction_session_timeout)
             }
             "TimeZone" => self.time_zone.name().to_owned(),
+            "work_mem" => format_kb(self.work_mem),
             "server_version_num" => SERVER_VERSION_NUM.to_owned(),
             "max_identifier_length" => "63".to_owned(),
             "max_index_keys" => "32".to_owned(),
@@ -636,6 +694,17 @@ mod tests {
         s.set("statement_timeout", Some("0"), &d).unwrap();
         assert_eq!(s.statement_timeout, None);
         assert_eq!(format_ms(Some(Duration::from_secs(1))), "1s");
+        for (v, shown) in [("64", "64kB"), ("2048", "2MB"), (" 3 GB", "3GB")] {
+            s.set("work_mem", Some(v), &d).unwrap();
+            assert_eq!(s.show("work_mem", None, 100).unwrap().1, shown);
+        }
+        assert_eq!(s.work_mem, 3 << 30);
+        assert_eq!(
+            describe("work_mem", "2MB"),
+            ("2048".into(), "integer", Some("kB"))
+        );
+        s.set("work_mem", None, &d).unwrap();
+        assert_eq!(s.show("work_mem", None, 100).unwrap().1, "32MB");
     }
 
     #[test]
@@ -651,11 +720,13 @@ mod tests {
         d.statement_timeout = secs(8);
         d.idle_in_transaction_session_timeout = secs(9);
         d.deadlock_timeout = Duration::from_secs(2);
+        d.work_mem = 1 << 20;
         s.adopt(&d);
         assert_eq!(s.lock_timeout, None);
         assert_eq!(s.statement_timeout, secs(8));
         assert_eq!(s.idle_in_transaction_session_timeout, secs(9));
         assert_eq!(s.deadlock_timeout, Duration::from_secs(2));
+        assert_eq!(s.work_mem, 1 << 20);
         s.set("lock_timeout", None, &d).unwrap();
         assert_eq!(s, d, "RESET follows the server again");
     }
@@ -694,6 +765,12 @@ mod tests {
             c(s.set("extra_float_digits", Some("4"), &d)),
             code::INVALID_PARAMETER_VALUE
         );
+        for v in ["63", "1mb", "-1", "99999999999TB"] {
+            assert_eq!(
+                c(s.set("work_mem", Some(v), &d)),
+                code::INVALID_PARAMETER_VALUE
+            );
+        }
         assert_eq!(s, d);
     }
 }

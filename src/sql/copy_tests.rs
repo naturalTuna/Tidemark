@@ -179,7 +179,12 @@ fn copy_out(s: &mut Session, sql: &str) -> (String, String) {
         .pop()
         .unwrap();
     let c = r.copy_out.expect("COPY output");
-    let text = c.lines.concat();
+    let mut text = Vec::new();
+    c.for_each_line(|l| {
+        text.extend_from_slice(l);
+        Ok::<_, SqlError>(())
+    })
+    .unwrap();
     (r.tag, String::from_utf8(text).unwrap())
 }
 

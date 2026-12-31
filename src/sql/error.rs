@@ -75,7 +75,9 @@ pub mod code {
     pub const WRONG_OBJECT_TYPE: &str = "42809";
     pub const CANNOT_COERCE: &str = "42846";
     pub const LOCK_NOT_AVAILABLE: &str = "55P03";
+    pub const DISK_FULL: &str = "53100";
     pub const OUT_OF_MEMORY: &str = "53200";
+    pub const CONFIGURATION_LIMIT_EXCEEDED: &str = "53400";
     pub const FOREIGN_KEY_VIOLATION: &str = "23503";
     pub const INVALID_FOREIGN_KEY: &str = "42830";
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";

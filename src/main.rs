@@ -63,6 +63,7 @@ use tidemark::server::notify;
 use tidemark::server::pidfile::{self, DataDirLock};
 use tidemark::server::reload::{Reloader, read_config};
 use tidemark::server::{Server, socket_addrs};
+use tidemark::sql::spill::Limits;
 use tidemark::sql::{Autovacuum, Database, DbOptions, SessionDefaults};
 use tidemark::storage::backend::{FenceSource, FenceToken, FixedFence, StorageBackend};
 use tidemark::storage::local::LocalDirBackend;
@@ -511,8 +512,22 @@ fn install_reload_handler() {
     }
 }
 
+/// What a statement may use of memory and disk. Temporary files go to the
+/// data directory if the configuration names no other.
+fn statement_limits(dir: &Path, cfg: &Config) -> Limits {
+    Limits {
+        work_mem: cfg.work_mem,
+        statement: cfg.statement_mem_limit,
+        temp_file: (cfg.temp_file_limit > 0).then_some(cfg.temp_file_limit),
+        directory: match &cfg.temp_directory {
+            Some(d) => dir.join(d),
+            None => dir.to_owned(),
+        },
+    }
+}
+
 /// What the configuration gives new sessions.
-fn session_defaults(cfg: &Config) -> SessionDefaults {
+fn session_defaults(dir: &Path, cfg: &Config) -> SessionDefaults {
     SessionDefaults {
         policy: WaitPolicy {
             lock_timeout: cfg.lock_timeout,
@@ -521,6 +536,7 @@ fn session_defaults(cfg: &Config) -> SessionDefaults {
         statement_timeout: cfg.statement_timeout,
         time_zone: cfg.timezone.clone(),
         idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
+        limits: statement_limits(dir, cfg),
     }
 }
 
@@ -550,7 +566,7 @@ fn serve_reload(
         return;
     }
     let cfg = reloader.running();
-    db.set_defaults(session_defaults(cfg));
+    db.set_defaults(session_defaults(dir, cfg));
     // Also with unchanged settings: a renewed certificate keeps its file
     // name.
     match load_tls(dir, cfg) {
@@ -940,6 +956,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
             statement_timeout: cfg.statement_timeout,
             time_zone: cfg.timezone.clone(),
             idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
+            limits: statement_limits(dir, &cfg),
             max_connections: cfg.max_connections,
             max_key_locks: cfg.max_key_locks,
             backup_directory: None,
@@ -1411,6 +1428,7 @@ fn primary(
             statement_timeout: cfg.statement_timeout,
             time_zone: cfg.timezone.clone(),
             idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
+            limits: statement_limits(dir, &cfg),
             max_connections: cfg.max_connections,
             max_key_locks: cfg.max_key_locks,
             backup_directory: cfg.backup_directory.as_ref().map(|d| dir.join(d)),

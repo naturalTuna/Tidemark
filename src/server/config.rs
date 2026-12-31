@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::sql::AutovacuumConfig;
+use crate::sql::spill::{Limits, MIN_WORK_MEM};
 use crate::storage::page::PAGE_SIZE;
 use crate::types::zone::{self, Zone};
 use crate::wal::SyncMode;
@@ -148,6 +149,14 @@ pub struct Config {
     /// Default idle_in_transaction_session_timeout of sessions (`None`:
     /// no timeout).
     pub idle_in_transaction_session_timeout: Option<Duration>,
+    /// Bytes of memory a statement uses before its operators go to disk.
+    pub work_mem: usize,
+    /// Bytes of memory at which a statement fails.
+    pub statement_mem_limit: usize,
+    /// Bytes of temporary file at which a statement fails (0: no limit).
+    pub temp_file_limit: u64,
+    /// Where temporary files go (`None`: the data directory).
+    pub temp_directory: Option<String>,
     pub max_key_locks: usize,
     pub autovacuum: bool,
     pub autovacuum_config: AutovacuumConfig,
@@ -232,6 +241,7 @@ impl TlsVersion {
 
 impl Default for Config {
     fn default() -> Self {
+        let limits = Limits::default();
         Self {
             listen_addresses: vec!["localhost".to_owned()],
             port: 5432,
@@ -242,6 +252,10 @@ impl Default for Config {
             statement_timeout: None,
             timezone: zone::utc(),
             idle_in_transaction_session_timeout: None,
+            work_mem: limits.work_mem,
+            statement_mem_limit: limits.statement,
+            temp_file_limit: limits.temp_file.unwrap_or(0),
+            temp_directory: None,
             max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
             autovacuum: true,
             autovacuum_config: AutovacuumConfig::default(),
@@ -403,11 +417,18 @@ impl Config {
                 live,
             ),
             (
+                "statement_mem_limit",
+                show_bytes(self.statement_mem_limit as u64),
+                live,
+            ),
+            (
                 "statement_timeout",
                 show_limit(self.statement_timeout),
                 live,
             ),
             ("sync_timeout", show_time(self.sync_timeout), live),
+            ("temp_directory", opt(&self.temp_directory), live),
+            ("temp_file_limit", show_bytes(self.temp_file_limit), live),
             ("timezone", self.timezone.name().to_owned(), live),
             (
                 "wal_receiver_timeout",
@@ -425,6 +446,7 @@ impl Config {
                 fixed,
             ),
             ("witness_address", opt(&self.witness_address), fixed),
+            ("work_mem", show_bytes(self.work_mem as u64), live),
         ]
         .into_iter()
         .map(|(name, value, reload)| Setting {
@@ -454,6 +476,10 @@ impl Config {
         self.statement_timeout = new.statement_timeout;
         self.timezone = new.timezone.clone();
         self.sync_timeout = new.sync_timeout;
+        self.work_mem = new.work_mem;
+        self.statement_mem_limit = new.statement_mem_limit;
+        self.temp_file_limit = new.temp_file_limit;
+        self.temp_directory = new.temp_directory.clone();
     }
 }
 
@@ -471,6 +497,14 @@ pub const DEFAULT_FILE: &str = "\
 #statement_timeout = 0
 #timezone = 'UTC'                      # of new sessions: a name of tzdata, such as 'Asia/Seoul'
 #idle_in_transaction_session_timeout = 0   # closes a session idle in an open transaction this long
+# Memory and disk of one statement: from work_mem on its sorts and hash
+# tables use a temporary file; what cannot go there fails the statement at
+# statement_mem_limit. All sessions together may use max_connections times
+# as much.
+#work_mem = 32MB
+#statement_mem_limit = 512MB
+#temp_file_limit = 8GB                # 0: no limit
+#temp_directory = ''                  # default: the data directory
 #autovacuum = on
 #autovacuum_naptime = 1min
 #checkpoint_timeout = 5min
@@ -578,6 +612,24 @@ impl Config {
                 let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
                 self.idle_in_transaction_session_timeout = (!d.is_zero()).then_some(d);
             }
+            "work_mem" => {
+                self.work_mem = memory(v, 1 << 10)
+                    .and_then(|kb| kb.checked_mul(1 << 10))
+                    .filter(|&b| b >= MIN_WORK_MEM)
+                    .ok_or_else(bad)?;
+            }
+            "statement_mem_limit" => {
+                self.statement_mem_limit = memory(v, 1 << 10)
+                    .and_then(|kb| kb.checked_mul(1 << 10))
+                    .filter(|&b| b >= 1 << 20)
+                    .ok_or_else(bad)?;
+            }
+            "temp_file_limit" => {
+                self.temp_file_limit = memory(v, 1 << 10)
+                    .and_then(|kb| (kb as u64).checked_mul(1 << 10))
+                    .ok_or_else(bad)?;
+            }
+            "temp_directory" => self.temp_directory = (!v.is_empty()).then(|| v.to_owned()),
             "deadlock_timeout" => {
                 self.deadlock_timeout = time(v, Duration::from_millis(1))
                     .filter(|d| !d.is_zero())
@@ -907,13 +959,17 @@ mod tests {
             ("ssl_cert_file", "c"),
             ("ssl_key_file", "k"),
             ("ssl_min_protocol_version", "TLSv1.3"),
+            ("statement_mem_limit", "1GB"),
             ("statement_timeout", "1d"),
             ("sync_timeout", "1s"),
+            ("temp_directory", "/t"),
+            ("temp_file_limit", "0"),
             ("timezone", "9"),
             ("wal_receiver_timeout", "1s"),
             ("wal_retrieve_retry_interval", "1s"),
             ("wal_sender_timeout", "0"),
             ("witness_address", "w:1"),
+            ("work_mem", "128kB"),
         ] {
             other.set(n, v).unwrap();
         }

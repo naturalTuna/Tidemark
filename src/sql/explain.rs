@@ -8,7 +8,8 @@
 //!
 //! EXPLAIN ANALYZE runs the statement and adds to each node its actual
 //! time to the first row and in all (milliseconds, including its inputs)
-//! and its row count, then the whole statement's execution time.
+//! and its row count, the memory it held and what it wrote to disk if that
+//! is more than a little, then the whole statement's execution time.
 //!
 //! Subqueries in expressions are shown as `InitPlan n`, listed under the
 //! node whose expressions use them, numbered in the order they are printed.
@@ -68,7 +69,7 @@ pub fn lines(bound: &Bound, analysis: Option<&Analysis>) -> Vec<String> {
                 rows: a.rows,
                 first: Some(a.total),
                 total: a.total,
-                loops: 0,
+                ..NodeStats::default()
             })
         });
         out.push(format!("{head}{}", actual.unwrap_or_default()));
@@ -134,6 +135,18 @@ fn actual(s: &NodeStats) -> String {
         ms(s.total),
         s.rows
     )
+}
+
+/// What a node used of the statement's memory and wrote to disk, if that is
+/// worth a line.
+fn space(s: &NodeStats) -> Option<String> {
+    const LITTLE: u64 = 16 << 10;
+    let kb = |bytes: u64| bytes.div_ceil(1 << 10);
+    match (s.memory, s.disk) {
+        (m, 0) if m < LITTLE => None,
+        (m, 0) => Some(format!("Memory: {}kB", kb(m))),
+        (m, d) => Some(format!("Memory: {}kB  Disk: {}kB", kb(m), kb(d))),
+    }
 }
 
 /// Whether column names need their table's name: more than one table.
@@ -520,11 +533,10 @@ fn node_with<'p>(
         }
         Plan::WorkTable { name, .. } => format!("WorkTable Scan on {name}"),
     };
-    let stats = match ctx.nodes {
-        None => String::new(),
-        Some(n) => actual(&n.get(plan).unwrap_or_default()),
-    };
-    out.push(format!("{pad}{arrow}{name}{stats}"));
+    let stats = ctx.nodes.map(|n| n.get(plan).unwrap_or_default());
+    let shown = stats.as_ref().map(actual).unwrap_or_default();
+    out.push(format!("{pad}{arrow}{name}{shown}"));
+    details.extend(stats.as_ref().and_then(space));
     for d in details {
         out.push(format!("{detail}{d}"));
     }

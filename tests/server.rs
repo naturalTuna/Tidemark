@@ -101,6 +101,7 @@ fn start_with(tweak: impl FnOnce(&mut Config), rules: Option<&str>) -> TestServe
             statement_timeout: None,
             time_zone: tidemark::types::zone::utc(),
             idle_in_transaction_session_timeout: cfg.idle_in_transaction_session_timeout,
+            limits: tidemark::sql::spill::Limits::default(),
             max_connections: cfg.max_connections,
             max_key_locks: 1000,
             backup_directory: None,

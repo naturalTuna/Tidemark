@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-31 (한 페이지보다 큰 값(TOAST); 질의 메모리 상한과 디스크 정렬·해시, json·jsonb; 세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-31 (jsonb·배열 GIN 인덱스; 한 페이지보다 큰 값(TOAST); 질의 메모리 상한과 디스크 정렬·해시, json·jsonb; 세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -459,19 +459,31 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 901개(단위 808, 통합 93). 그중 `a_standby_leaves_a_frozen_writer_for_the_promoted_reader`는 병렬 전체 실행 5회 중 4회 실패, 단독으로는 매번 통과: 무관한 감시 프로세스도 네 vCPU에서 동시에 최대 16.9초 늦게 깨어났고, 마지막 실패는 그 지연이 끝난 순간(05:13:01.41 UTC) 두 노드의 heartbeat가 함께 끊긴 것이다(lease 2초). VM 문제로 분류. 지연이 없던 단독 실행에서 fencing 8개 모두 통과. clippy, fmt 통과.
    다음 추천: 아래 후보의 2번(jsonb GIN)부터.
 
+46. (완료, 2026-12-31) jsonb·배열 GIN 인덱스. 결정은 DESIGN r49 [GIN 인덱스](A안은 사용자 승인). 45번의 메모도 r49 [큰 값]으로 옮겼다. 데이터 디렉터리 형식은 그대로다(GIN을 만든 디렉터리는 이전 바이너리로 읽을 수 없다).
+   - `USING gin (컬럼 [jsonb_ops | jsonb_path_ops | array_ops])`, 부분 인덱스 가능. jsonb의 `@>`, `?`, `?|`, `?&`, 배열의 `@>`, `&&`, `값 = ANY(컬럼)`과 이들의 AND·OR.
+   - 저장은 기존 B+Tree에 `(키, TID)` 여러 개다. 검색은 TID 목록들의 교집합·합집합을 메모리에 모으지 않고 구한다(`src/access/gin.rs`).
+   - 계획과 다르게 한 것: 빈 값에 표시용 엔트리를 두지 않는다. 키가 없는 조건(`@> '{}'`)은 인덱스 전체를 읽는 대신 테이블을 스캔한다(prepared 문장은 실행할 때 정함).
+   - GIN만 걸린 컬럼의 큰 값은 행 밖으로 옮겨지고, 새 엔트리가 필요할 때만 읽는다.
+   - `\d`, pg_indexes, pg_am, `tm_indexes.method`(새 컬럼)에 보인다.
+   검증: 무작위 문서 3,000개와 조건 400개(368개는 결과가 있음)의 답이 두 연산자 클래스 모두 PG 18과 같다. 이 비교가 무한 루프 하나를 찾았다(한 키의 엔트리가 leaf 끝에서 끝나고 그 뒤를 찾을 때); 고친 뒤 옛 코드에서 실패하는 테스트를 넣었다. kill -9, rewind와 승격, reader 노드, HOT 체인 위의 생성, 디스크를 쓰는 시험 모드의 SQL 테스트 전체, 실제 psql 테스트 4개.
+   성능: `docs/BENCHMARK.md`의 "GIN 인덱스". 드문 키 조회는 PG와 같거나 빠르고, 많은 행을 찾으면 2~4배 느리다. 생성은 8~9배, 대량 삽입은 3.5~9배 느리고, 크기는 1.9~7배다.
+   남은 한계: 여러 컬럼·식 인덱스 없음, 통계가 없어 흔한 키에도 인덱스를 고른다(모든 행에 있는 키는 스캔과 비슷하거나 느림), 한 질의에 GIN 하나만, jsonpath(`@?`, `@@`) 없음, 배열의 `<@`·`=`는 쓰지 않음, 조인 조건(`a.doc @> b.x`)에는 쓰지 않음.
+   전체 테스트 916개 통과(ignored 5개 중 psql 4개는 따로 실행해 통과), clippy, fmt 통과.
+   다음 추천: (1) B+Tree 중복 키 압축과 정렬된 엔트리의 묶음 생성(GIN의 크기·생성 시간, 일반 인덱스의 CREATE INDEX에도 이득), (2) 인덱스 없는 jsonb 조건의 행당 비용(PG의 약 9~10배), (3) 아래 후보의 3번부터.
+
 ## 다음 작업 후보 (기록만, 2026-12-31 사용자 지시)
 
 44번을 마친 시점의 추천 순서(1번은 45번에서 해소)와 조치 방향. 방향은 제안이며 설계는 시작할 때 정한다. 한계 전체는 44번의 "남은 한계".
 
 1. (해소, 재개 지점 45번) TOAST: 행이 한 페이지(약 8KB)를 넘지 못한다. json에서 먼저 부딪힌다. 방향: 큰 값의 압축과 별도 테이블 분할 저장. 디스크 형식이 바뀔 수 있어 설계 결정이 먼저 필요하다.
-2. jsonb GIN 인덱스: `@>`, `?` 조회가 지금은 전체 스캔이다. 배열의 `@>`, `&&`에도 쓸 수 있다.
+2. (해소, 재개 지점 46번) jsonb GIN 인덱스: `@>`, `?` 조회가 지금은 전체 스캔이다. 배열의 `@>`, `&&`에도 쓸 수 있다.
 3. 조인·정렬의 행에 필요한 컬럼만 두기: 지금은 안 쓰는 컬럼 자리까지 행당 약 300바이트라, 20만 행 해시 조인이 32MB를 넘어 디스크를 쓴다(약 1.1~1.3배).
 4. 서버 전체의 메모리 상한: 지금은 문장마다의 상한뿐이라 동시 문장 수만큼 곱해진다. 방향: 모든 문장의 합을 세고, 넘으면 일찍 디스크로 보내거나 53200.
 5. 예산에 들지 않는 메모리: 인덱스 스캔의 TID, VACUUM의 죽은 TID(나눠서 처리).
 6. json의 빠진 기능: jsonpath, json_to_record·populate_record, 첨자 대입, `IS JSON`, WITH ORDINALITY, 윈도 함수로 쓴 json 집계. 서브쿼리의 LATERAL.
 7. 4 vCPU 8 클라이언트 점 조회 격차(아래 "원인 미확인").
 
-문서에서 결정할 것: `docs/notes.md`의 큰 값 저장(45번) 항목을 DESIGN으로 옮길지. (메모리·json은 r48로 옮김)
+(메모리·json은 r48, 큰 값과 GIN은 r49로 옮김)
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

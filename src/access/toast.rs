@@ -462,7 +462,9 @@ impl Store {
                 Value::Bytea(piece.to_vec()),
             ];
             let t = form_tuple(&desc, &row, p.xid, txn.command_id())?;
-            let tid = self.heap.insert_for(&t, txn)?;
+            // Four chunks to a page, and the rest of them.
+            let more = (v.data.len() - seq * CHUNK).saturating_sub(4 * CHUNK) / CHUNK * QUARTER;
+            let tid = self.heap.insert_for_expecting(&t, more, txn)?;
             self.index.insert(&chunk_key(&p, Some(seq))?, tid)?;
             txn.count_insert(self.oid);
         }

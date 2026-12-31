@@ -320,6 +320,31 @@ impl BufferPool {
         Ok((blk, pin))
     }
 
+    /// Appends `count` new blocks to `rel` with one write and returns the
+    /// first of them, pinned. The others are in the pool too, so that using
+    /// them soon reads nothing. At most an eighth of the pool is taken; the
+    /// second value tells how many blocks were appended.
+    pub fn extend_by(
+        &self,
+        rel: RelFileId,
+        count: u32,
+    ) -> Result<(BlockNumber, u32, PinGuard<'_>)> {
+        if self.read_only() {
+            return Err(BufferError::ReadOnly);
+        }
+        let most = u32::try_from(self.frames.len() / 8).unwrap_or(u32::MAX);
+        let count = count.min(most).max(1);
+        let first = self
+            .disk
+            .extend_by(rel, count, self.control.fence_token())?;
+        for i in 1..count {
+            let blk = BlockNumber(first.0 + i);
+            drop(self.pin_or_load(BufferTag { rel, blk }, Fill::Zero)?);
+        }
+        let pin = self.pin_or_load(BufferTag { rel, blk: first }, Fill::Zero)?;
+        Ok((first, count, pin))
+    }
+
     /// Writes every dirty page of `rel` and syncs the file.
     ///
     /// Deferred pages are counted and stay dirty; the sync covers only what
@@ -1446,6 +1471,24 @@ mod tests {
         let disk_page = on_disk(&mem, 1);
         verify_checksum(&disk_page, BlockNumber(1)).unwrap();
         assert_eq!(item(&disk_page), b"new row");
+    }
+
+    #[test]
+    fn extend_by_appends_zeroed_blocks_and_caps_their_number() {
+        let (_dir, pool) = setup(32, 2);
+        let before = pool.nblocks(REL).unwrap();
+        let (first, count, pin) = pool.extend_by(REL, 3).unwrap();
+        assert_eq!((first.0, count), (before, 3));
+        assert!(pin.read().iter().all(|b| *b == 0));
+        drop(pin);
+        assert_eq!(pool.nblocks(REL).unwrap(), before + 3);
+        // At most an eighth of the pool, and never none.
+        let (first, count, pin) = pool.extend_by(REL, 1000).unwrap();
+        assert_eq!((first.0, count), (before + 3, 4));
+        drop(pin);
+        let (first, count, _pin) = pool.extend_by(REL, 0).unwrap();
+        assert_eq!((first.0, count), (before + 7, 1));
+        assert_eq!(pool.nblocks(REL).unwrap(), before + 8);
     }
 
     #[test]

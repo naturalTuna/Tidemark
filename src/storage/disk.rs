@@ -151,15 +151,22 @@ impl DiskManager {
 
     /// Appends an all-zero page and returns its block number.
     pub fn extend(&self, rel: RelFileId, fence: FenceToken) -> Result<BlockNumber> {
+        self.extend_by(rel, 1, fence)
+    }
+
+    /// Appends `count` all-zero pages (at least one) with one write and
+    /// returns the block number of the first.
+    pub fn extend_by(&self, rel: RelFileId, count: u32, fence: FenceToken) -> Result<BlockNumber> {
+        let count = count.max(1);
         let _guard = self.extend_lock.lock();
         let n = self.nblocks(rel)?;
-        if n == u32::MAX {
+        if n.checked_add(count).is_none() {
             return Err(StorageError::RelationTooLarge {
                 file: FileKey::Relation(rel),
             });
         }
         let blk = BlockNumber(n);
-        let zero = AlignedBuf::new(PAGE_SIZE)?;
+        let zero = AlignedBuf::new(PAGE_SIZE * count as usize)?;
         self.backend
             .write_at(FileKey::Relation(rel), blk.byte_offset(), &zero, fence)?;
         self.pending_sync.lock().insert(rel);

@@ -214,6 +214,14 @@ impl HeapFile {
 
     /// Inserts a formed tuple and sets its ctid to its own location.
     pub fn insert(&self, tuple: &[u8]) -> Result<Tid> {
+        self.insert_expecting(tuple, 0)
+    }
+
+    /// [`HeapFile::insert`] when `more` bytes of tuples are to follow: if
+    /// the file has to grow, it grows for them as well, with one write (each
+    /// costs about the same whatever its size). What the caller does not
+    /// use is free space like any other.
+    fn insert_expecting(&self, tuple: &[u8], more: usize) -> Result<Tid> {
         check_size(tuple)?;
         let target = self.target()?;
         if target != NO_TARGET {
@@ -249,8 +257,14 @@ impl HeapFile {
         }
         // Otherwise append a block. Concurrent inserters may each extend;
         // that only costs a little space.
-        let (blk, pin) = self.pool.extend(self.rel)?;
+        const MOST: usize = 64;
+        let pages = 1 + (more / crate::storage::slotted::MAX_ITEM_SIZE).min(MOST - 1);
+        let (blk, count, pin) = self.pool.extend_by(self.rel, pages as u32)?;
         let mut page = pin.write();
+        for i in 1..count {
+            let free = crate::storage::slotted::MAX_ITEM_SIZE;
+            self.pool.fsm().record(self.rel, blk.0 + i, free);
+        }
         let p = place(&mut page, blk, tuple)?.ok_or(too_large(tuple))?;
         self.log_insert(&mut page, &p);
         self.advance_target(blk);
@@ -260,7 +274,17 @@ impl HeapFile {
     /// [`HeapFile::insert`] of a tuple formed with `txn`'s xid and command
     /// id, noted for a rollback to a savepoint.
     pub fn insert_for(&self, tuple: &[u8], txn: &mut Transaction) -> Result<Tid> {
-        let tid = self.insert(tuple)?;
+        self.insert_for_expecting(tuple, 0, txn)
+    }
+
+    /// [`HeapFile::insert_for`] when `more` bytes of tuples are to follow.
+    pub fn insert_for_expecting(
+        &self,
+        tuple: &[u8],
+        more: usize,
+        txn: &mut Transaction,
+    ) -> Result<Tid> {
+        let tid = self.insert_expecting(tuple, more)?;
         txn.record_undo(self.undo_entry(tid, UndoKind::Inserted));
         Ok(tid)
     }

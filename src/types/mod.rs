@@ -5,6 +5,7 @@
 //! decoded byte-wise.
 
 pub mod array;
+pub mod json;
 pub mod numeric;
 pub mod varlena;
 pub mod zone;
@@ -12,6 +13,7 @@ pub mod zone;
 use std::fmt;
 
 pub use array::{Array, Elem};
+pub use json::Json;
 pub use numeric::{Numeric, NumericError};
 
 /// Errors from value validation and (de)serialization.
@@ -82,6 +84,10 @@ pub enum DataType {
     Numeric(Option<(i32, i32)>),
     Uuid,
     Bytea,
+    /// JSON, kept as the text it was given as.
+    Json,
+    /// JSON, kept as what the text says.
+    Jsonb,
     /// Of one dimension.
     Array(Elem),
 }
@@ -104,6 +110,8 @@ impl fmt::Display for DataType {
             DataType::Char(Some(n)) => write!(f, "character({n})"),
             DataType::Uuid => f.write_str("uuid"),
             DataType::Bytea => f.write_str("bytea"),
+            DataType::Json => f.write_str("json"),
+            DataType::Jsonb => f.write_str("jsonb"),
             DataType::Numeric(None) => f.write_str("numeric"),
             DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
             DataType::Array(e) if e.is_vector() => f.write_str(match e.ty() {
@@ -133,6 +141,9 @@ pub enum Value {
     Numeric(Numeric),
     Uuid([u8; 16]),
     Bytea(Vec<u8>),
+    /// Valid JSON.
+    Json(String),
+    Jsonb(Box<Json>),
     Array(Box<Array>),
 }
 
@@ -162,6 +173,8 @@ impl Value {
             Value::Numeric(_) => "numeric",
             Value::Uuid(_) => "uuid",
             Value::Bytea(_) => "bytea",
+            Value::Json(_) => "json",
+            Value::Jsonb(_) => "jsonb",
             Value::Array(_) => "array",
         }
     }
@@ -173,6 +186,8 @@ impl DataType {
         match self {
             DataType::Bool => 16,
             DataType::Bytea => 17,
+            DataType::Json => 114,
+            DataType::Jsonb => 3802,
             DataType::Uuid => 2950,
             DataType::Int8 => 20,
             DataType::Int2 => 21,
@@ -216,6 +231,8 @@ impl DataType {
         Some(match oid {
             16 => DataType::Bool,
             17 => DataType::Bytea,
+            114 => DataType::Json,
+            3802 => DataType::Jsonb,
             2950 => DataType::Uuid,
             20 => DataType::Int8,
             21 => DataType::Int2,
@@ -247,6 +264,8 @@ impl DataType {
             | DataType::Char(_)
             | DataType::Numeric(_)
             | DataType::Bytea
+            | DataType::Json
+            | DataType::Jsonb
             | DataType::Array(_) => None,
         }
     }
@@ -269,6 +288,14 @@ impl DataType {
                 Err(TypeError::ValueTooLarge { len: b.len() })
             }
             (DataType::Bytea, Value::Bytea(_)) => Ok(()),
+            (DataType::Json, Value::Json(s)) if s.len() > varlena::MAX_VARLENA_LEN => {
+                Err(TypeError::ValueTooLarge { len: s.len() })
+            }
+            (DataType::Json, Value::Json(_)) => Ok(()),
+            (DataType::Jsonb, Value::Jsonb(j)) => match j.encoded_len() {
+                len if len > varlena::MAX_VARLENA_LEN => Err(TypeError::ValueTooLarge { len }),
+                _ => Ok(()),
+            },
             (DataType::Text | DataType::Varchar(_), Value::Text(s))
             | (DataType::Char(_), Value::Bpchar(s)) => {
                 if s.contains('\0') {
@@ -315,6 +342,8 @@ impl DataType {
             (Some(n), _) => n,
             (None, Value::Text(s) | Value::Bpchar(s)) => varlena::encoded_len(s.len()),
             (None, Value::Bytea(b)) => varlena::encoded_len(b.len()),
+            (None, Value::Json(s)) => varlena::encoded_len(s.len()),
+            (None, Value::Jsonb(j)) => varlena::encoded_len(j.encoded_len()),
             (None, Value::Numeric(n)) => varlena::encoded_len(n.encoded_len()),
             (None, Value::Array(a)) => match self {
                 DataType::Array(e) => varlena::encoded_len(a.encoded_len(*e)),
@@ -341,7 +370,14 @@ impl DataType {
             }
             Value::Bool(b) => out.push(u8::from(*b)),
             Value::Float8(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
-            Value::Text(s) | Value::Bpchar(s) => varlena::encode(s.as_bytes(), out)?,
+            Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => {
+                varlena::encode(s.as_bytes(), out)?;
+            }
+            Value::Jsonb(j) => {
+                let mut payload = Vec::with_capacity(j.encoded_len());
+                j.encode(&mut payload);
+                varlena::encode(&payload, out)?;
+            }
             Value::Uuid(u) => out.extend_from_slice(u),
             Value::Bytea(b) => varlena::encode(b, out)?,
             Value::Numeric(n) => {
@@ -427,6 +463,8 @@ impl DataType {
                 | DataType::Char(_)
                 | DataType::Numeric(_)
                 | DataType::Bytea
+                | DataType::Json
+                | DataType::Jsonb
                 | DataType::Array(_) => {
                     return Err(TypeError::Corrupt("varlena type with fixed length"));
                 }
@@ -437,6 +475,7 @@ impl DataType {
         match self {
             DataType::Numeric(_) => return Ok((Value::Numeric(Numeric::decode(data)?), used)),
             DataType::Bytea => return Ok((Value::Bytea(data.to_vec()), used)),
+            DataType::Jsonb => return Ok((Value::Jsonb(Box::new(Json::decode(data)?)), used)),
             DataType::Array(e) => {
                 let a = Array::decode(*e, data)?;
                 return Ok((Value::Array(Box::new(a)), used));
@@ -446,6 +485,7 @@ impl DataType {
         let s = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
         let v = match self {
             DataType::Char(_) => Value::Bpchar(s.to_owned()),
+            DataType::Json => Value::Json(s.to_owned()),
             _ => Value::Text(s.to_owned()),
         };
         Ok((v, used))

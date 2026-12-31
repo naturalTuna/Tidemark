@@ -193,6 +193,36 @@ pub enum Func {
     ArrayLength,
     ArrayLower,
     ArrayUpper,
+    /// `json -> key` and `json -> element`; `->>`
+    JsonGet,
+    JsonGetText,
+    /// `json #> path`; `#>>`
+    JsonPath,
+    JsonPathText,
+    /// `jsonb @> jsonb`
+    JsonContains,
+    /// `jsonb ? key`, `?|` and `?&`
+    JsonExists,
+    JsonExistsAny,
+    JsonExistsAll,
+    /// `jsonb || jsonb`
+    JsonConcat,
+    /// `jsonb - key`, `- element` and `- keys`; `jsonb #- path`
+    JsonDelete,
+    JsonDeletePath,
+    ToJson,
+    JsonBuildObject,
+    JsonBuildArray,
+    /// A row of a table: the names of the columns, then their values.
+    JsonRow,
+    /// json_object(text[] [, text[]])
+    JsonObject,
+    JsonTypeof,
+    JsonArrayLength,
+    JsonbSet,
+    JsonbInsert,
+    JsonStripNulls,
+    JsonbPretty,
     QuoteIdent,
     /// pg_size_pretty()
     SizePretty,
@@ -207,6 +237,8 @@ pub struct Lookup {
     /// The function's name.
     pub name: &'static str,
     pub values: HashMap<i64, Value>,
+    /// What it gives for each name, if it is not one of an oid.
+    pub names: HashMap<String, Value>,
     pub missing: Missing,
 }
 
@@ -218,6 +250,8 @@ pub enum Missing {
     Number,
     /// `unknown (OID=n)`
     Unknown,
+    /// An error: the name is to be a relation's, or an oid.
+    NoRelation,
 }
 
 impl Lookup {
@@ -232,9 +266,23 @@ impl Lookup {
     fn get(&self, oid: i64) -> Value {
         match (self.values.get(&oid), self.missing) {
             (Some(v), _) => v.clone(),
-            (None, Missing::Null) => Value::Null,
+            (None, Missing::Null | Missing::NoRelation) => Value::Null,
             (None, Missing::Number) => Value::Text(oid.to_string()),
             (None, Missing::Unknown) => Value::Text(format!("unknown (OID={oid})")),
+        }
+    }
+
+    fn get_named(&self, name: &str) -> Result<Value> {
+        match (self.names.get(name), self.missing) {
+            (Some(v), _) => Ok(v.clone()),
+            (None, Missing::NoRelation) => match name.parse::<u32>() {
+                Ok(oid) => Ok(Value::Int8(i64::from(oid))),
+                Err(_) => Err(SqlError::new(
+                    super::error::code::UNDEFINED_TABLE,
+                    format!("relation \"{name}\" does not exist"),
+                )),
+            },
+            (None, _) => Ok(Value::Null),
         }
     }
 }
@@ -431,6 +479,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Bpchar(x), Value::Bpchar(y)) => unpadded(x).as_bytes().cmp(unpadded(y).as_bytes()),
         (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
+        (Value::Jsonb(x), Value::Jsonb(y)) => x.compare(y),
         (Value::Float8(x), Value::Float8(y)) => match (x.is_nan(), y.is_nan()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
@@ -686,6 +735,19 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
             cast(v, to, mode)?
         }
         (Value::Text(s), ty) => parse_value(ty, &s)?,
+        (v @ Value::Json(_), DataType::Json) | (v @ Value::Jsonb(_), DataType::Jsonb) => v,
+        (Value::Json(s), DataType::Jsonb) => parse_value(to, &s)?,
+        (v @ Value::Jsonb(_), DataType::Json) => Value::Json(format_value(&v).unwrap_or_default()),
+        // To a number or a boolean, which it must be.
+        (
+            Value::Jsonb(j),
+            DataType::Bool
+            | DataType::Int2
+            | DataType::Int4
+            | DataType::Int8
+            | DataType::Float8
+            | DataType::Numeric(_),
+        ) => super::json::to_scalar(*j, to, mode)?,
         (Value::Array(mut a), DataType::Array(e)) => {
             let ty = e.ty();
             for v in &mut a.items {
@@ -1070,6 +1132,7 @@ impl Expr {
             Expr::Lookup { arg, from } => match *arg.eval_ref(row)? {
                 Value::Null => Value::Null,
                 Value::Int8(oid) => from.get(oid),
+                Value::Text(ref name) => from.get_named(name)?,
                 _ => return Err(SqlError::internal("lookup of a value that is not an oid")),
             },
             Expr::Case { whens, otherwise } => {

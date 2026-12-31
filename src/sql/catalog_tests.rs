@@ -4,7 +4,7 @@
 
 use super::error::code;
 use super::func_tests::{answer, check};
-use super::tests::{db, ok, q};
+use super::tests::{db, fails, ok, q};
 
 #[test]
 fn answers_as_postgres() {
@@ -250,6 +250,7 @@ fn every_view_can_be_read() {
         empty,
         [
             "pg_description",
+            "pg_enum",
             "pg_inherits",
             "pg_policy",
             "pg_publication",
@@ -393,9 +394,13 @@ fn plans_and_limits() {
         plan.iter().any(|l| l.contains("Index Scan using t_pkey")),
         "{plan:?}"
     );
-    // Columns of other FROM items are not visible to a function (LATERAL).
+    // A function sees the columns of the FROM items before it (LATERAL).
     assert_eq!(
-        answer(&mut s, "SELECT 1 FROM t, generate_series(1, t.id)"),
+        answer(&mut s, "SELECT count(*) FROM t, generate_series(1, t.id)"),
+        "125250"
+    );
+    assert_eq!(
+        answer(&mut s, "SELECT 1 FROM generate_series(1, t.id), t"),
         "!42P01: missing FROM-clause entry for table \"t\""
     );
 }
@@ -629,4 +634,36 @@ fn oids_of_the_catalogs_are_sent_as_such() {
         .unwrap();
     let types: Vec<u32> = r[0].columns.iter().map(|c| c.ty.oid()).collect();
     assert_eq!(types, [1028, 1009]);
+}
+
+/// SQLAlchemy finds the sequence of each identity column so.
+#[test]
+fn names_that_differ_by_row_are_looked_up() {
+    let db = db();
+    let mut s = db.session();
+    ok(
+        &mut s,
+        "CREATE TABLE \"Q t\" (\"Id\" serial, b int GENERATED ALWAYS AS IDENTITY, c int);
+         CREATE TABLE n (t text)",
+    );
+    let sql = "SELECT a.attname, pg_get_serial_sequence(a.attrelid::regclass::text, a.attname)
+               FROM pg_attribute a WHERE a.attrelid = '\"Q t\"'::regclass ORDER BY a.attnum";
+    assert_eq!(
+        answer(&mut s, sql),
+        "Id|public.\"Q t_Id_seq\"\nb|public.\"Q t_b_seq\"\nc|NULL"
+    );
+    ok(
+        &mut s,
+        "INSERT INTO n VALUES ('n'), ('public.n'), ('\"Q t\"'), ('pg_catalog.pg_class'), ('0'), (NULL)",
+    );
+    assert_eq!(
+        answer(&mut s, "SELECT t::regclass FROM n"),
+        "n\nn\n\"Q t\"\npg_class\n-\nNULL"
+    );
+    ok(&mut s, "INSERT INTO n VALUES ('nosuch')");
+    let e = fails(&mut s, "SELECT t::regclass FROM n");
+    assert_eq!(e.code, "42P01", "{e}");
+    assert_eq!(answer(&mut s, "SHOW jit"), "off");
+    ok(&mut s, "SET jit = on");
+    assert_eq!(fails(&mut s, "SET jit = maybe").code, "22023");
 }

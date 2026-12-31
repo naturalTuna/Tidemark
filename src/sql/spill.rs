@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use super::error::{Result, SqlError, code};
 use super::exec::Row;
 use super::keys;
-use crate::types::{Array, Numeric, TypeError, Value};
+use crate::types::{Array, Json, Numeric, TypeError, Value};
 
 /// The unit of the temporary file.
 const BLOCK: usize = 32 << 10;
@@ -269,7 +269,8 @@ const ALLOCATION: usize = 16;
 
 fn heap_size(v: &Value) -> usize {
     match v {
-        Value::Text(s) | Value::Bpchar(s) => s.capacity() + ALLOCATION,
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => s.capacity() + ALLOCATION,
+        Value::Jsonb(j) => size_of::<Json>() + ALLOCATION + j.heap_size(),
         Value::Bytea(b) => b.capacity() + ALLOCATION,
         Value::Numeric(n) => n.encoded_len() + ALLOCATION,
         Value::Array(a) => {
@@ -860,6 +861,12 @@ fn encode(v: &Value, out: &mut Vec<u8>) {
         Value::Text(s) => bytes(10, s.as_bytes(), out),
         Value::Bpchar(s) => bytes(11, s.as_bytes(), out),
         Value::Bytea(b) => bytes(12, b, out),
+        Value::Json(s) => bytes(15, s.as_bytes(), out),
+        Value::Jsonb(j) => {
+            out.push(16);
+            out.extend_from_slice(&(j.encoded_len() as u32).to_le_bytes());
+            j.encode(out);
+        }
         Value::Numeric(n) => {
             out.push(13);
             out.extend_from_slice(&(n.encoded_len() as u32).to_le_bytes());
@@ -914,6 +921,11 @@ fn decode(buf: &mut &[u8]) -> Result<Value> {
             let len = u32::from_le_bytes(take_array(buf)?);
             let n = Numeric::decode(take(buf, len as usize)?).map_err(TypeError::from)?;
             Value::Numeric(n)
+        }
+        15 => Value::Json(text(buf)?),
+        16 => {
+            let len = u32::from_le_bytes(take_array(buf)?);
+            Value::Jsonb(Box::new(Json::decode(take(buf, len as usize)?)?))
         }
         14 => {
             let vector = take_array::<1>(buf)? != [0];
@@ -1124,6 +1136,8 @@ mod tests {
             any::<i64>().prop_map(Value::Timestamp),
             any::<i64>().prop_map(Value::TimestampTz),
             any::<[u8; 16]>().prop_map(Value::Uuid),
+            "[a-c]{0,3}".prop_map(Value::Json),
+            crate::types::json::tests::any_json().prop_map(|j| Value::Jsonb(Box::new(j))),
             ".{0,40}".prop_map(Value::Text),
             ".{0,9}".prop_map(Value::Bpchar),
             prop::collection::vec(any::<u8>(), 0..50).prop_map(Value::Bytea),

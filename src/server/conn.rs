@@ -291,6 +291,9 @@ impl Conn {
             (b'C', e.code.to_owned()),
             (b'M', e.message.clone()),
         ];
+        if let Some(d) = &e.detail {
+            fields.push((b'D', d.clone()));
+        }
         if let Some(c) = &e.context {
             fields.push((b'W', c.clone()));
         }
@@ -908,12 +911,12 @@ impl Conn {
         {
             self.send(B::RowDescription(row_description(&r.columns, f)))?;
         }
-        let types: Vec<DataType> = r.columns.iter().map(|c| c.ty).collect();
+        let types = &r.columns;
         for row in &r.rows {
-            self.send(B::DataRow(data_row(row, &types, formats)?))?;
+            self.send(B::DataRow(data_row(row, types, formats)?))?;
         }
         if let Some(s) = &r.spilled {
-            s.for_each(|row| self.send(B::DataRow(data_row(row, &types, formats)?)))?;
+            s.for_each(|row| self.send(B::DataRow(data_row(row, types, formats)?)))?;
         }
         if let Some(c) = &r.copy_out {
             self.copy_out(c)?;
@@ -1169,7 +1172,7 @@ impl Conn {
             return Err(SqlError::internal("portal without results"));
         };
         let n = limit.unwrap_or(pending.rows.len()).min(pending.rows.len());
-        let types: Vec<DataType> = pending.columns.iter().map(|c| c.ty).collect();
+        let types = pending.columns.clone();
         let tag = if pending.tag.starts_with("SELECT") {
             format!("SELECT {n}")
         } else {
@@ -1436,7 +1439,7 @@ fn row_description(cols: &[OutCol], formats: &[i16]) -> RowDescription {
                     c.name.clone(),
                     0,
                     0,
-                    c.ty.oid(),
+                    c.oid(),
                     size,
                     c.ty.wire_typmod(),
                     format_of(formats, i),
@@ -1446,15 +1449,21 @@ fn row_description(cols: &[OutCol], formats: &[i16]) -> RowDescription {
     )
 }
 
-fn data_row(row: &[Value], types: &[DataType], formats: &[i16]) -> Result<DataRow> {
+fn data_row(row: &[Value], columns: &[OutCol], formats: &[i16]) -> Result<DataRow> {
     let mut data = BytesMut::with_capacity(row.len() * 16);
     for (i, v) in row.iter().enumerate() {
         // The length goes in front, once the value is there.
         let start = data.len();
         data.put_i32(-1);
         let null = if format_of(formats, i) == 1 {
-            let ty = types.get(i).copied().unwrap_or(DataType::Text);
-            let bytes = binary(ty, v);
+            let column = columns.get(i);
+            let bytes = match v {
+                // How PostgreSQL sends a "char" of nothing.
+                Value::Text(s) if s.is_empty() && column.is_some_and(|c| c.one_char) => {
+                    Some(vec![0])
+                }
+                v => binary(column.map_or(DataType::Text, |c| c.ty), v),
+            };
             data.extend_from_slice(bytes.as_deref().unwrap_or_default());
             bytes.is_none()
         } else {
@@ -1475,7 +1484,9 @@ fn data_row(row: &[Value], types: &[DataType], formats: &[i16]) -> Result<DataRo
 /// most common types without a string in between.
 fn put_text(v: &Value, out: &mut BytesMut) {
     match v {
-        Value::Text(s) | Value::Bpchar(s) => out.extend_from_slice(s.as_bytes()),
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => {
+            out.extend_from_slice(s.as_bytes());
+        }
         Value::Int2(x) => put_int(i64::from(*x), out),
         Value::Int4(x) => put_int(i64::from(*x), out),
         Value::Int8(x) => put_int(*x, out),
@@ -1510,7 +1521,13 @@ fn binary(ty: DataType, v: &Value) -> Option<Vec<u8>> {
         Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => x.to_be_bytes().to_vec(),
         Value::Bool(b) => vec![u8::from(*b)],
         Value::Float8(f) => f.to_be_bytes().to_vec(),
-        Value::Text(s) | Value::Bpchar(s) => s.as_bytes().to_vec(),
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => s.as_bytes().to_vec(),
+        // The version of the format, then the text.
+        Value::Jsonb(_) => {
+            let mut out = vec![1];
+            out.extend(format_value(v).unwrap_or_default().into_bytes());
+            out
+        }
         Value::Numeric(n) => n.to_binary(),
         Value::Uuid(u) => u.to_vec(),
         Value::Bytea(b) => b.clone(),
@@ -1576,6 +1593,9 @@ mod tests {
             (DataType::Bytea, "\\x00ff10", Some(vec![0, 0xFF, 0x10])),
             (DataType::Bytea, "\\x", Some(vec![])),
             (DataType::Numeric(None), "-1234.5678", None),
+            (DataType::Json, "[1 ]", Some(b"[1 ]".to_vec())),
+            (DataType::Jsonb, "[1, 2]", Some(b"\x01[1, 2]".to_vec())),
+            (array(DataType::Jsonb), "{\"[1, 2]\",NULL}", None),
             (
                 array(DataType::Int4),
                 "[0:1]={1,NULL}",

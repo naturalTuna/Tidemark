@@ -10,7 +10,8 @@
 use super::{DataType, Result, TypeError, Value};
 
 /// The array types: their OIDs, and those of the elements.
-const OIDS: [(u32, u32); 14] = [
+const OIDS: [(u32, u32); 16] = [
+    (199, 114),
     (1000, 16),
     (1001, 17),
     (1005, 21),
@@ -25,6 +26,7 @@ const OIDS: [(u32, u32); 14] = [
     (1185, 1184),
     (1231, 1700),
     (2951, 2950),
+    (3807, 3802),
 ];
 
 /// The catalogs' vectors: arrays that start at 0, written `1 2`.

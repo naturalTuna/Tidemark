@@ -1826,3 +1826,96 @@ fn a_portal_can_be_moved_and_closed_as_a_cursor() {
     assert_eq!(ask("CLOSE p"), ["C CLOSE CURSOR", "Z T"]);
     assert_eq!(ask("CLOSE p").last().map(String::as_str), Some("Z E"));
 }
+
+/// Rows that did not fit in the statement's memory reach the client on
+/// every path, and nothing is left of them on disk.
+#[test]
+fn results_larger_than_work_mem_are_sent_whole() {
+    let srv = start(|c| c.work_mem = 64 << 10);
+    let mut c = Client::connect(srv.addr);
+    let sql = "SELECT i, repeat('x', 100) FROM generate_series(1, 3000) i ORDER BY i DESC";
+    let ids = |shown: &[String]| -> Vec<u32> {
+        let rows = shown.iter().filter_map(|m| m.strip_prefix("D "));
+        rows.map(|r| r.split('|').next().unwrap().parse().unwrap())
+            .collect()
+    };
+    let all: Vec<u32> = (1..=3000).rev().collect();
+    let r = show(&c.query(sql));
+    assert_eq!(ids(&r), all);
+    assert_eq!(r[r.len() - 2..], ["C SELECT 3000", "Z I"]);
+
+    // In parts, as with a fetch size.
+    c.query("BEGIN");
+    c.send(F::Parse(Parse::new(None, sql.into(), vec![])));
+    c.send(F::Bind(Bind::new(None, None, vec![], vec![], vec![])));
+    for n in [700, 1300, 0] {
+        c.send(F::Execute(Execute::new(None, n)));
+    }
+    c.send(F::Sync(SyncMsg::new()));
+    let r = show(&c.until_ready());
+    assert_eq!(ids(&r), all);
+    assert_eq!(r.iter().filter(|m| *m == "s").count(), 2);
+    c.query("COMMIT");
+
+    let copied = c.query(&format!("COPY ({sql}) TO STDOUT"));
+    let lines = copied.iter().filter(|m| matches!(m, B::CopyData(_)));
+    assert_eq!(lines.count(), 3000);
+}
+
+#[test]
+fn json_is_sent_and_taken_in_binary() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    c.query("CREATE TABLE t (a json, b jsonb)");
+    let doc = |b: &'static [u8]| Some(Bytes::from_static(b));
+    let r = extended(
+        &mut c,
+        "INSERT INTO t VALUES ($1, $2) RETURNING a, b, b @> '{\"b\": 2}'",
+        vec![114, 3802],
+        vec![doc(b"{\"b\":1}"), doc(b"\x01{\"b\":2, \"a\":1}")],
+    );
+    assert_eq!(r[2], "D {\"b\":1}|{\"a\": 1, \"b\": 2}|t");
+    let r = extended(&mut c, "SELECT $1::jsonb", vec![3802], vec![doc(b"\x02{}")]);
+    assert!(r[1].starts_with("E 22P03"), "{r:?}");
+    // The client learns why a text is not JSON.
+    let e = c.query("SELECT '[1,'::json");
+    let B::ErrorResponse(e) = &e[0] else {
+        panic!("{e:?}")
+    };
+    assert_eq!(field(&e.fields, b'C'), "22P02");
+    assert_eq!(
+        field(&e.fields, b'D'),
+        "The input string ended unexpectedly."
+    );
+}
+
+/// asyncpg compares columns of the type "char" with bytes, and SQLAlchemy
+/// takes only a zero byte for none.
+#[test]
+fn one_letter_columns_of_the_catalogs_have_their_type() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    c.query("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY, b int)");
+    let sql = "SELECT a.attidentity AS i, a.attname, a.attidentity || '' FROM pg_class c
+               JOIN pg_attribute a ON a.attrelid = c.oid WHERE c.relname = 't' ORDER BY a.attnum";
+    c.send(F::Parse(Parse::new(None, sql.into(), vec![])));
+    c.send(F::Bind(Bind::new(None, None, vec![], vec![], vec![1])));
+    c.send(F::Describe(Describe::new(b'P', None)));
+    c.send(F::Execute(Execute::new(None, 0)));
+    c.send(F::Sync(SyncMsg::new()));
+    let r = show(&c.until_ready());
+    assert_eq!(
+        r[2..5],
+        [
+            "T i:18:1,attname:25:1,?column?:25:1",
+            "D a|id|a",
+            "D 0x00|b|"
+        ]
+    );
+    // A cast says the type of a parameter that nothing reads.
+    let sql = "SELECT pg_get_viewdef(1::oid, $1::bool), $2::regclass";
+    c.send(F::Parse(Parse::new(None, sql.into(), vec![])));
+    c.send(F::Describe(Describe::new(b'S', None)));
+    c.send(F::Sync(SyncMsg::new()));
+    assert_eq!(show(&c.until_ready())[1], "t [16, 25]");
+}

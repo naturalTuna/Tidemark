@@ -39,13 +39,14 @@ const AGG_MARK: usize = 1 << 40;
 
 mod calls;
 mod catalog;
+mod json;
 mod sequence;
 mod sets;
 mod window;
 
 use catalog::{
-    CastTo, array_operator, concat_arrays, empty_array, function_name, in_list, plain_ty,
-    relation_name, selects_no_rows,
+    CastTo, TableCall, array_operator, concat_arrays, empty_array, function_name, in_list,
+    plain_ty, relation_name, selects_no_rows,
 };
 pub use sequence::function_names;
 use window::WIN_MARK;
@@ -530,6 +531,11 @@ struct ScopeCol {
     /// Replaced by a column merged by USING: found only by its qualified
     /// name, and left out of `*`.
     merged: bool,
+    /// The only column of a function in FROM, for which the item's label
+    /// stands too.
+    scalar: bool,
+    /// See [`OutCol::one_char`].
+    one_char: bool,
 }
 
 /// The columns `(name, type)` of a FROM item labeled `label`, in row order.
@@ -543,6 +549,8 @@ fn scope_of(label: &str, cols: impl Iterator<Item = (String, DataType)>) -> Scop
                 ty,
                 expr: Expr::Column(i),
                 merged: false,
+                scalar: false,
+                one_char: false,
             })
             .collect(),
     }
@@ -688,6 +696,8 @@ pub fn data_type(t: &ast::DataType) -> Result<DataType> {
         T::Float(ast::ExactNumberInfo::Precision(p)) if (25..=53).contains(p) => DataType::Float8,
         T::Uuid => DataType::Uuid,
         T::Bytea => DataType::Bytea,
+        T::JSON => DataType::Json,
+        T::JSONB => DataType::Jsonb,
         T::Date => DataType::Date,
         T::Timestamp(None, ast::TimezoneInfo::WithTimeZone | ast::TimezoneInfo::Tz) => {
             DataType::TimestampTz
@@ -1815,6 +1825,7 @@ fn constant_query(columns: &[(&str, DataType)], rows: Vec<Vec<Value>>) -> Bound 
             .map(|&(name, ty)| OutCol {
                 name: name.to_owned(),
                 ty,
+                one_char: false,
             })
             .collect(),
     }
@@ -1862,7 +1873,10 @@ fn view_factor(
         v.columns.iter().map(|(n, _)| (*n).to_owned()).collect(),
         alias,
     )?;
-    let scope = scope_of(&label, names.into_iter().zip(v.columns.iter().map(|c| c.1)));
+    let mut scope = scope_of(&label, names.into_iter().zip(v.columns.iter().map(|c| c.1)));
+    for (c, (name, _)) in scope.cols.iter_mut().zip(&v.columns) {
+        c.one_char = super::pgcatalog::ONE_CHAR.contains(name);
+    }
     let width = v.columns.len();
     let rows = v
         .rows
@@ -2035,13 +2049,17 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
                 }
                 (f, t) => (is_string(f) && is_string(t)) || wider(f, t) == Some(t),
             };
-            let assignment = implicit || wider(from, to).is_some() || is_string(to);
+            let assignment = implicit
+                || wider(from, to).is_some()
+                || is_string(to)
+                || (json::is_json(&b.ty) && json::is_json(&Ty::Known(to)));
             let explicit = assignment
                 || is_string(from)
                 || matches!(
                     (from, to),
                     (DataType::Bool, DataType::Int4) | (DataType::Int4, DataType::Bool)
-                );
+                )
+                || (from == DataType::Jsonb && json::casts_to(to));
             let ok = match mode {
                 Coercion::Implicit => implicit,
                 Coercion::Assignment => assignment,
@@ -2133,6 +2151,8 @@ enum Clause {
     On,
     GroupBy,
     Values,
+    /// Arguments of a function in FROM.
+    FromFunction,
     Update,
     Limit,
     /// An offset in a window frame.
@@ -2159,6 +2179,7 @@ impl Clause {
             Clause::On => "JOIN conditions",
             Clause::GroupBy => "GROUP BY",
             Clause::Values => "VALUES",
+            Clause::FromFunction => "functions in FROM",
             Clause::Update => "UPDATE",
             Clause::Limit => "LIMIT",
             Clause::Frame => "window ROWS",
@@ -2210,6 +2231,8 @@ pub struct Binder<'a> {
     /// Parameters of unspecified type whose use the bound statement does
     /// not show (arrays, LIMIT), with the OID of the type.
     param_oids: Vec<(usize, u32)>,
+    /// The types parameters of unspecified type are cast to.
+    param_casts: Vec<(usize, u32)>,
     /// Whether the bound statement may be reused with other parameter
     /// values while the catalogs do not change: false once binding folded
     /// something that depends on the transaction or on the values.
@@ -2483,6 +2506,7 @@ impl<'a> Binder<'a> {
             env: None,
             params: None,
             param_oids: Vec::new(),
+            param_casts: Vec::new(),
             reusable: true,
             ctes: Vec::new(),
             outer: Vec::new(),
@@ -2517,6 +2541,12 @@ impl<'a> Binder<'a> {
     /// of the type they are used as.
     pub fn param_oids(&mut self) -> Vec<(usize, u32)> {
         std::mem::take(&mut self.param_oids)
+    }
+
+    /// The types parameters of unspecified type are cast to, for those of
+    /// which the plan does not say more.
+    pub fn param_casts(&mut self) -> Vec<(usize, u32)> {
+        std::mem::take(&mut self.param_casts)
     }
 
     /// Gives queries the session's view of the database.
@@ -2577,6 +2607,7 @@ impl<'a> Binder<'a> {
                     columns: vec![OutCol {
                         name: "QUERY PLAN".to_owned(),
                         ty: DataType::Text,
+                        one_char: false,
                     }],
                 })
             }
@@ -2775,6 +2806,26 @@ impl<'a> Binder<'a> {
     fn bind_from(&mut self, from: &[ast::TableWithJoins]) -> Result<(Plan, Scope)> {
         let mut acc: Option<(Plan, Scope)> = None;
         for twj in from {
+            if let Some((left, scope)) = &acc
+                && let Some(call) = self.bind_table_function(&twj.relation, scope)?
+                && call.is_lateral()
+            {
+                let inner = |j: &ast::Join| {
+                    use ast::JoinOperator as J;
+                    matches!(
+                        j.join_operator,
+                        J::Join(_) | J::Inner(_) | J::CrossJoin(_) | J::Left(_) | J::LeftOuter(_)
+                    )
+                };
+                if !twj.joins.iter().all(inner) {
+                    return Err(SqlError::unsupported(
+                        "a RIGHT or FULL JOIN after a function of other FROM items",
+                    ));
+                }
+                let joined = call.over(left.clone(), scope.clone(), false)?;
+                acc = Some(self.bind_more_joins(joined, &twj.joins)?);
+                continue;
+            }
             let (plan, scope) = self.bind_joins(twj)?;
             acc = Some(match acc {
                 None => (plan, scope),
@@ -2803,9 +2854,23 @@ impl<'a> Binder<'a> {
 
     /// One FROM item with the joins that follow it.
     fn bind_joins(&mut self, twj: &ast::TableWithJoins) -> Result<(Plan, Scope)> {
+        let first = self.bind_factor(&twj.relation)?;
+        self.bind_more_joins(first, &twj.joins)
+    }
+
+    /// Joins `joins` to what precedes them.
+    fn bind_more_joins(
+        &mut self,
+        (mut plan, mut scope): (Plan, Scope),
+        joins: &[ast::Join],
+    ) -> Result<(Plan, Scope)> {
         use ast::JoinOperator as J;
-        let (mut plan, mut scope) = self.bind_factor(&twj.relation)?;
-        for j in &twj.joins {
+        for j in joins {
+            let call = self.bind_table_function(&j.relation, &scope)?;
+            if let Some(call) = call.filter(TableCall::is_lateral) {
+                (plan, scope) = self.join_lateral(plan, scope, call, &j.join_operator)?;
+                continue;
+            }
             let (rplan, rscope) = self.bind_factor(&j.relation)?;
             let (kind, constraint) = match &j.join_operator {
                 J::Join(c) | J::Inner(c) => (JoinKind::Inner, c),
@@ -2958,8 +3023,8 @@ impl<'a> Binder<'a> {
                 table_with_joins,
                 alias: None,
             } => self.bind_joins(table_with_joins),
-            other => match self.bind_table_function(other)? {
-                Some(f) => Ok(f),
+            other => match self.bind_table_function(other, &Scope::default())? {
+                Some(f) => Ok(f.alone()),
                 None => Err(SqlError::unsupported(format!("FROM item {other}"))),
             },
         }
@@ -3169,12 +3234,18 @@ impl<'a> Binder<'a> {
                 for (i, (l, r)) in lc.iter().zip(&rc).enumerate() {
                     types.push(known(&common_type(&[&ty(l, lu[i]), &ty(r, ru[i])], what)?)?);
                 }
+                if what != "UNION" || !all {
+                    for t in &types {
+                        json::comparable(*t, "an equality")?;
+                    }
+                }
                 let columns = lc
                     .iter()
                     .zip(&types)
                     .map(|(c, t)| OutCol {
                         name: c.name.clone(),
                         ty: *t,
+                        one_char: false,
                     })
                     .collect();
                 let left = cast_columns(lp, &lc, &lu, &types)?;
@@ -3226,6 +3297,7 @@ impl<'a> Binder<'a> {
                 }
                 _ => return Err(set_order_error()),
             };
+            json::comparable(columns[col].ty, "an ordering")?;
             keys.push(SortKey {
                 expr: Expr::Column(col),
                 desc,
@@ -3384,6 +3456,7 @@ impl<'a> Binder<'a> {
             columns.push(OutCol {
                 name: format!("column{}", c + 1),
                 ty,
+                one_char: false,
             });
         }
         Ok((Plan::Values { rows: out, width }, columns))
@@ -3693,6 +3766,11 @@ impl<'a> Binder<'a> {
         for i in &mut items {
             i.expr = self.as_column(i.expr.clone())?;
         }
+        if distinct {
+            for i in &items {
+                json::comparable(known(&i.expr.ty)?, "an equality")?;
+            }
+        }
         if distinct && items.iter().any(|it| it.signal) {
             return Err(SqlError::unsupported(
                 "SELECT DISTINCT with a function that signals sessions",
@@ -3713,12 +3791,14 @@ impl<'a> Binder<'a> {
                         SqlError::internal("GROUP BY reference to a wildcard column")
                     });
                     match ast {
-                        Ok(a) => self.bind_expr(&a, &scope, Clause::GroupBy)?.expr,
-                        Err(_) => items[i].expr.expr.clone(),
+                        Ok(a) => self.bind_expr(&a, &scope, Clause::GroupBy)?,
+                        Err(_) => items[i].expr.clone(),
                     }
                 }
-                None => self.bind_expr(g, &scope, Clause::GroupBy)?.expr,
+                None => self.bind_expr(g, &scope, Clause::GroupBy)?,
             };
+            json::comparable(known(&e.ty)?, "an equality")?;
+            let e = e.expr;
             if !groups.contains(&e) {
                 groups.push(e);
             }
@@ -3739,10 +3819,13 @@ impl<'a> Binder<'a> {
             let (desc, nulls_first) = sort_options(o)?;
             let key = match self.order_ref(&o.expr, &items)? {
                 Some(i) if items[i].signal => return Err(signal_place()),
-                Some(i) => Key::Out(i),
+                Some(i) => {
+                    json::comparable(known(&items[i].expr.ty)?, "an ordering")?;
+                    Key::Out(i)
+                }
                 None => {
                     let b = self.bind_expr(&o.expr, &scope, Clause::Select)?;
-                    known(&b.ty)?;
+                    json::comparable(known(&b.ty)?, "an ordering")?;
                     Key::Expr(b.expr)
                 }
             };
@@ -3790,10 +3873,12 @@ impl<'a> Binder<'a> {
             if aggregated {
                 e = self.finish_agg(&e, &groups, &scope)?;
             }
+            let one_char = (scope.cols.iter()).any(|c| c.one_char && c.expr == e) && !aggregated;
             exprs.push(e);
             columns.push(OutCol {
                 name: it.name.clone(),
                 ty: if it.signal { DataType::Bool } else { ty },
+                one_char,
             });
         }
         let visible = exprs.len();
@@ -4398,7 +4483,11 @@ impl<'a> Binder<'a> {
                 t => known(t)?,
             };
             r.exprs.push(coerce(it.expr, ty, Coercion::Implicit)?);
-            r.columns.push(OutCol { name: it.name, ty });
+            r.columns.push(OutCol {
+                name: it.name,
+                ty,
+                one_char: false,
+            });
         }
         Ok(Some(r))
     }
@@ -5296,6 +5385,10 @@ impl<'a> Binder<'a> {
                 | "max"
                 | "string_agg"
                 | "array_agg"
+                | "json_agg"
+                | "jsonb_agg"
+                | "json_object_agg"
+                | "jsonb_object_agg"
                 | "bool_and"
                 | "bool_or"
                 | "every"
@@ -5395,7 +5488,7 @@ impl<'a> Binder<'a> {
         }
         let args = arg_asts
             .iter()
-            .map(|a| self.bind_expr(a, scope, clause))
+            .map(|a| self.bind_argument(&name, a, scope, clause))
             .collect::<Result<Vec<_>>>()?;
         let no_func = |args: &[BExpr]| {
             let tys: Vec<String> = args.iter().map(|a| a.ty.name()).collect();
@@ -5622,6 +5715,7 @@ impl<'a> Binder<'a> {
                 let (desc, nulls_first) = sort_options(o)?;
                 let b = self.bind_expr(&o.expr, scope, Clause::Select)?;
                 let ty = known(&b.ty)?;
+                json::comparable(ty, "an ordering")?;
                 Ok(SortKey {
                     expr: coerce(b, ty, Coercion::Implicit)?,
                     desc,
@@ -5704,7 +5798,21 @@ impl<'a> Binder<'a> {
             }
         } else {
             let (a, separator) = match args {
-                [a] if name != "string_agg" => (a, None),
+                [a] if name != "string_agg" && !name.ends_with("_object_agg") => (a, None),
+                // The key goes where string_agg has its separator.
+                [k, a] if name.ends_with("_object_agg") => {
+                    self.in_agg = nested;
+                    let k = self.bind_expr(k, scope, Clause::Select);
+                    self.in_agg = false;
+                    let k = k?;
+                    if json::is_json(&k.ty) || matches!(k.ty, Ty::Known(DataType::Array(_))) {
+                        return Err(err(
+                            code::INVALID_PARAMETER_VALUE,
+                            "key value must be scalar, not array, composite, or json",
+                        ));
+                    }
+                    (a, Some(coerce(k, DataType::Text, Coercion::Explicit)?))
+                }
                 [a, s] if name == "string_agg" => {
                     self.in_agg = nested;
                     let s = self.bind_expr(s, scope, Clause::Select);
@@ -5729,7 +5837,7 @@ impl<'a> Binder<'a> {
                 }
             };
             self.in_agg = nested;
-            let b = self.bind_expr(a, scope, Clause::Select);
+            let b = self.bind_argument(name, a, scope, Clause::Select);
             self.in_agg = false;
             let b = b?;
             let arg_ty = match &b.ty {
@@ -5760,7 +5868,9 @@ impl<'a> Binder<'a> {
                     _ => return Err(no_func()),
                 },
                 "min" | "max" => {
-                    if matches!(arg_ty, DataType::Bool | DataType::Uuid) {
+                    if matches!(arg_ty, DataType::Bool | DataType::Uuid)
+                        || json::is_json(&Ty::Known(arg_ty))
+                    {
                         return Err(no_func());
                     }
                     let f = if name == "min" {
@@ -5780,6 +5890,10 @@ impl<'a> Binder<'a> {
                 }
                 "bool_or" if arg_ty == DataType::Bool => (AggFunc::BoolOr, DataType::Bool),
                 "string_agg" if is_text(arg_ty) => (AggFunc::StringAgg, DataType::Text),
+                "json_agg" => (AggFunc::JsonAgg, DataType::Json),
+                "jsonb_agg" => (AggFunc::JsonAgg, DataType::Jsonb),
+                "json_object_agg" => (AggFunc::JsonObjectAgg, DataType::Json),
+                "jsonb_object_agg" => (AggFunc::JsonObjectAgg, DataType::Jsonb),
                 "array_agg" => match Elem::new(plain(arg_ty)) {
                     Some(e) => (AggFunc::ArrayAgg, DataType::Array(e.without_typmod())),
                     None => {
@@ -5788,6 +5902,9 @@ impl<'a> Binder<'a> {
                 },
                 _ => return Err(no_func()),
             };
+            if distinct {
+                json::comparable(arg_ty, "an equality")?;
+            }
             let arg = coerce(b, arg_ty, Coercion::Implicit)?;
             AggCall {
                 func,
@@ -5815,7 +5932,7 @@ impl<'a> Binder<'a> {
             ));
         }
         // The order of the rows shows in no other aggregate's result.
-        if call.func == AggFunc::ArrayAgg
+        if matches!(call.func, AggFunc::ArrayAgg | AggFunc::JsonAgg)
             && distinct
             && order.is_empty()
             && let Some(arg) = &call.arg
@@ -5828,7 +5945,7 @@ impl<'a> Binder<'a> {
             });
         }
         let ty = Ty::Known(call.ty);
-        if matches!(call.func, AggFunc::StringAgg | AggFunc::ArrayAgg) {
+        if call.func.collects() {
             call.order = order;
         }
         self.no_sets_since(sets, "aggregate arguments")?;
@@ -5912,7 +6029,8 @@ fn find_column(
             code::UNDEFINED_COLUMN,
             format!("column \"{full}\" does not exist"),
         )),
-        [] => Ok(None),
+        // The row of a function whose result is one value is that value.
+        [] => Ok((scope.cols.iter()).position(|c| c.scalar && c.table == name)),
         _ => Err(err(
             code::AMBIGUOUS_COLUMN,
             format!("column reference \"{full}\" is ambiguous"),
@@ -6026,6 +6144,8 @@ fn join_using(
             ty,
             expr,
             merged: false,
+            scalar: false,
+            one_char: false,
         });
         joined.cols[li].merged = true;
         joined.cols[ri].merged = true;
@@ -6188,6 +6308,8 @@ fn data_type_name(t: &ast::DataType) -> Option<&'static str> {
         DataType::Numeric(_) => "numeric",
         DataType::Uuid => "uuid",
         DataType::Bytea => "bytea",
+        DataType::Json => "json",
+        DataType::Jsonb => "jsonb",
     })
 }
 
@@ -6339,7 +6461,10 @@ fn operand_type(a: DataType, b: DataType) -> Option<DataType> {
 fn comparison_type(t: Ty) -> Result<DataType> {
     match t {
         Ty::Known(k) if is_text(k) => Ok(DataType::Text),
-        Ty::Known(k) => Ok(plain(k)),
+        Ty::Known(k) => {
+            json::comparable(k, "an equality")?;
+            Ok(plain(k))
+        }
         Ty::Unknown => Ok(DataType::Text),
         Ty::Reg(_) => Ok(DataType::Int8),
     }
@@ -6497,6 +6622,23 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         B::PGRegexIMatch => return regex_match(l, r, false, true),
         B::PGRegexNotMatch => return regex_match(l, r, true, false),
         B::PGRegexNotIMatch => return regex_match(l, r, true, true),
+        B::Arrow
+        | B::LongArrow
+        | B::HashArrow
+        | B::HashLongArrow
+        | B::Question
+        | B::QuestionPipe
+        | B::QuestionAnd
+        | B::HashMinus => return json::operator(&op.to_string(), l, r),
+        B::AtArrow | B::ArrowAt | B::StringConcat | B::Minus
+            if [&l.ty, &r.ty].contains(&&Ty::Known(DataType::Jsonb))
+                && (*op != B::StringConcat
+                    || [&l.ty, &r.ty].iter().all(|t| {
+                        matches!(t, Ty::Unknown | Ty::Known(DataType::Jsonb | DataType::Json))
+                    })) =>
+        {
+            return json::operator(&op.to_string(), l, r);
+        }
         B::AtArrow => return array_operator(Func::ArrayContains, "@>", l, r),
         B::PGOverlap => return array_operator(Func::ArrayOverlap, "&&", l, r),
         B::ArrowAt => {
@@ -6558,6 +6700,9 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
             ),
         )
     };
+    if bop != BinOp::Concat && [&l.ty, &r.ty].contains(&&Ty::Known(DataType::Json)) {
+        return Err(no_op(&l.ty, &r.ty));
+    }
     let mk = |l: Expr, r: Expr| Expr::Binary {
         op: bop,
         l: Box::new(l),
@@ -6594,7 +6739,7 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
                 Ty::Known(DataType::Text)
             } else {
                 return Err(err(
-                    code::UNDEFINED_FUNCTION,
+                    code::AMBIGUOUS_FUNCTION,
                     format!("operator is not unique: unknown {} unknown", bop.symbol()),
                 ));
             }

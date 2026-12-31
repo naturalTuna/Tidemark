@@ -465,6 +465,8 @@ mod tests {
             DataType::Bool,
             DataType::Bytea,
             DataType::Uuid,
+            DataType::Json,
+            DataType::Jsonb,
             DataType::Int2,
             DataType::Int4,
             DataType::Int8,

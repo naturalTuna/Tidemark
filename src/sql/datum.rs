@@ -3,6 +3,7 @@
 //! timestamp_in/timestamp_out, textin/textout, numeric_in/numeric_out).
 
 use super::error::{Result, SqlError, code};
+use crate::types::json;
 use crate::types::zone::{self, Zone};
 pub(super) use crate::types::zone::{civil_from_days, days_from_civil, days_in_month};
 use crate::types::{Array, DataType, DateDays, Numeric, TimestampMicros, Value};
@@ -23,6 +24,12 @@ pub fn format_value(v: &Value) -> Option<String> {
         Value::Numeric(n) => n.to_string(),
         Value::Uuid(u) => format_uuid(u),
         Value::Bytea(b) => format_bytea(b),
+        Value::Json(s) => s.clone(),
+        Value::Jsonb(j) => {
+            let mut out = String::new();
+            j.write(&mut out);
+            out
+        }
         Value::Array(a) => super::arrays::format_array(a),
     })
 }
@@ -614,6 +621,11 @@ pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
                 None => n,
             })
         }
+        DataType::Json => {
+            json::check(s)?;
+            Value::Json(s.to_owned())
+        }
+        DataType::Jsonb => Value::Jsonb(Box::new(json::parse(s)?)),
         DataType::Array(elem) if elem.is_vector() => {
             let items = s.split_ascii_whitespace();
             let items = items.map(|i| parse_value(elem.ty(), i));

@@ -20,6 +20,7 @@ pub mod explain;
 pub mod funcs;
 mod hash;
 pub mod infoschema;
+mod json;
 mod keys;
 mod lock_rows;
 pub mod params;
@@ -62,6 +63,8 @@ mod hot_tests;
 mod index_tests;
 #[cfg(test)]
 mod join_tests;
+#[cfg(test)]
+mod json_tests;
 #[cfg(test)]
 mod lock_tests;
 #[cfg(test)]

@@ -503,6 +503,7 @@ fn bool_result(column: String, v: bool) -> QueryResult {
         columns: vec![OutCol {
             name: column,
             ty: crate::types::DataType::Bool,
+            one_char: false,
         }],
         rows: vec![vec![Value::Bool(v)]],
         ..QueryResult::tag("SELECT 1")
@@ -515,6 +516,7 @@ fn text_columns<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Vec<OutC
         .map(|name| OutCol {
             name: name.into(),
             ty: crate::types::DataType::Text,
+            one_char: false,
         })
         .collect()
 }
@@ -1188,6 +1190,7 @@ impl Session {
                     columns: vec![OutCol {
                         name: n.to_ascii_lowercase(),
                         ty: crate::types::DataType::Text,
+                        one_char: false,
                     }],
                     rows: vec![vec![Value::Text(v)]],
                     ..QueryResult::tag("SHOW")
@@ -1450,6 +1453,7 @@ impl Session {
                 return Ok(Some(vec![OutCol {
                     name: n.to_ascii_lowercase(),
                     ty: crate::types::DataType::Text,
+                    one_char: false,
                 }]));
             }
             Kind::Utility(Utility::ShowAll) => {
@@ -1479,6 +1483,7 @@ impl Session {
                 return Ok(Some(vec![OutCol {
                     name: column,
                     ty: crate::types::DataType::Bool,
+                    one_char: false,
                 }]));
             }
             Kind::Utility(Utility::BaseBackup { columns, .. }) => {
@@ -1532,11 +1537,16 @@ impl Session {
                 .with_env(s.env_for_binder())
                 .with_params(types, &nulls);
             let mut bound = binder.bind(stmt)?;
-            let others = binder.param_oids();
+            let (others, casts) = (binder.param_oids(), binder.param_casts());
             let mut oids: Vec<_> = params::inferred(&mut bound, types.len())?
                 .into_iter()
                 .map(|t| t.map(|t| t.oid()))
                 .collect();
+            for (i, oid) in casts {
+                if let Some(o) = oids.get_mut(i) {
+                    o.get_or_insert(oid);
+                }
+            }
             for (i, oid) in others {
                 if let Some(o) = oids.get_mut(i) {
                     *o = Some(oid);

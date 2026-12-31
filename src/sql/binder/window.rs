@@ -164,8 +164,10 @@ impl Binder<'_> {
                 "aggregate ORDER BY for window functions",
             ));
         }
-        if name == "array_agg" {
-            return Err(SqlError::unsupported("array_agg as a window function"));
+        if name == "array_agg" || name.starts_with("json") {
+            return Err(SqlError::unsupported(format!(
+                "{name} as a window function"
+            )));
         }
         let (call, _) = self.agg_call(name, a, scope, false)?;
         Ok(WindowCall {
@@ -336,6 +338,7 @@ impl Binder<'_> {
             .map(|e| {
                 let b = self.bind_expr(e, scope, Clause::Select)?;
                 let ty = known(&b.ty)?;
+                super::json::comparable(ty, "an equality")?;
                 coerce(b, ty, Coercion::Implicit)
             })
             .collect::<Result<_>>()?;

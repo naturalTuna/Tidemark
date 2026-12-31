@@ -8,6 +8,8 @@ use crate::sql::expr::{Lookup, Missing};
 use crate::sql::infoschema;
 use crate::sql::params;
 use crate::sql::pgcatalog::{self, Objects};
+use crate::sql::plan::{SetCall, TableFunc};
+use crate::sql::planner;
 use crate::sql::settings::Current;
 
 /// The types whose values are oids shown as names.
@@ -167,7 +169,7 @@ impl Binder<'_> {
     }
 
     /// Everything in the catalogs, read at the first use in the statement.
-    fn objects(&mut self) -> Result<Arc<Objects>> {
+    pub(super) fn objects(&mut self) -> Result<Arc<Objects>> {
         // What is read is of now.
         self.reusable = false;
         if let Some(o) = &self.objects {
@@ -203,6 +205,7 @@ impl Binder<'_> {
         Ok(Arc::new(Lookup {
             name,
             values,
+            names: HashMap::new(),
             missing: Missing::Number,
         }))
     }
@@ -251,6 +254,9 @@ impl Binder<'_> {
                     // asyncpg asks about types with `$1::oid[]`, and would
                     // ask about any other array type first, without end.
                     self.param_oids.push((*i, params::OID_ARRAY));
+                } else if let (Expr::Param(i), Ty::Unknown) = (&b.expr, &b.ty) {
+                    // The plan does not say if what reads it is left out.
+                    self.param_casts.push((*i, t.oid()));
                 }
                 return Ok(BExpr::known(coerce(b, t, Coercion::Explicit)?, t));
             }
@@ -281,6 +287,14 @@ impl Binder<'_> {
                 coerce(b, DataType::Int8, Coercion::Implicit)?
             }
             _ if matches!(b.expr, Expr::Const(Value::Null)) => b.expr,
+            // Another name for each row, or a parameter without its value.
+            (_, Ty::Unknown | Ty::Known(DataType::Text | DataType::Varchar(_)))
+                if reg == Reg::Class =>
+            {
+                self.reusable = false;
+                let name = coerce(b, DataType::Text, Coercion::Implicit)?;
+                self.objects()?.class_oids().of(name)
+            }
             _ => {
                 return Err(SqlError::unsupported(format!(
                     "a cast to {to} of other than a literal or an oid"
@@ -430,6 +444,16 @@ impl Binder<'_> {
         let Some((ast::AccessExpr::Subscript(subscript), names)) = chain.split_last() else {
             return Err(other());
         };
+        if let [.., ast::AccessExpr::Subscript(_)] = names {
+            let value = self.bind_subscript(root, names, scope, clause)?;
+            let (Ty::Known(DataType::Jsonb), ast::Subscript::Index { index }) =
+                (&value.ty, subscript)
+            else {
+                return Err(other());
+            };
+            let at = self.bind_expr(index, scope, clause)?;
+            return super::json::subscript(value.expr, at);
+        }
         let array = if names.is_empty() {
             self.bind_expr(root, scope, clause)?
         } else {
@@ -447,6 +471,16 @@ impl Binder<'_> {
             }
             self.bind_expr(&ast::Expr::CompoundIdentifier(path), scope, clause)?
         };
+        if array.ty == Ty::Known(DataType::Jsonb) {
+            let ast::Subscript::Index { index } = subscript else {
+                return Err(err(
+                    code::DATATYPE_MISMATCH,
+                    "jsonb subscript does not support slices",
+                ));
+            };
+            let at = self.bind_expr(index, scope, clause)?;
+            return super::json::subscript(array.expr, at);
+        }
         let Ty::Known(ty @ DataType::Array(elem)) = array.ty else {
             let t = match array.ty {
                 Ty::Known(DataType::Varchar(_)) => DataType::Varchar(None).to_string(),
@@ -639,6 +673,7 @@ impl Binder<'_> {
                 let from = Lookup {
                     name: "pg_encoding_to_char",
                     values,
+                    names: HashMap::new(),
                     missing: Missing::Null,
                 };
                 let arg = args.into_iter().next().unwrap_or_else(no_text);
@@ -694,18 +729,23 @@ impl Binder<'_> {
             _ => {
                 return match self.acting_function(name, args)? {
                     Ok(b) => Ok(Ok(b)),
-                    Err(args) => array_function(name, args),
+                    Err(args) => match array_function(name, args)? {
+                        Ok(b) => Ok(Ok(b)),
+                        Err(args) => super::json::function(name, args),
+                    },
                 };
             }
         };
         Ok(Ok(found))
     }
 
-    /// A function in FROM: `None` if `f` is not one.
+    /// A function in FROM: `None` if `f` is not one. `left` is what its
+    /// arguments may use of the FROM items before it.
     pub(super) fn bind_table_function(
         &mut self,
         f: &ast::TableFactor,
-    ) -> Result<Option<(Plan, Scope)>> {
+        left: &Scope,
+    ) -> Result<Option<TableCall>> {
         use ast::TableFactor as F;
         let expressions = |args: &[ast::FunctionArg]| {
             args.iter()
@@ -744,20 +784,107 @@ impl Binder<'_> {
         if name == "_pg_expandarray" {
             return Err(unsupported(args.len()));
         }
-        // Columns of other FROM items are not visible (LATERAL).
         let bound = args
             .iter()
-            .map(|e| self.bind_expr(e, &Scope::default(), Clause::Values))
+            .map(|e| self.bind_expr(e, left, Clause::FromFunction))
             .collect::<Result<Vec<_>>>()?;
         let Some((func, ty, args)) = super::sets::set_call(&name, bound)? else {
             return Err(unsupported(args.len()));
         };
         let ty = known(&ty)?;
-        // The alias names the only column too.
-        let column = alias.as_ref().map_or(name.clone(), |a| ident(&a.name));
-        let (label, names) = aliased(&name, vec![column], alias.as_ref())?;
-        let scope = scope_of(&label, names.into_iter().map(|n| (n, ty)));
-        Ok(Some((Plan::Function { func, args }, scope)))
+        let (columns, types) = match func.width() {
+            2 => (
+                vec!["key".to_owned(), "value".to_owned()],
+                vec![DataType::Text, ty],
+            ),
+            // The alias names the only column too, but for the functions
+            // whose column has a name.
+            _ => {
+                let named = func.column();
+                let alias = alias.as_ref().map(|a| ident(&a.name));
+                let column = named.map(str::to_owned).or(alias);
+                (vec![column.unwrap_or_else(|| name.clone())], vec![ty])
+            }
+        };
+        let (label, names) = aliased(&name, columns, alias.as_ref())?;
+        let mut scope = scope_of(&label, names.into_iter().zip(types));
+        if let [column] = scope.cols.as_mut_slice() {
+            column.scalar = true;
+        }
+        Ok(Some(TableCall { func, args, scope }))
+    }
+
+    /// Joins to `plan` the rows a function makes of each of its rows.
+    pub(super) fn join_lateral(
+        &mut self,
+        plan: Plan,
+        scope: Scope,
+        call: TableCall,
+        how: &ast::JoinOperator,
+    ) -> Result<(Plan, Scope)> {
+        use ast::JoinConstraint as C;
+        use ast::JoinOperator as J;
+        let (outer, on) = match how {
+            J::CrossJoin(C::None) => (false, None),
+            J::Join(C::On(e)) | J::Inner(C::On(e)) => (false, Some(e)),
+            J::Left(C::On(e)) | J::LeftOuter(C::On(e)) => (true, Some(e)),
+            _ => {
+                return Err(SqlError::unsupported(
+                    "this join with a function of other FROM items",
+                ));
+            }
+        };
+        let (plan, scope) = call.over(plan, scope, outer)?;
+        let on = match on {
+            Some(e) => Some(self.bind_bool(e, &scope, Clause::On)?),
+            None => None,
+        };
+        let plan = match on {
+            None | Some(Expr::Const(Value::Bool(true))) => plan,
+            Some(_) if outer => {
+                return Err(SqlError::unsupported(
+                    "LEFT JOIN of a function of other FROM items ON anything but true",
+                ));
+            }
+            Some(pred) => Plan::Filter {
+                input: Box::new(plan),
+                pred,
+            },
+        };
+        Ok((plan, scope))
+    }
+}
+
+/// A function in FROM.
+pub(super) struct TableCall {
+    func: TableFunc,
+    args: Vec<Expr>,
+    scope: Scope,
+}
+
+impl TableCall {
+    /// Whether it uses columns of the FROM items before it.
+    pub(super) fn is_lateral(&self) -> bool {
+        self.args.iter().any(|a| planner::column_span(a).is_some())
+    }
+
+    /// As a FROM item that uses no others.
+    pub(super) fn alone(self) -> (Plan, Scope) {
+        let (func, args) = (self.func, self.args);
+        (Plan::Function { func, args }, self.scope)
+    }
+
+    /// Its rows for each row of `plan`, whose columns are `scope`. `outer`:
+    /// a row for which there are none stays, with NULLs.
+    pub(super) fn over(self, plan: Plan, scope: Scope, outer: bool) -> Result<(Plan, Scope)> {
+        let scope = merge_scopes(scope, plan.width(), self.scope)?;
+        let (func, args) = (self.func, self.args);
+        let plan = Plan::ProjectSet {
+            input: Box::new(plan),
+            calls: vec![SetCall { func, args }],
+            outer,
+        };
+        Ok((plan, scope))
     }
 }
 

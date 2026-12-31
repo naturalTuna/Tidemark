@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::error::Result;
 use super::expr::{Expr, SubPlan};
+use super::json::Expand;
 use super::spill::SharedRows;
 use crate::access::tuple::Tid;
 use crate::catalog::{IndexInfo, RelationInfo};
@@ -21,6 +22,27 @@ use crate::types::{DataType, Value};
 pub struct OutCol {
     pub name: String,
     pub ty: DataType,
+    /// A catalog's column of PostgreSQL's type "char": text here, but
+    /// clients are told, as asyncpg compares its values with bytes.
+    pub one_char: bool,
+}
+
+impl OutCol {
+    pub fn new(name: impl Into<String>, ty: DataType) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            one_char: false,
+        }
+    }
+
+    /// The type clients are told.
+    pub fn oid(&self) -> u32 {
+        match self.one_char {
+            true => 18,
+            false => self.ty.oid(),
+        }
+    }
 }
 
 /// The lower and upper bound (encoded key prefixes) of a range of an index.
@@ -77,6 +99,21 @@ pub enum AggFunc {
     StringAgg,
     /// Its argument is the element in text form.
     ArrayAgg,
+    /// json_agg() and, by the type of the result, jsonb_agg().
+    JsonAgg,
+    /// json_object_agg() and jsonb_object_agg(); the key, as text, is the
+    /// separator.
+    JsonObjectAgg,
+}
+
+impl AggFunc {
+    /// Whether its result is put together of all the values.
+    pub fn collects(self) -> bool {
+        matches!(
+            self,
+            AggFunc::StringAgg | AggFunc::ArrayAgg | AggFunc::JsonAgg | AggFunc::JsonObjectAgg
+        )
+    }
 }
 
 /// One aggregate computed per group.
@@ -243,7 +280,7 @@ pub enum RowWait {
     Skip,
 }
 
-/// A set-returning function. Its rows have one column.
+/// A set-returning function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableFunc {
     /// generate_series(start, stop [, step]) of int4 or of int8
@@ -255,6 +292,8 @@ pub enum TableFunc {
     /// information_schema._pg_expandarray(array): rows `(element,position)`
     /// as text.
     Expand,
+    /// json_array_elements(), jsonb_each() and the like.
+    Json(Expand),
 }
 
 /// A set-returning function in a select list.
@@ -271,6 +310,27 @@ impl TableFunc {
             TableFunc::Unnest => "unnest",
             TableFunc::Subscripts => "generate_subscripts",
             TableFunc::Expand => "_pg_expandarray",
+            TableFunc::Json(Expand::Items { text: false }) => "json_array_elements",
+            TableFunc::Json(Expand::Items { text: true }) => "json_array_elements_text",
+            TableFunc::Json(Expand::Members { text: false }) => "json_each",
+            TableFunc::Json(Expand::Members { text: true }) => "json_each_text",
+            TableFunc::Json(Expand::Keys) => "json_object_keys",
+        }
+    }
+
+    /// The number of columns of its rows.
+    pub fn width(self) -> usize {
+        match self {
+            TableFunc::Json(Expand::Members { .. }) => 2,
+            _ => 1,
+        }
+    }
+
+    /// The name of its only column, if it has one of its own.
+    pub fn column(self) -> Option<&'static str> {
+        match self {
+            TableFunc::Json(Expand::Items { .. }) => Some("value"),
+            _ => None,
         }
     }
 }
@@ -363,6 +423,9 @@ pub enum Plan {
     ProjectSet {
         input: Box<Plan>,
         calls: Vec<SetCall>,
+        /// A row for which the calls give none stays, with NULLs (a LEFT
+        /// JOIN with a function of its columns).
+        outer: bool,
     },
     Sort {
         input: Box<Plan>,
@@ -435,7 +498,7 @@ impl Plan {
         match self {
             Plan::Scan { table, .. } | Plan::IndexScan { table, .. } => table.columns.len(),
             Plan::Values { width, .. } => *width,
-            Plan::Function { .. } => 1,
+            Plan::Function { func, .. } => func.width(),
             Plan::Filter { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Distinct { input }
@@ -448,7 +511,9 @@ impl Plan {
             Plan::Append { inputs } => inputs.first().map_or(0, Plan::width),
             Plan::TidScan { input } => input.width() + 1,
             Plan::Window { input, calls, .. } => input.width() + calls.len(),
-            Plan::ProjectSet { input, calls } => input.width() + calls.len(),
+            Plan::ProjectSet { input, calls, .. } => {
+                input.width() + calls.iter().map(|c| c.func.width()).sum::<usize>()
+            }
             Plan::LockRows { exprs, .. } => exprs.len(),
             Plan::SetOp { left, .. } => left.width(),
             Plan::RecursiveUnion { base, .. } => base.width(),
@@ -594,7 +659,7 @@ impl Plan {
                 }
                 input.for_each_expr(f)
             }
-            Plan::ProjectSet { input, calls } => {
+            Plan::ProjectSet { input, calls, .. } => {
                 calls
                     .iter_mut()
                     .flat_map(|c| &mut c.args)

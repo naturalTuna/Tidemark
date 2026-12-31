@@ -51,6 +51,9 @@ pub enum CatalogError {
     #[error(transparent)]
     BTree(#[from] BTreeError),
 
+    #[error("data type {0} has no default operator class for access method \"btree\"")]
+    NoOperatorClass(DataType),
+
     /// From binding or evaluating a partial index's condition.
     #[error("{0}")]
     Predicate(Box<dyn std::error::Error + Send + Sync>),
@@ -1415,6 +1418,16 @@ impl Catalog {
         def: IndexDef,
         primary: bool,
     ) -> Result<IndexInfo> {
+        for &c in &def.columns {
+            let ty = t.columns[usize::from(c) - 1].ty;
+            let inner = match ty {
+                DataType::Array(e) => e.ty(),
+                t => t,
+            };
+            if inner == DataType::Json {
+                return Err(CatalogError::NoOperatorClass(ty));
+            }
+        }
         txn.write_xid()?;
         let oid = self.engine()?.allocate_oid()?;
         let rel = RelFileId(oid);

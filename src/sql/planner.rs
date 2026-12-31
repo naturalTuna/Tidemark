@@ -133,7 +133,7 @@ fn and_all(mut preds: Vec<Expr>) -> Option<Expr> {
 }
 
 /// Which input columns an expression reads: (min, max), `None` if none.
-fn column_span(e: &Expr) -> Option<(usize, usize)> {
+pub(super) fn column_span(e: &Expr) -> Option<(usize, usize)> {
     let mut span: Option<(usize, usize)> = None;
     e.walk(&mut |x| {
         if let Expr::Column(c) = x {
@@ -319,13 +319,22 @@ fn push(plan: Plan, preds: Vec<Expr>) -> Plan {
             all,
         },
         // What a call's results do not matter to is known before it.
-        Plan::ProjectSet { input, calls } => {
+        Plan::ProjectSet {
+            input,
+            calls,
+            outer,
+        } => {
             let width = input.width();
             let (below, above) = preds.into_iter().partition(|p| {
                 !p.is_volatile() && column_span(p).is_some_and(|(_, last)| last < width)
             });
             let input = Box::new(push(*input, below));
-            filtered(Plan::ProjectSet { input, calls }, above)
+            let plan = Plan::ProjectSet {
+                input,
+                calls,
+                outer,
+            };
+            filtered(plan, above)
         }
         // A condition on PARTITION BY columns keeps or drops whole
         // partitions; any other must see the results of all rows.
@@ -579,9 +588,14 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             order,
             calls,
         },
-        Plan::ProjectSet { input, calls } => Plan::ProjectSet {
+        Plan::ProjectSet {
+            input,
+            calls,
+            outer,
+        } => Plan::ProjectSet {
             input: boxed(*input, indexes)?,
             calls,
+            outer,
         },
         Plan::Append { inputs } => Plan::Append {
             inputs: inputs

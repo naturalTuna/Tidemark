@@ -11,6 +11,7 @@ use super::{
 use crate::sql::binder::Coercion;
 use crate::sql::error::{Result, SqlError};
 use crate::sql::expr::Expr;
+use crate::sql::json::Expand;
 use crate::sql::plan::{Plan, SetCall, TableFunc};
 use crate::types::{DataType, Elem, Value};
 
@@ -25,7 +26,24 @@ pub(super) fn returns_set(name: &str) -> bool {
     matches!(
         name,
         "generate_series" | "generate_subscripts" | "unnest" | "_pg_expandarray"
-    )
+    ) || json_set(name).is_some()
+}
+
+/// The function of JSON called `name`, and whether it takes jsonb.
+fn json_set(name: &str) -> Option<(Expand, bool)> {
+    let (rest, binary) = match name.strip_prefix("jsonb_") {
+        Some(rest) => (rest, true),
+        None => (name.strip_prefix("json_")?, false),
+    };
+    let what = match rest {
+        "array_elements" => Expand::Items { text: false },
+        "array_elements_text" => Expand::Items { text: true },
+        "each" => Expand::Members { text: false },
+        "each_text" => Expand::Members { text: true },
+        "object_keys" => Expand::Keys,
+        _ => return None,
+    };
+    Some((what, binary))
 }
 
 /// The call of set-returning function `name` with `args`; `None` if there is none like it.
@@ -45,6 +63,25 @@ pub(super) fn set_call(name: &str, args: Vec<BExpr>) -> Result<Option<Call>> {
         }
         t => Err(no_func(t)),
     };
+    if let Some((what, binary)) = json_set(name) {
+        let of = if binary {
+            DataType::Jsonb
+        } else {
+            DataType::Json
+        };
+        let Ok([a]) = <[BExpr; 1]>::try_from(args) else {
+            return Ok(None);
+        };
+        if !matches!(&a.ty, Ty::Unknown) && a.ty != Ty::Known(of) {
+            return Err(no_func(&a.ty));
+        }
+        let ty = match what {
+            Expand::Items { text: false } | Expand::Members { text: false } => of,
+            _ => DataType::Text,
+        };
+        let args = vec![coerce(a, of, Coercion::Implicit)?];
+        return Ok(Some((TableFunc::Json(what), Ty::Known(ty), args)));
+    }
     let count = args.len();
     let mut args = args.into_iter();
     Ok(match (name, count, args.next()) {
@@ -119,6 +156,11 @@ impl Binder<'_> {
                 format!("function {name}({}) does not exist", tys.join(", ")),
             ));
         };
+        if func.width() != 1 {
+            return Err(SqlError::unsupported(format!(
+                "{name}() in a select list, whose result is a row (use it in FROM)"
+            )));
+        }
         let call = SetCall { func, args };
         // The same call twice gives the same rows side by side.
         let i = match self.sets.iter().position(|c| *c == call) {
@@ -167,6 +209,7 @@ impl Binder<'_> {
         Ok(Plan::ProjectSet {
             input: Box::new(plan),
             calls,
+            outer: false,
         })
     }
 

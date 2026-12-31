@@ -155,6 +155,7 @@ const PARAMETERS: &[(&str, &str)] = &[
     ),
     ("IntervalStyle", "Display format of intervals."),
     ("is_superuser", "Whether the user is a superuser."),
+    ("jit", "Accepted for clients; nothing is compiled."),
     ("lock_timeout", "Longest wait for a lock (0: no limit)."),
     ("max_connections", "Most connections at a time."),
     ("max_identifier_length", "Longest name, in bytes."),
@@ -594,6 +595,10 @@ impl Settings {
                     return Err(invalid(name, v));
                 }
             }
+            // asyncpg turns it off around its questions about types.
+            "jit" => {
+                parse_bool(v).ok_or_else(|| invalid(name, v))?;
+            }
             _ => return Err(cannot_change(name)),
         }
         Ok(name)
@@ -614,6 +619,7 @@ impl Settings {
             "deadlock_timeout" => format_ms(Some(self.deadlock_timeout)),
             "default_transaction_isolation" => isolation_name(self.default_isolation).to_owned(),
             "extra_float_digits" => self.extra_float_digits.to_string(),
+            "jit" => "off".to_owned(),
             "integer_datetimes" | "is_superuser" | "standard_conforming_strings" => "on".to_owned(),
             "IntervalStyle" => "postgres".to_owned(),
             "lock_timeout" => format_ms(self.lock_timeout),

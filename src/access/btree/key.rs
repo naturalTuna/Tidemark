@@ -35,7 +35,8 @@
 use crate::access::tuple::Tid;
 use crate::storage::page::BlockNumber;
 use crate::storage::slotted::SlotId;
-use crate::types::{Array, DataType, Elem, Numeric, TypeError, Value, unpadded};
+use crate::types::json::Members;
+use crate::types::{Array, DataType, Elem, Json, Numeric, TypeError, Value, unpadded};
 
 /// Marker for a non-null attribute.
 const NOT_NULL: u8 = 0x01;
@@ -171,6 +172,8 @@ pub fn encode_part(ty: DataType, order: KeyOrder, v: &Value, out: &mut Vec<u8>) 
             out.extend_from_slice(&[0, BYTEA_END]);
         }
         Value::Numeric(n) => numeric_key(n, out),
+        Value::Json(_) => return Err(KeyError::Corrupt("json has no order")),
+        Value::Jsonb(j) => json_key(j, out),
         Value::Array(a) => {
             let DataType::Array(elem) = ty else {
                 return Err(KeyError::Corrupt("array of another type"));
@@ -248,6 +251,12 @@ pub fn decode_key(attrs: &[DataType], buf: &[u8]) -> Result<(Vec<Value>, usize)>
             }
             DataType::Bytea => bytea_from_key(rest)?,
             DataType::Numeric(_) => numeric_from_key(rest)?,
+            DataType::Json => return Err(KeyError::Corrupt("json has no order")),
+            DataType::Jsonb => {
+                let mut left = rest;
+                let j = json_from_key(&mut left, 0)?;
+                (Value::Jsonb(Box::new(j)), rest.len() - left.len())
+            }
             DataType::Array(elem) => array_from_key(*elem, rest)?,
         };
         values.push(v);
@@ -285,6 +294,106 @@ fn array_from_key(elem: Elem, b: &[u8]) -> Result<(Value, usize)> {
         a.lower = lower as i32;
     }
     Ok((Value::Array(Box::new(a)), pos + 5))
+}
+
+/// The first byte of the key form of a jsonb value and of each part of it,
+/// in PostgreSQL's order; an empty array that is the whole value is below
+/// all others.
+const JSON_EMPTY: u8 = 0;
+const JSON_NULL: u8 = 1;
+const JSON_STRING: u8 = 2;
+const JSON_NUMBER: u8 = 3;
+const JSON_FALSE: u8 = 4;
+const JSON_TRUE: u8 = 5;
+const JSON_ARRAY: u8 = 6;
+const JSON_OBJECT: u8 = 7;
+
+/// Appends the key form of a jsonb value: containers start with the number
+/// of their parts, by which they are ordered first.
+pub(crate) fn json_key(j: &Json, out: &mut Vec<u8>) {
+    match j {
+        Json::Array(items) if items.is_empty() => out.push(JSON_EMPTY),
+        j => json_part_key(j, out),
+    }
+}
+
+fn json_part_key(j: &Json, out: &mut Vec<u8>) {
+    let mut count = |tag: u8, n: usize| {
+        out.push(tag);
+        out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes());
+    };
+    match j {
+        Json::Null => out.push(JSON_NULL),
+        Json::Bool(b) => out.push(if *b { JSON_TRUE } else { JSON_FALSE }),
+        Json::Number(n) => {
+            out.push(JSON_NUMBER);
+            numeric_key(n, out);
+        }
+        Json::String(s) => {
+            out.push(JSON_STRING);
+            out.extend_from_slice(s.as_bytes());
+            out.push(TEXT_END);
+        }
+        Json::Array(items) => {
+            count(JSON_ARRAY, items.len());
+            items.iter().for_each(|i| json_part_key(i, out));
+        }
+        Json::Object(members) => {
+            count(JSON_OBJECT, members.len());
+            for (k, v) in members.iter() {
+                out.extend_from_slice(k.as_bytes());
+                out.push(TEXT_END);
+                json_part_key(v, out);
+            }
+        }
+    }
+}
+
+/// Reads a value [`json_key`] wrote, and moves `b` behind it.
+fn json_from_key(b: &mut &[u8], depth: usize) -> Result<Json> {
+    fn text(b: &mut &[u8]) -> Result<String> {
+        let end = b.iter().position(|&x| x == TEXT_END);
+        let end = end.ok_or(KeyError::Truncated)?;
+        let s = std::str::from_utf8(&b[..end]).map_err(|_| TypeError::InvalidUtf8)?;
+        *b = &b[end + 1..];
+        Ok(s.to_owned())
+    }
+    fn count(b: &mut &[u8]) -> Result<u32> {
+        let (n, rest) = b.split_first_chunk().ok_or(KeyError::Truncated)?;
+        *b = rest;
+        Ok(u32::from_be_bytes(*n))
+    }
+    if depth > crate::types::json::MAX_DEPTH {
+        return Err(KeyError::Corrupt("jsonb nesting"));
+    }
+    let (tag, rest) = b.split_first().ok_or(KeyError::Truncated)?;
+    *b = rest;
+    Ok(match *tag {
+        JSON_EMPTY => Json::Array(Vec::new()),
+        JSON_NULL => Json::Null,
+        JSON_FALSE => Json::Bool(false),
+        JSON_TRUE => Json::Bool(true),
+        JSON_STRING => Json::String(text(b)?),
+        JSON_NUMBER => {
+            let (v, used) = numeric_from_key(b)?;
+            *b = &b[used..];
+            match v {
+                Value::Numeric(n) => Json::Number(n),
+                _ => return Err(KeyError::Corrupt("jsonb number")),
+            }
+        }
+        JSON_ARRAY => {
+            let n = count(b)?;
+            let items = (0..n).map(|_| json_from_key(b, depth + 1));
+            Json::Array(items.collect::<Result<_>>()?)
+        }
+        JSON_OBJECT => {
+            let n = count(b)?;
+            let members = (0..n).map(|_| Ok((text(b)?, json_from_key(b, depth + 1)?)));
+            Json::Object(Members::new(members.collect::<Result<_>>()?))
+        }
+        _ => return Err(KeyError::Corrupt("jsonb tag")),
+    })
 }
 
 fn bytea_from_key(b: &[u8]) -> Result<(Value, usize)> {
@@ -451,6 +560,7 @@ mod tests {
             (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
             (Value::Bytea(x), Value::Bytea(y)) => x.cmp(y),
             (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
+            (Value::Jsonb(x), Value::Jsonb(y)) => x.compare(y),
             (Value::Array(x), Value::Array(y)) => cmp_row(&x.items, &y.items)
                 .then(x.items.len().cmp(&y.items.len()))
                 .then(x.lower.cmp(&y.lower)),
@@ -638,6 +748,10 @@ mod tests {
             ]
             .prop_map(Value::Numeric)
             .boxed(),
+            DataType::Json => unreachable!("json has no order"),
+            DataType::Jsonb => crate::types::json::tests::any_json()
+                .prop_map(|j| Value::Jsonb(Box::new(j)))
+                .boxed(),
             DataType::Array(e) => (prop::collection::vec(scalar(e.ty()), 0..4), -1i32..3)
                 .prop_map(|(items, lower)| {
                     let mut a = Array::new(items);
@@ -667,6 +781,7 @@ mod tests {
                 Just(DataType::Text),
                 Just(DataType::Char(None)),
                 Just(DataType::Numeric(None)),
+                Just(DataType::Jsonb),
                 Just(DataType::Array(Elem::INT2)),
                 Just(DataType::Array(Elem::TEXT)),
                 Just(DataType::Array(Elem::new(DataType::Bytea).unwrap())),

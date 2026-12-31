@@ -239,15 +239,19 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
         }
         ParamType::Known(DataType::Uuid) => format_uuid(fixed(16)?.try_into().map_err(|_| bad())?),
         ParamType::Known(DataType::Bytea) => format_bytea(b),
+        ParamType::Known(DataType::Jsonb) => match b.split_first() {
+            Some((1, text)) => decode_binary(ParamType::AsText, text)?,
+            _ => return Err(bad()),
+        },
         ParamType::AsText
-        | ParamType::Known(DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => {
-            String::from_utf8(b.to_vec()).map_err(|_| {
-                SqlError::new(
-                    code::CHARACTER_NOT_IN_REPERTOIRE,
-                    "invalid byte sequence for encoding \"UTF8\"",
-                )
-            })?
-        }
+        | ParamType::Known(
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Json,
+        ) => String::from_utf8(b.to_vec()).map_err(|_| {
+            SqlError::new(
+                code::CHARACTER_NOT_IN_REPERTOIRE,
+                "invalid byte sequence for encoding \"UTF8\"",
+            )
+        })?,
         ParamType::Array(element) => decode_array(element, b)?.ok_or_else(bad)?,
         ParamType::Unknown | ParamType::Known(DataType::Array(_)) => {
             return Err(SqlError::unsupported(

@@ -25,7 +25,7 @@ use super::plan::{
     AggCall, AggFunc, Frame, FrameBound, JoinKind, Plan, ScanOrder, SortKey, WindowCall, WindowFunc,
 };
 use super::planner;
-use crate::types::Value;
+use crate::types::{DataType, Value};
 
 /// What running the statement measured (EXPLAIN ANALYZE).
 pub struct Analysis {
@@ -564,20 +564,27 @@ fn labels(plan: &Plan, q: bool) -> Vec<String> {
             })
             .collect(),
         Plan::Values { width, .. } => (1..=*width).map(|i| format!("column{i}")).collect(),
-        Plan::Function { func, .. } => vec![func.name().to_owned()],
+        Plan::Function { func, .. } => match func.width() {
+            2 => vec!["key".to_owned(), "value".to_owned()],
+            _ => vec![func.name().to_owned()],
+        },
         Plan::Filter { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Distinct { input }
         | Plan::TidScan { input }
         | Plan::LockRows { input, .. }
         | Plan::Limit { input, .. } => labels(input, q),
-        Plan::ProjectSet { input, calls } => {
+        Plan::ProjectSet { input, calls, .. } => {
             let mut l = labels(input, q);
             let calls: Vec<String> = calls
                 .iter()
-                .map(|c| {
+                .flat_map(|c| {
                     let args: Vec<String> = c.args.iter().map(|a| expr(a, &l)).collect();
-                    format!("{}({})", c.func.name(), args.join(", "))
+                    let call = format!("{}({})", c.func.name(), args.join(", "));
+                    match c.func.width() {
+                        2 => vec![format!("({call}).key"), format!("({call}).value")],
+                        _ => vec![call],
+                    }
                 })
                 .collect();
             l.extend(calls);
@@ -698,13 +705,20 @@ fn agg(a: &AggCall, l: &[String]) -> String {
         AggFunc::BoolOr => "bool_or",
         AggFunc::StringAgg => "string_agg",
         AggFunc::ArrayAgg => "array_agg",
+        AggFunc::JsonAgg if a.ty == DataType::Jsonb => "jsonb_agg",
+        AggFunc::JsonAgg => "json_agg",
+        AggFunc::JsonObjectAgg if a.ty == DataType::Jsonb => "jsonb_object_agg",
+        AggFunc::JsonObjectAgg => "json_object_agg",
     };
     let mut args = match &a.arg {
         Some(e) => expr(e, l),
         None => "*".to_owned(),
     };
     if let Some(s) = &a.separator {
-        args.push_str(&format!(", {}", expr(s, l)));
+        args = match a.func {
+            AggFunc::JsonObjectAgg => format!("{}, {args}", expr(s, l)),
+            _ => format!("{args}, {}", expr(s, l)),
+        };
     }
     if !a.order.is_empty() {
         let keys: Vec<String> = a.order.iter().map(|k| sort_key(k, l)).collect();

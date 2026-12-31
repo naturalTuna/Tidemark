@@ -10,6 +10,7 @@ use crate::buffer::BufferError;
 use crate::catalog::CatalogError;
 use crate::lock::LockError;
 use crate::txn::TransactionError;
+use crate::types::json::JsonError;
 use crate::types::{NumericError, TypeError};
 use crate::vacuum::VacuumError;
 
@@ -33,6 +34,8 @@ pub mod code {
     pub const INVALID_PRECEDING_OR_FOLLOWING_SIZE: &str = "22013";
     pub const DIVISION_BY_ZERO: &str = "22012";
     pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
+    pub const UNTRANSLATABLE_CHARACTER: &str = "22P05";
+    pub const STATEMENT_TOO_COMPLEX: &str = "54001";
     pub const BAD_COPY_FILE_FORMAT: &str = "22P04";
     pub const INVALID_DATETIME_FORMAT: &str = "22007";
     pub const INVALID_TIME_ZONE_DISPLACEMENT_VALUE: &str = "22009";
@@ -116,6 +119,7 @@ pub struct SqlError {
     pub code: &'static str,
     pub message: String,
     pub context: Option<String>,
+    pub detail: Option<String>,
 }
 
 /// Result alias for the SQL layer.
@@ -127,6 +131,7 @@ impl SqlError {
             code,
             message: message.into(),
             context: None,
+            detail: None,
         }
     }
 
@@ -233,6 +238,26 @@ impl From<NumericError> for SqlError {
     }
 }
 
+impl From<JsonError> for SqlError {
+    fn from(e: JsonError) -> Self {
+        let c = match &e {
+            JsonError::Syntax(_) => code::INVALID_TEXT_REPRESENTATION,
+            JsonError::Nul => code::UNTRANSLATABLE_CHARACTER,
+            JsonError::Number(n) => return n.clone().into(),
+            JsonError::Depth => code::STATEMENT_TOO_COMPLEX,
+        };
+        let detail = match &e {
+            JsonError::Syntax(why) => Some(why.clone()),
+            JsonError::Nul => Some("\\u0000 cannot be converted to text.".to_owned()),
+            _ => None,
+        };
+        Self {
+            detail,
+            ..Self::new(c, e.to_string())
+        }
+    }
+}
+
 impl From<TypeError> for SqlError {
     fn from(e: TypeError) -> Self {
         let c = match e {
@@ -316,6 +341,7 @@ impl From<CatalogError> for SqlError {
             CatalogError::UniqueViolation(_) | CatalogError::DuplicateRows(_) => {
                 Self::new(code::UNIQUE_VIOLATION, msg)
             }
+            CatalogError::NoOperatorClass(_) => Self::new(code::UNDEFINED_OBJECT, msg),
             CatalogError::UndefinedColumn(_) => Self::new(code::UNDEFINED_COLUMN, msg),
             CatalogError::DuplicateConstraint { .. } => Self::new(code::DUPLICATE_OBJECT, msg),
             CatalogError::MultiplePrimaryKeys(_) => Self::new(code::INVALID_TABLE_DEFINITION, msg),

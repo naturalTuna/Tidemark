@@ -39,7 +39,7 @@ const DATABASE: u32 = 5;
 
 /// The views of this module. Those of [`super::infoschema`] have their
 /// schema in their name, as they are found only with it.
-pub const NAMES: [&str; 33] = [
+pub const NAMES: [&str; 34] = [
     "pg_am",
     "pg_attrdef",
     "pg_attribute",
@@ -49,6 +49,7 @@ pub const NAMES: [&str; 33] = [
     "pg_database",
     "pg_depend",
     "pg_description",
+    "pg_enum",
     "pg_index",
     "pg_indexes",
     "pg_inherits",
@@ -76,7 +77,8 @@ pub const NAMES: [&str; 33] = [
 ];
 
 /// PostgreSQL's oids of catalogs, for `'pg_class'::regclass`.
-const CATALOG_OIDS: [(&str, u32); 19] = [
+const CATALOG_OIDS: [(&str, u32); 20] = [
+    ("pg_enum", 3501),
     ("pg_proc", 1255),
     ("pg_extension", 3079),
     ("pg_type", 1247),
@@ -307,6 +309,31 @@ pub(super) fn columns(spec: &'static str) -> Vec<(&'static str, DataType)> {
         .collect()
 }
 
+/// How [`Objects::owned_sequences`] knows a column. No name has a line
+/// break before its table's ends.
+pub(super) fn owned_key(table: &str, column: &str) -> String {
+    format!("{table}\n{column}")
+}
+
+/// The columns of the type "char".
+pub(super) const ONE_CHAR: [&str; 15] = [
+    "relkind",
+    "relpersistence",
+    "relreplident",
+    "contype",
+    "confupdtype",
+    "confdeltype",
+    "confmatchtype",
+    "typtype",
+    "typcategory",
+    "typalign",
+    "typstorage",
+    "attidentity",
+    "attgenerated",
+    "provolatile",
+    "deptype",
+];
+
 pub(super) fn text(s: &str) -> Value {
     Value::Text(s.to_owned())
 }
@@ -370,7 +397,7 @@ type TypeRow = (
     &'static str,
 );
 
-const TYPES: [TypeRow; 14] = [
+const TYPES: [TypeRow; 16] = [
     (DataType::Bool, "bool", 1, true, "B", true, "c", "p"),
     (DataType::Bytea, "bytea", -1, false, "U", false, "i", "x"),
     (DataType::Int8, "int8", 8, true, "N", false, "d", "p"),
@@ -430,6 +457,8 @@ const TYPES: [TypeRow; 14] = [
         "m",
     ),
     (DataType::Uuid, "uuid", 16, false, "U", false, "c", "p"),
+    (DataType::Json, "json", -1, false, "U", false, "i", "x"),
+    (DataType::Jsonb, "jsonb", -1, false, "U", false, "i", "x"),
 ];
 
 fn type_row(ty: DataType) -> Option<&'static TypeRow> {
@@ -749,6 +778,7 @@ impl Objects {
         Some(Lookup {
             name,
             values,
+            names: HashMap::new(),
             missing,
         })
     }
@@ -767,6 +797,55 @@ impl Objects {
         Lookup {
             name: "pg_get_indexdef",
             values,
+            names: HashMap::new(),
+            missing: Missing::Null,
+        }
+    }
+
+    /// The oid of each relation by its name, as a value cast to regclass
+    /// has it.
+    pub fn class_oids(&self) -> Lookup {
+        let mut names = HashMap::new();
+        for (oid, name) in self.class_names() {
+            let Value::Text(name) = name else { continue };
+            let schema = match CATALOG_OIDS.iter().any(|(n, _)| *n == name) {
+                true => "pg_catalog",
+                false => "public",
+            };
+            names.insert(format!("{schema}.{name}"), Value::Int8(oid));
+            names.insert(name, Value::Int8(oid));
+        }
+        Lookup {
+            name: "regclass",
+            values: HashMap::new(),
+            names,
+            missing: Missing::NoRelation,
+        }
+    }
+
+    /// The sequence each column owns, by [`owned_key`].
+    pub fn owned_sequences(&self) -> Lookup {
+        let mut names = HashMap::new();
+        for s in &self.sequences {
+            let Some((table, column)) = s.def.owned_by else {
+                continue;
+            };
+            let Some(t) = self.tables.iter().find(|t| t.info.oid == table) else {
+                continue;
+            };
+            let Some(c) = t.info.columns.get(usize::from(column).wrapping_sub(1)) else {
+                continue;
+            };
+            let table = quote_ident(&t.info.name);
+            let found = Value::Text(format!("public.{}", quote_ident(&s.name)));
+            for table in [format!("public.{table}"), table] {
+                names.insert(owned_key(&table, &c.name), found.clone());
+            }
+        }
+        Lookup {
+            name: "pg_get_serial_sequence",
+            values: HashMap::new(),
+            names,
             missing: Missing::Null,
         }
     }
@@ -876,6 +955,7 @@ pub fn view(name: &str, o: &Objects, cat: &Catalog) -> Result<Option<ViewRows>> 
              provolatile:t proparallel:t pronargs:2 pronargdefaults:2 prorettype:o \
              proargtypes:w proargnames:a prosrc:t proacl:a",
         ),
+        "pg_enum" => none("oid:o enumtypid:o enumsortorder:f enumlabel:t"),
         "pg_inherits" => none("inhrelid:o inhparent:o inhseqno:4 inhdetachpending:b"),
         "pg_policy" => none(
             "oid:o polname:t polrelid:o polcmd:t polpermissive:b polroles:n polqual:t \
@@ -1087,31 +1167,37 @@ fn pg_user(o: &Objects) -> ViewRows {
 
 fn pg_type() -> ViewRows {
     // Clients look up `name` for the longest identifier (JDBC).
-    let name = vec![
-        oid(19),
-        text("name"),
-        oid(PG_CATALOG),
-        oid(BOOTSTRAP_USER_OID),
-        Value::Int2(64),
-        NO,
-        text("b"),
-        text("S"),
-        NO,
-        YES,
-        text(","),
-        oid(0),
-        oid(18),
-        oid(0),
-        text("c"),
-        text("p"),
-        NO,
-        oid(0),
-        Value::Int4(-1),
-        Value::Int4(0),
-        oid(950),
-        NULL,
-        NULL,
-    ];
+    // The elements of `name` and of the vectors are looked up too.
+    let base = |number, name, len, category, of, array, align, collation| {
+        vec![
+            oid(number),
+            text(name),
+            oid(PG_CATALOG),
+            oid(BOOTSTRAP_USER_OID),
+            Value::Int2(len),
+            Value::Bool(len <= 8),
+            text("b"),
+            text(category),
+            Value::Bool(category == "N"),
+            YES,
+            text(","),
+            oid(0),
+            oid(of),
+            oid(array),
+            text(align),
+            text("p"),
+            NO,
+            oid(0),
+            Value::Int4(-1),
+            Value::Int4(0),
+            oid(collation),
+            NULL,
+            NULL,
+        ]
+    };
+    let name = base(19, "name", 64, "S", 18, 0, "c", 950);
+    let one_char = base(18, "char", 1, "Z", 0, 0, "c", 0);
+    let object = base(26, "oid", 4, "N", 0, 1028, "i", 0);
     let row = |ty: DataType, of: u32, array: u32, t: &TypeRow| {
         let (_, _, len, by_value, category, preferred, align, storage) = *t;
         vec![
@@ -1142,9 +1228,12 @@ fn pg_type() -> ViewRows {
     };
     let array = |e: Elem, align| {
         let t = (e.ty(), "", -1, false, "A", false, align, "x");
-        row(DataType::Array(e), e.ty().oid(), 0, &t)
+        let of = if e.is_oid() { 26 } else { e.ty().oid() };
+        row(DataType::Array(e), of, 0, &t)
     };
-    let mut rows = vec![name];
+    let mut objects = array(Elem::OID, "i");
+    objects[1] = text("_oid");
+    let mut rows = vec![name, one_char, object, objects];
     for (e, t) in array_types() {
         rows.push(row(t.0, 0, e.array_oid(), t));
         rows.push(array(e, if t.6 == "d" { "d" } else { "i" }));

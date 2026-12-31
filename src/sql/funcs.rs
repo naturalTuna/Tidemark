@@ -35,6 +35,9 @@ const B: DataType = DataType::Bytea;
 const C: DataType = DataType::Char(None);
 const TZ: DataType = DataType::TimestampTz;
 const TA: DataType = DataType::Array(Elem::TEXT);
+const BOOL: DataType = DataType::Bool;
+const J: DataType = DataType::Json;
+const JB: DataType = DataType::Jsonb;
 
 const fn sig(name: &'static str, args: &'static [DataType], ret: DataType, func: Func) -> Sig {
     Sig {
@@ -88,6 +91,19 @@ const SIGS: &[Sig] = &[
     sig("gen_random_uuid", &[], DataType::Uuid, Func::GenRandomUuid),
     sig("string_to_array", &[T, T], TA, Func::StringToArray),
     sig("string_to_array", &[T, T, T], TA, Func::StringToArray),
+    sig("jsonb_typeof", &[JB], T, Func::JsonTypeof),
+    sig("json_typeof", &[J], T, Func::JsonTypeof),
+    sig("jsonb_array_length", &[JB], I4, Func::JsonArrayLength),
+    sig("json_array_length", &[J], I4, Func::JsonArrayLength),
+    sig("jsonb_set", &[JB, TA, JB], JB, Func::JsonbSet),
+    sig("jsonb_set", &[JB, TA, JB, BOOL], JB, Func::JsonbSet),
+    sig("jsonb_insert", &[JB, TA, JB], JB, Func::JsonbInsert),
+    sig("jsonb_insert", &[JB, TA, JB, BOOL], JB, Func::JsonbInsert),
+    sig("jsonb_strip_nulls", &[JB], JB, Func::JsonStripNulls),
+    sig("json_strip_nulls", &[J], J, Func::JsonStripNulls),
+    sig("jsonb_pretty", &[JB], T, Func::JsonbPretty),
+    sig("json_object", &[TA], J, Func::JsonObject),
+    sig("json_object", &[TA, TA], J, Func::JsonObject),
     sig("quote_ident", &[T], T, Func::QuoteIdent),
     sig("pg_size_pretty", &[I8], T, Func::SizePretty),
     sig("format_type", &[I8, I4], T, Func::FormatType),
@@ -223,6 +239,21 @@ impl Func {
             Func::ArrayLength => "array_length",
             Func::ArrayLower => "array_lower",
             Func::ArrayUpper => "array_upper",
+            Func::JsonGet => "json_object_field",
+            Func::JsonGetText => "json_object_field_text",
+            Func::JsonPath => "json_extract_path",
+            Func::JsonPathText => "json_extract_path_text",
+            Func::JsonContains => "jsonb_contains",
+            Func::JsonExists => "jsonb_exists",
+            Func::JsonExistsAny => "jsonb_exists_any",
+            Func::JsonExistsAll => "jsonb_exists_all",
+            Func::JsonConcat => "jsonb_concat",
+            Func::JsonDelete => "jsonb_delete",
+            Func::JsonDeletePath => "jsonb_delete_path",
+            Func::ToJson => "to_json",
+            Func::JsonBuildObject => "json_build_object",
+            Func::JsonBuildArray => "json_build_array",
+            Func::JsonRow => "row_to_json",
             f => SIGS.iter().find(|s| s.func == f).map_or("?", |s| s.name),
         }
     }
@@ -247,6 +278,9 @@ impl Func {
                 | Func::ArrayFill
                 | Func::StringToArray
                 | Func::FormatType
+                | Func::JsonBuildObject
+                | Func::JsonBuildArray
+                | Func::JsonRow
         )
     }
 }
@@ -453,6 +487,9 @@ fn size_pretty(bytes: i64) -> String {
 pub fn call(f: Func, args: &[Value]) -> Result<Value> {
     use Value::{Float8, Int2, Int4, Int8, Numeric as Num, Text};
     let text = |s: &str| Ok(Text(s.to_owned()));
+    if let Some(v) = super::json::call(f, args)? {
+        return Ok(v);
+    }
     if let Some(v) = arrays::call(f, args)? {
         return Ok(v);
     }

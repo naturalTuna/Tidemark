@@ -17,9 +17,11 @@ use super::arrays;
 use super::datum::format_value;
 use super::error::{Result, SqlError};
 use super::expr::{
-    BinOp, Expr, SubKind, SubPlan, SubResult, arith, compare, compare_nulls_last, in_set,
+    BinOp, CastMode, Expr, Func, SubKind, SubPlan, SubResult, arith, cast, compare,
+    compare_nulls_last, in_set,
 };
 use super::hash::Dedup;
+use super::json;
 use super::keys::{KeySet, key_size};
 use super::lock_rows::LockRows;
 use super::plan::{
@@ -249,6 +251,17 @@ fn group_key_value(v: &Value, out: &mut Vec<u8>) {
                 // The index key form: self-delimiting, scale-independent.
                 out.push(7);
                 crate::access::btree::key::numeric_key(n, out);
+            }
+            // The binder groups by no json; its text would do.
+            Value::Json(s) => {
+                out.push(15);
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            Value::Jsonb(j) => {
+                // As for numbers.
+                out.push(16);
+                crate::access::btree::key::json_key(j, out);
             }
             Value::Array(a) => {
                 out.push(14);
@@ -823,6 +836,13 @@ fn function_rows(func: TableFunc, args: &[Expr], row: &[Value]) -> Result<Box<dy
                 rows: rows.into_iter(),
             }))
         }
+        (TableFunc::Json(what), [v]) => {
+            let row = |r: Row| r.into_iter().map(Expr::Const).collect();
+            let rows: Vec<_> = (json::expand(what, v)?.into_iter()).map(row).collect();
+            Ok(Box::new(Values {
+                rows: rows.into_iter(),
+            }))
+        }
         _ => Err(SqlError::internal("function arguments")),
     }
 }
@@ -831,19 +851,22 @@ fn function_rows(func: TableFunc, args: &[Expr], row: &[Value]) -> Result<Box<dy
 struct ProjectSet {
     input: Box<dyn Operator>,
     calls: Vec<SetCall>,
+    outer: bool,
     /// The input row, and what each call still has for it (`None`: it
     /// ended).
     row: Row,
     sets: Vec<Option<Box<dyn Operator>>>,
+    unmatched: bool,
 }
 
 impl Operator for ProjectSet {
     fn next(&mut self) -> Result<Option<Row>> {
         loop {
-            let mut any = false;
+            // Of a row just read for which there may be none.
+            let mut any = std::mem::take(&mut self.unmatched);
             let mut out = Vec::with_capacity(self.row.len() + self.calls.len());
             out.extend_from_slice(&self.row);
-            for set in &mut self.sets {
+            for (set, call) in self.sets.iter_mut().zip(&self.calls) {
                 let next = match set {
                     Some(s) => s.next()?,
                     None => None,
@@ -852,10 +875,10 @@ impl Operator for ProjectSet {
                 if next.is_none() {
                     *set = None;
                 }
-                out.push(
-                    next.and_then(|r| r.into_iter().next())
-                        .unwrap_or(Value::Null),
-                );
+                match next {
+                    Some(r) => out.extend(r),
+                    None => out.extend(std::iter::repeat_n(Value::Null, call.func.width())),
+                }
             }
             if any {
                 return Ok(Some(out));
@@ -868,6 +891,7 @@ impl Operator for ProjectSet {
                 .iter()
                 .map(|c| function_rows(c.func, &c.args, &row).map(Some))
                 .collect::<Result<_>>()?;
+            self.unmatched = self.outer;
             self.row = row;
         }
     }
@@ -1510,7 +1534,9 @@ pub(super) fn acc_init(call: &AggCall) -> Acc {
         },
         AggFunc::Min | AggFunc::Max => Acc::MinMax(None),
         AggFunc::BoolAnd | AggFunc::BoolOr => Acc::Bool(None),
-        AggFunc::StringAgg | AggFunc::ArrayAgg => Acc::Strings(Vec::new()),
+        AggFunc::StringAgg | AggFunc::ArrayAgg | AggFunc::JsonAgg | AggFunc::JsonObjectAgg => {
+            Acc::Strings(Vec::new())
+        }
     }
 }
 
@@ -1589,20 +1615,47 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: &Value) -> Result<()> {
 
 /// Joins the strings of a string_agg in the order asked for; each but the
 /// first is preceded by its own row's separator, as in PostgreSQL.
-fn join_strings(mut pieces: Vec<Piece>, func: AggFunc, order: &[SortKey], distinct: bool) -> Value {
+fn join_strings(mut pieces: Vec<Piece>, call: &AggCall) -> Result<Value> {
+    let AggCall {
+        func,
+        order,
+        distinct,
+        ..
+    } = call;
     if !order.is_empty() {
         pieces.sort_by(|a, b| compare_keys(&a.keys, &b.keys, order));
-    } else if distinct {
+    } else if *distinct {
         // PostgreSQL finds duplicates by sorting, which shows here.
         pieces.sort_by(|a, b| {
             compare_nulls_last(&a.value, &b.value).then_with(|| a.separator.cmp(&b.separator))
         });
     }
     if pieces.is_empty() {
-        return Value::Null;
+        return Ok(Value::Null);
     }
-    if func == AggFunc::ArrayAgg {
-        return arrays::value(pieces.into_iter().map(|p| p.value).collect());
+    let json = match func {
+        AggFunc::ArrayAgg => {
+            let items = pieces.into_iter().map(|p| p.value).collect();
+            return Ok(arrays::value(items));
+        }
+        AggFunc::JsonAgg => {
+            let rows = matches!(
+                call.arg,
+                Some(Expr::Func {
+                    func: Func::JsonRow,
+                    ..
+                })
+            );
+            Some(json::aggregate(pieces.iter().map(|p| &p.value), rows))
+        }
+        AggFunc::JsonObjectAgg => {
+            let members = pieces.iter().map(|p| (p.separator.as_str(), &p.value));
+            Some(json::aggregate_object(members))
+        }
+        _ => None,
+    };
+    if let Some(json) = json {
+        return cast(Value::Json(json), call.ty, CastMode::Explicit);
     }
     let mut out = String::new();
     for (i, p) in pieces.iter().enumerate() {
@@ -1613,13 +1666,13 @@ fn join_strings(mut pieces: Vec<Piece>, func: AggFunc, order: &[SortKey], distin
             out.push_str(s);
         }
     }
-    Value::Text(out)
+    Ok(Value::Text(out))
 }
 
 pub(super) fn acc_result(acc: Acc, call: &AggCall) -> Result<Value> {
     Ok(match acc {
         Acc::Bool(b) => b.map_or(Value::Null, Value::Bool),
-        Acc::Strings(p) => join_strings(p, call.func, &call.order, call.distinct),
+        Acc::Strings(p) => join_strings(p, call)?,
         Acc::Count(n) => Value::Int8(n),
         Acc::SumInt(s) => s.map_or(Value::Null, Value::Int8),
         Acc::SumFloat(s) => s.map_or(Value::Null, Value::Float8),
@@ -1654,7 +1707,13 @@ fn acc_input<'r>(
         Some(s) => Some(s.eval(row)?),
         None => None,
     };
-    if v.is_null() && !matches!(call.func, AggFunc::CountStar | AggFunc::ArrayAgg) {
+    if call.func == AggFunc::JsonObjectAgg && separator == Some(Value::Null) {
+        return Err(json::null_key());
+    }
+    if v.is_null()
+        && (call.func == AggFunc::StringAgg || !call.func.collects())
+        && call.func != AggFunc::CountStar
+    {
         return Ok(None);
     }
     Ok(Some((v, separator)))
@@ -2249,7 +2308,7 @@ impl Lead {
             Value::Bpchar(s) => bytes(crate::types::unpadded(s).as_bytes()),
             Value::Bytea(b) => bytes(b),
             Value::Uuid(u) => bytes(u),
-            Value::Numeric(_) | Value::Array(_) => (0, false),
+            Value::Numeric(_) | Value::Array(_) | Value::Json(_) | Value::Jsonb(_) => (0, false),
         };
         let bits = if key.desc { !bits } else { bits };
         (Self { class: 1, bits }, exact)
@@ -2947,7 +3006,11 @@ fn build_checked(
                 memory,
             ))
         }
-        Plan::ProjectSet { input, calls } => {
+        Plan::ProjectSet {
+            input,
+            calls,
+            outer,
+        } => {
             let args = calls.iter().flat_map(|c| &c.args);
             let need = need.split(input.width()).0.and(args);
             Box::new(ProjectSet {
@@ -2955,6 +3018,8 @@ fn build_checked(
                 calls: calls.clone(),
                 row: Vec::new(),
                 sets: Vec::new(),
+                outer: *outer,
+                unmatched: false,
             })
         }
         Plan::Sort { input, keys, top } => {

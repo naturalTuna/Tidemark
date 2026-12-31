@@ -194,6 +194,20 @@ impl Binder<'_> {
     fn serial_sequence(&mut self, table: &BExpr, column: &BExpr) -> Result<BExpr> {
         const NAME: &str = "pg_get_serial_sequence";
         self.reusable = false;
+        let known = |b: &BExpr| matches!(b.expr, Expr::Const(_) | Expr::Param(_));
+        if !known(table) || !known(column) {
+            // Another column for each row.
+            let text = |b: &BExpr| coerce(b.clone(), DataType::Text, Coercion::Implicit);
+            let concat = |l, r| Expr::Binary {
+                op: BinOp::Concat,
+                l: Box::new(l),
+                r: Box::new(r),
+            };
+            let between = Expr::Const(Value::Text(pgcatalog::owned_key("", "")));
+            let key = concat(concat(text(table)?, between), text(column)?);
+            let found = self.objects()?.owned_sequences().of(key);
+            return Ok(BExpr::known(found, DataType::Text));
+        }
         let given = (
             self.constant_text(NAME, table)?,
             self.constant_text(NAME, column)?,
@@ -257,6 +271,7 @@ impl Binder<'_> {
                 _ => "has_any_column_privilege",
             },
             values,
+            names: std::collections::HashMap::new(),
             missing: Missing::Null,
         };
         let table = match literal_text(&table) {

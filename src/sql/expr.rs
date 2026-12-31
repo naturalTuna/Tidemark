@@ -479,7 +479,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Bpchar(x), Value::Bpchar(y)) => unpadded(x).as_bytes().cmp(unpadded(y).as_bytes()),
         (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
-        (Value::Jsonb(x), Value::Jsonb(y)) => x.compare(y),
+        (Value::Jsonb(x), Value::Jsonb(y)) => x.part().compare(y.part()),
         (Value::Float8(x), Value::Float8(y)) => match (x.is_nan(), y.is_nan()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
@@ -747,7 +747,7 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
             | DataType::Int8
             | DataType::Float8
             | DataType::Numeric(_),
-        ) => super::json::to_scalar(*j, to, mode)?,
+        ) => super::json::to_scalar(j.part(), to, mode)?,
         (Value::Array(mut a), DataType::Array(e)) => {
             let ty = e.ty();
             for v in &mut a.items {

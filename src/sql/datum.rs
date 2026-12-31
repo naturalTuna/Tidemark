@@ -28,7 +28,7 @@ pub fn format_value(v: &Value) -> Option<String> {
         Value::Json(s) => s.clone(),
         Value::Jsonb(j) => {
             let mut out = String::new();
-            j.write(&mut out);
+            j.part().write(&mut out);
             out
         }
         Value::Array(a) => super::arrays::format_array(a),
@@ -626,7 +626,7 @@ pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
             json::check(s)?;
             Value::Json(s.to_owned())
         }
-        DataType::Jsonb => Value::Jsonb(Box::new(json::parse(s)?)),
+        DataType::Jsonb => Value::Jsonb(json::parse(s)?.into()),
         DataType::Array(elem) if elem.is_vector() => {
             let items = s.split_ascii_whitespace();
             let items = items.map(|i| parse_value(elem.ty(), i));

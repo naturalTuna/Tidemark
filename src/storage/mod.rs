@@ -10,6 +10,7 @@ pub mod local;
 pub(crate) mod mem;
 pub mod page;
 pub mod slotted;
+pub mod temp;
 
 pub use aligned::{AlignedBuf, ArenaBuf, IO_ALIGN, PageArena};
 pub use error::{Result, StorageError};

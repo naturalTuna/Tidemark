@@ -587,6 +587,20 @@ impl Numeric {
 
     /// Decodes a whole payload written by [`Numeric::encode`].
     pub fn decode(buf: &[u8]) -> Result<Numeric> {
+        let (mut n, digits) = Self::decode_head(buf)?;
+        if let Numeric::Finite(f) = &mut n {
+            f.digits = digits.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        }
+        Ok(n)
+    }
+
+    /// Whether [`Numeric::decode`] would succeed.
+    pub fn check(buf: &[u8]) -> Result<()> {
+        Self::decode_head(buf).map(drop)
+    }
+
+    /// The number without its digits, and these, checked.
+    fn decode_head(buf: &[u8]) -> Result<(Numeric, &[[u8; 2]])> {
         let corrupt = NumericError::Corrupt;
         let head = u16::from_le_bytes(
             buf.get(..2)
@@ -597,9 +611,9 @@ impl Numeric {
             SIGN_NAN | SIGN_PINF | SIGN_NINF if buf.len() != 2 || head & 0x0FFF != 0 => {
                 return Err(corrupt("special value with payload"));
             }
-            SIGN_NAN => return Ok(Numeric::NaN),
-            SIGN_PINF => return Ok(Numeric::PosInf),
-            SIGN_NINF => return Ok(Numeric::NegInf),
+            SIGN_NAN => return Ok((Numeric::NaN, &[])),
+            SIGN_PINF => return Ok((Numeric::PosInf, &[])),
+            SIGN_NINF => return Ok((Numeric::NegInf, &[])),
             _ => {}
         }
         let neg = match head & SIGN_MASK {
@@ -616,25 +630,21 @@ impl Numeric {
         if !rest.len().is_multiple_of(2) {
             return Err(corrupt("odd digit bytes"));
         }
-        let digits: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        if digits.iter().any(|&d| u32::from(d) >= NBASE)
-            || digits.first() == Some(&0)
-            || digits.last() == Some(&0)
+        let digits = rest.as_chunks::<2>().0;
+        if (digits.iter()).any(|&d| u32::from(u16::from_le_bytes(d)) >= NBASE)
+            || digits.first() == Some(&[0, 0])
+            || digits.last() == Some(&[0, 0])
             || (digits.is_empty() && (neg || weight != 0))
         {
             return Err(corrupt("digits not normalized"));
         }
-        Ok(Numeric::Finite(Finite {
+        let n = Numeric::Finite(Finite {
             neg,
             weight: i32::from(weight),
             dscale: i32::from(head & DSCALE_MASK),
-            digits,
-        }))
+            digits: Vec::new(),
+        });
+        Ok((n, digits))
     }
 
     /// PostgreSQL's binary send format (`numeric_send`): big-endian i16

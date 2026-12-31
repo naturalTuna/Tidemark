@@ -6,6 +6,7 @@
 
 pub mod array;
 pub mod json;
+pub mod jsonb;
 pub mod numeric;
 pub mod stored;
 pub mod varlena;
@@ -15,6 +16,7 @@ use std::fmt;
 
 pub use array::{Array, Elem};
 pub use json::Json;
+pub use jsonb::Jsonb;
 pub use numeric::{Numeric, NumericError};
 pub use stored::Stored;
 
@@ -146,7 +148,7 @@ pub enum Value {
     Bytea(Vec<u8>),
     /// Valid JSON.
     Json(String),
-    Jsonb(Box<Json>),
+    Jsonb(Jsonb),
     Array(Box<Array>),
     /// Of a column of variable length: compressed, or not in the row at all,
     /// and not read yet. Scans read what a statement looks at, so no
@@ -300,7 +302,7 @@ impl DataType {
                 Err(TypeError::ValueTooLarge { len: s.len() })
             }
             (DataType::Json, Value::Json(_)) => Ok(()),
-            (DataType::Jsonb, Value::Jsonb(j)) => match j.encoded_len() {
+            (DataType::Jsonb, Value::Jsonb(j)) => match j.as_bytes().len() {
                 len if len > varlena::MAX_VARLENA_LEN => Err(TypeError::ValueTooLarge { len }),
                 _ => Ok(()),
             },
@@ -353,7 +355,7 @@ impl DataType {
             (None, Value::Text(s) | Value::Bpchar(s)) => varlena::encoded_len(s.len()),
             (None, Value::Bytea(b)) => varlena::encoded_len(b.len()),
             (None, Value::Json(s)) => varlena::encoded_len(s.len()),
-            (None, Value::Jsonb(j)) => varlena::encoded_len(j.encoded_len()),
+            (None, Value::Jsonb(j)) => varlena::encoded_len(j.as_bytes().len()),
             (None, Value::Numeric(n)) => varlena::encoded_len(n.encoded_len()),
             (None, Value::Array(a)) => match self {
                 DataType::Array(e) => varlena::encoded_len(a.encoded_len(*e)),
@@ -384,11 +386,7 @@ impl DataType {
             Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => {
                 varlena::encode(s.as_bytes(), out)?;
             }
-            Value::Jsonb(j) => {
-                let mut payload = Vec::with_capacity(j.encoded_len());
-                j.encode(&mut payload);
-                varlena::encode(&payload, out)?;
-            }
+            Value::Jsonb(j) => varlena::encode(j.as_bytes(), out)?,
             Value::Uuid(u) => out.extend_from_slice(u),
             Value::Bytea(b) => varlena::encode(b, out)?,
             Value::Numeric(n) => {
@@ -435,6 +433,13 @@ impl DataType {
                 let text = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
                 s.clear();
                 s.push_str(text);
+                Ok(used)
+            }
+            (DataType::Jsonb, Value::Jsonb(j))
+                if buf.first().is_some_and(|&b| !stored::is_stored(b)) =>
+            {
+                let (data, used) = varlena::decode(buf)?;
+                j.read_into(data)?;
                 Ok(used)
             }
             // The usual types of numbers, in a place that held one before.
@@ -507,7 +512,7 @@ impl DataType {
         Ok(match self {
             DataType::Numeric(_) => Value::Numeric(Numeric::decode(data)?),
             DataType::Bytea => Value::Bytea(data.to_vec()),
-            DataType::Jsonb => Value::Jsonb(Box::new(Json::decode(data)?)),
+            DataType::Jsonb => Value::Jsonb(Jsonb::from_payload(data)?),
             DataType::Array(e) => Value::Array(Box::new(Array::decode(*e, data)?)),
             DataType::Char(_) => Value::Bpchar(text()?.to_owned()),
             DataType::Json => Value::Json(text()?.to_owned()),

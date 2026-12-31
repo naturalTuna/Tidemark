@@ -32,7 +32,8 @@ use super::btree::{BTree, BTreeError, ScanCursor};
 use super::tuple::Tid;
 use crate::storage::page::BlockNumber;
 use crate::storage::slotted::SlotId;
-use crate::types::{DataType, Json, Value};
+use crate::types::jsonb::{self, Kind};
+use crate::types::{DataType, Value};
 
 /// Longer keys are replaced by a hash (as in PostgreSQL's jsonb_ops).
 const LONGEST: usize = 125;
@@ -93,8 +94,8 @@ impl GinOps {
         let mut keys = Vec::new();
         match (self, v) {
             (_, Value::Null) => {}
-            (GinOps::Jsonb, Value::Jsonb(j)) => json_keys(j, true, &mut keys),
-            (GinOps::JsonbPath, Value::Jsonb(j)) => path_keys(j, HASH_START, &mut keys),
+            (GinOps::Jsonb, Value::Jsonb(j)) => json_keys(j.part(), true, &mut keys),
+            (GinOps::JsonbPath, Value::Jsonb(j)) => path_keys(j.part(), HASH_START, &mut keys),
             (GinOps::Array, Value::Array(a)) => {
                 let ty = element_type(ty)?;
                 for item in a.items.iter().filter(|i| !i.is_null()) {
@@ -188,19 +189,19 @@ fn hash(start: u64, bytes: &[u8]) -> u64 {
 
 /// `name`: whether a string counts as a name: an array's element, or the
 /// whole document (which `?` takes for an array with it).
-fn json_keys(j: &Json, name: bool, out: &mut Vec<Vec<u8>>) {
-    match j {
-        Json::Array(items) => items.iter().for_each(|i| json_keys(i, true, out)),
-        Json::Object(members) => {
-            for (k, v) in members.iter() {
+fn json_keys(j: jsonb::Part<'_>, name: bool, out: &mut Vec<Vec<u8>>) {
+    match j.kind {
+        Kind::Array(items) => items.for_each(|i| json_keys(i, true, out)),
+        Kind::Object(members) => {
+            for (k, v) in members {
                 out.push(text_key(NAME, k));
                 json_keys(v, false, out);
             }
         }
-        Json::String(s) if name => out.push(text_key(NAME, s)),
-        scalar => {
+        Kind::String(s) if name => out.push(text_key(NAME, s)),
+        _ => {
             let mut k = vec![SCALAR];
-            key::json_key(scalar, &mut k);
+            key::json_key(j, &mut k);
             out.push(short(k));
         }
     }
@@ -208,18 +209,18 @@ fn json_keys(j: &Json, name: bool, out: &mut Vec<Vec<u8>>) {
 
 /// `above`: the hash of the names on the way to `j`. Arrays do not count,
 /// so that `[1, 2]` has the key of `1`, which it contains.
-fn path_keys(j: &Json, above: u64, out: &mut Vec<Vec<u8>>) {
-    match j {
-        Json::Array(items) => items.iter().for_each(|i| path_keys(i, above, out)),
-        Json::Object(members) => {
-            for (k, v) in members.iter() {
+fn path_keys(j: jsonb::Part<'_>, above: u64, out: &mut Vec<Vec<u8>>) {
+    match j.kind {
+        Kind::Array(items) => items.for_each(|i| path_keys(i, above, out)),
+        Kind::Object(members) => {
+            for (k, v) in members {
                 // 0xFF is in no string, and starts no value.
                 path_keys(v, hash(hash(above, k.as_bytes()), &[0xFF]), out);
             }
         }
-        scalar => {
+        _ => {
             let mut k = Vec::new();
-            key::json_key(scalar, &mut k);
+            key::json_key(j, &mut k);
             let mut path = vec![PATH];
             path.extend_from_slice(&hash(above, &k).to_be_bytes());
             out.push(path);
@@ -443,7 +444,7 @@ mod tests {
     use crate::types::{Array, Elem};
 
     fn jsonb(s: &str) -> Value {
-        Value::Jsonb(Box::new(crate::types::json::parse(s).unwrap()))
+        Value::Jsonb(crate::types::json::parse(s).unwrap().into())
     }
 
     fn has_all(ops: GinOps, ty: DataType, doc: &Value, v: &Value) -> bool {
@@ -489,7 +490,7 @@ mod tests {
                 let (Value::Jsonb(a), Value::Jsonb(b)) = (&doc, &part) else {
                     unreachable!()
                 };
-                if a.contains(b) {
+                if a.part().contains(b.part()) {
                     found += 1;
                     for ops in [GinOps::Jsonb, GinOps::JsonbPath] {
                         assert!(has_all(ops, DataType::Jsonb, &doc, &part), "{d} @> {p}");

@@ -18,10 +18,10 @@
 //! in the directory it shares with the writer.
 
 use std::borrow::Cow;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -30,7 +30,8 @@ use parking_lot::Mutex;
 use super::error::{Result, SqlError, code};
 use super::exec::Row;
 use super::keys;
-use crate::types::{Array, Json, Numeric, Stored, TypeError, Value};
+use crate::storage::temp::unnamed_file;
+use crate::types::{Array, Jsonb, Numeric, Stored, TypeError, Value};
 
 /// The unit of the temporary file.
 const BLOCK: usize = 32 << 10;
@@ -293,7 +294,7 @@ const ALLOCATION: usize = 16;
 fn heap_size(v: &Value) -> usize {
     match v {
         Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => s.capacity() + ALLOCATION,
-        Value::Jsonb(j) => size_of::<Json>() + ALLOCATION + j.heap_size(),
+        Value::Jsonb(j) => j.heap_size() + ALLOCATION,
         Value::Bytea(b) => b.capacity() + ALLOCATION,
         Value::Stored(s) => s.as_bytes().len() + ALLOCATION,
         Value::Numeric(n) => n.encoded_len() + ALLOCATION,
@@ -326,33 +327,12 @@ pub fn row_size(row: &Row) -> usize {
         + row.iter().map(heap_size).sum::<usize>()
 }
 
-fn io_error(e: &io::Error, what: &str) -> SqlError {
+pub(super) fn io_error(e: &io::Error, what: &str) -> SqlError {
     let code = match e.raw_os_error() {
         Some(libc::ENOSPC | libc::EDQUOT) => code::DISK_FULL,
         _ => code::IO_ERROR,
     };
     SqlError::new(code, format!("{what}: {e}"))
-}
-
-/// A new file in `dir` that no name leads to.
-fn unnamed_file(dir: &Path) -> io::Result<File> {
-    let mut o = OpenOptions::new();
-    o.read(true).write(true).mode(0o600);
-    match o.clone().custom_flags(libc::O_TMPFILE).open(dir) {
-        // A file system or kernel without it.
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
-            ) => {}
-        r => return r,
-    }
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("tidemark-tmp-{}-{n}", std::process::id()));
-    let file = o.create_new(true).open(&path)?;
-    std::fs::remove_file(&path)?;
-    Ok(file)
 }
 
 /// The temporary file of a statement.
@@ -893,8 +873,8 @@ fn encode(v: &Value, out: &mut Vec<u8>) {
         Value::Stored(s) => bytes(17, s.as_bytes(), out),
         Value::Jsonb(j) => {
             out.push(16);
-            out.extend_from_slice(&(j.encoded_len() as u32).to_le_bytes());
-            j.encode(out);
+            out.extend_from_slice(&(j.as_bytes().len() as u32).to_le_bytes());
+            out.extend_from_slice(j.as_bytes());
         }
         Value::Numeric(n) => {
             out.push(13);
@@ -955,7 +935,7 @@ fn decode(buf: &mut &[u8]) -> Result<Value> {
         17 => Value::Stored(Stored::decode(&bytes(buf)?)?),
         16 => {
             let len = u32::from_le_bytes(take_array(buf)?);
-            Value::Jsonb(Box::new(Json::decode(take(buf, len as usize)?)?))
+            Value::Jsonb(Jsonb::from_payload(take(buf, len as usize)?)?)
         }
         14 => {
             let vector = take_array::<1>(buf)? != [0];
@@ -1167,7 +1147,7 @@ mod tests {
             any::<i64>().prop_map(Value::TimestampTz),
             any::<[u8; 16]>().prop_map(Value::Uuid),
             "[a-c]{0,3}".prop_map(Value::Json),
-            crate::types::json::tests::any_json().prop_map(|j| Value::Jsonb(Box::new(j))),
+            crate::types::json::tests::any_json().prop_map(|j| Value::Jsonb(j.into())),
             ".{0,40}".prop_map(Value::Text),
             ".{0,9}".prop_map(Value::Bpchar),
             prop::collection::vec(any::<u8>(), 0..50).prop_map(Value::Bytea),

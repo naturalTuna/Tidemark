@@ -7,8 +7,9 @@
 use super::datum::format_value;
 use super::error::{Result, SqlError, code};
 use super::expr::{CastMode, Func, cast};
-use crate::types::json::{MAX_DEPTH, Members, Parts, parts, quote};
-use crate::types::{Array, DataType, Json, Value};
+use crate::types::json::{MAX_DEPTH, Parts, parts, quote};
+use crate::types::jsonb::{Kind, Part};
+use crate::types::{Array, DataType, Json, Jsonb, Value};
 
 fn error(code: &'static str, message: impl Into<String>) -> SqlError {
     SqlError::new(code, message)
@@ -22,14 +23,14 @@ fn invalid(message: impl Into<String>) -> SqlError {
 #[derive(Clone, Copy)]
 pub enum Doc<'a> {
     Text(&'a str),
-    Tree(&'a Json),
+    Tree(Part<'a>),
 }
 
 impl<'a> Doc<'a> {
     pub fn of(v: &'a Value) -> Option<Self> {
         match v {
             Value::Json(s) => Some(Doc::Text(s.trim_ascii())),
-            Value::Jsonb(j) => Some(Doc::Tree(j)),
+            Value::Jsonb(j) => Some(Doc::Tree(j.part())),
             _ => None,
         }
     }
@@ -38,17 +39,12 @@ impl<'a> Doc<'a> {
     fn value(self) -> Value {
         match self {
             Doc::Text(s) => Value::Json(s.to_owned()),
-            Doc::Tree(j) => Value::Jsonb(Box::new(j.clone())),
+            Doc::Tree(j) => Value::Jsonb(j.into()),
         }
     }
 
     /// What `->>` gives: a string without its quotes, NULL for null.
     fn text(self) -> Result<Value> {
-        let written = |j: &Json| {
-            let mut out = String::new();
-            j.write(&mut out);
-            Value::Text(out)
-        };
         Ok(match self {
             Doc::Text("null") => Value::Null,
             Doc::Text(s) if s.starts_with('"') => match crate::types::json::parse(s)? {
@@ -56,9 +52,15 @@ impl<'a> Doc<'a> {
                 _ => return Err(SqlError::internal("json string")),
             },
             Doc::Text(s) => Value::Text(s.to_owned()),
-            Doc::Tree(Json::Null) => Value::Null,
-            Doc::Tree(Json::String(s)) => Value::Text(s.clone()),
-            Doc::Tree(j) => written(j),
+            Doc::Tree(j) => match j.kind {
+                Kind::Null => Value::Null,
+                Kind::String(s) => Value::Text(s.to_owned()),
+                _ => {
+                    let mut out = String::new();
+                    j.write(&mut out);
+                    Value::Text(out)
+                }
+            },
         })
     }
 
@@ -79,8 +81,10 @@ impl<'a> Doc<'a> {
     /// The elements of an array.
     pub fn items(self) -> Result<Option<Vec<Doc<'a>>>> {
         Ok(match self {
-            Doc::Tree(Json::Array(a)) => Some(a.iter().map(Doc::Tree).collect()),
-            Doc::Tree(_) => None,
+            Doc::Tree(j) => match j.kind {
+                Kind::Array(a) => Some(a.map(Doc::Tree).collect()),
+                _ => None,
+            },
             Doc::Text(s) => match parts(s)? {
                 Parts::Array(a) => Some(a.into_iter().map(Doc::Text).collect()),
                 _ => None,
@@ -90,10 +94,12 @@ impl<'a> Doc<'a> {
 
     /// The members of an object.
     pub fn members(self) -> Result<Option<Vec<(String, Doc<'a>)>>> {
-        let tree = |(k, v): (&str, &'a Json)| (k.to_owned(), Doc::Tree(v));
+        let tree = |(k, v): (&str, Part<'a>)| (k.to_owned(), Doc::Tree(v));
         Ok(match self {
-            Doc::Tree(Json::Object(m)) => Some(m.iter().map(tree).collect()),
-            Doc::Tree(_) => None,
+            Doc::Tree(j) => match j.kind {
+                Kind::Object(m) => Some(m.map(tree).collect()),
+                _ => None,
+            },
             Doc::Text(s) => match parts(s)? {
                 Parts::Object(m) => Some(m.into_iter().map(|(k, v)| (k, Doc::Text(v))).collect()),
                 _ => None,
@@ -103,8 +109,8 @@ impl<'a> Doc<'a> {
 
     fn member(self, key: &str) -> Result<Option<Doc<'a>>> {
         if let Doc::Tree(j) = self {
-            return Ok(match j {
-                Json::Object(m) => m.get(key).map(Doc::Tree),
+            return Ok(match j.kind {
+                Kind::Object(m) => m.get(key).map(Doc::Tree),
                 _ => None,
             });
         }
@@ -115,11 +121,11 @@ impl<'a> Doc<'a> {
     /// Element `i` of an array, from its end if negative.
     fn item(self, i: i32) -> Result<Option<Doc<'a>>> {
         if let Doc::Tree(j) = self {
-            return Ok(match j {
-                Json::Array(a) => index(i, a.len()).map(|i| Doc::Tree(&a[i])),
-                Json::Object(_) => None,
+            return Ok(match j.kind {
+                Kind::Array(mut a) => index(i, a.len()).and_then(|i| a.nth(i)).map(Doc::Tree),
+                Kind::Object(_) => None,
                 // jsonb has a scalar as an array of one.
-                j => index(i, 1).map(|_| Doc::Tree(j)),
+                _ => index(i, 1).map(|_| Doc::Tree(j)),
             });
         }
         let items = self.items()?.unwrap_or_default();
@@ -150,14 +156,14 @@ impl<'a> Doc<'a> {
     }
 }
 
-fn type_name(j: &Json) -> &'static str {
-    match j {
-        Json::Null => "null",
-        Json::Bool(_) => "boolean",
-        Json::Number(_) => "number",
-        Json::String(_) => "string",
-        Json::Array(_) => "array",
-        Json::Object(_) => "object",
+fn type_name(j: Part<'_>) -> &'static str {
+    match j.kind {
+        Kind::Null => "null",
+        Kind::Bool(_) => "boolean",
+        Kind::Number(_) => "number",
+        Kind::String(_) => "string",
+        Kind::Array(_) => "array",
+        Kind::Object(_) => "object",
     }
 }
 
@@ -169,14 +175,14 @@ fn index(i: i32, len: usize) -> Option<usize> {
 }
 
 /// A jsonb value as the number or boolean that it is.
-pub fn to_scalar(j: Json, to: DataType, mode: CastMode) -> Result<Value> {
-    match j {
-        Json::Null => Ok(Value::Null),
-        Json::Bool(b) if to == DataType::Bool => Ok(Value::Bool(b)),
-        Json::Number(n) if to != DataType::Bool => cast(Value::Numeric(n), to, mode),
-        j => Err(invalid(format!(
+pub fn to_scalar(j: Part<'_>, to: DataType, mode: CastMode) -> Result<Value> {
+    match j.kind {
+        Kind::Null => Ok(Value::Null),
+        Kind::Bool(b) if to == DataType::Bool => Ok(Value::Bool(b)),
+        Kind::Number(n) if to != DataType::Bool => cast(Value::Numeric(n.get()), to, mode),
+        _ => Err(invalid(format!(
             "cannot cast jsonb {} to type {to}",
-            match type_name(&j) {
+            match type_name(j) {
                 "number" => "numeric",
                 name => name,
             }
@@ -193,7 +199,7 @@ fn write(v: &Value, out: &mut String) {
         Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Json(_) => out.push_str(&text()),
         Value::Float8(x) if x.is_finite() => out.push_str(&text()),
         Value::Numeric(n) if n.is_finite() => out.push_str(&text()),
-        Value::Jsonb(j) => j.write(out),
+        Value::Jsonb(j) => j.part().write(out),
         Value::Array(a) => {
             out.push('[');
             for (i, v) in a.items.iter().enumerate() {
@@ -416,10 +422,6 @@ fn change(j: &mut Json, path: &[Value], level: usize, what: Change) -> Result<()
     Ok(())
 }
 
-fn is_scalar(j: &Json) -> bool {
-    !matches!(j, Json::Array(_) | Json::Object(_))
-}
-
 /// A changed value, unless it got too deep to be read again.
 fn result(j: Json) -> Result<Value> {
     fn depth(j: &Json) -> usize {
@@ -432,17 +434,7 @@ fn result(j: Json) -> Result<Value> {
     if depth(&j) > MAX_DEPTH {
         return Err(crate::types::json::JsonError::Depth.into());
     }
-    Ok(Value::Jsonb(Box::new(j)))
-}
-
-/// `j ? key`
-fn exists(j: &Json, key: &str) -> bool {
-    let is_key = |j: &Json| matches!(j, Json::String(s) if s == key);
-    match j {
-        Json::Object(m) => m.get(key).is_some(),
-        Json::Array(a) => a.iter().any(is_key),
-        j => is_key(j),
-    }
+    Ok(Value::Jsonb(j.into()))
 }
 
 fn texts(a: &Array) -> impl Iterator<Item = &str> {
@@ -452,14 +444,14 @@ fn texts(a: &Array) -> impl Iterator<Item = &str> {
     })
 }
 
-fn delete_keys(j: &Json, gone: &dyn Fn(&str) -> bool) -> Result<Value> {
-    let mut j = j.clone();
+fn delete_keys(j: &Jsonb, gone: &dyn Fn(&str) -> bool) -> Result<Value> {
+    let mut j = j.tree()?;
     match &mut j {
         Json::Object(m) => m.retain(|k, _| !gone(k)),
         Json::Array(a) => a.retain(|i| !matches!(i, Json::String(s) if gone(s))),
         _ => return Err(invalid("cannot delete from scalar")),
     }
-    Ok(Value::Jsonb(Box::new(j)))
+    Ok(Value::Jsonb(j.into()))
 }
 
 fn found(d: Option<Doc<'_>>) -> Value {
@@ -481,21 +473,17 @@ pub fn call(f: Func, args: &[Value]) -> Result<Option<Value>> {
         (Func::JsonGetText, [_, Int4(i)], Some(d)) => found_text(d.item(*i)?)?,
         (Func::JsonPath, [_, Arr(p)], Some(d)) => found(d.at(p)?),
         (Func::JsonPathText, [_, Arr(p)], Some(d)) => found_text(d.at(p)?)?,
-        (Func::JsonContains, [Jsonb(a), Jsonb(b)], _) => Bool(a.contains(b)),
-        (Func::JsonExists, [Jsonb(j), Text(k)], _) => Bool(exists(j, k)),
-        (Func::JsonExistsAny, [Jsonb(j), Arr(k)], _) => Bool(texts(k).any(|k| exists(j, k))),
-        (Func::JsonExistsAll, [Jsonb(j), Arr(k)], _) => Bool(texts(k).all(|k| exists(j, k))),
+        (Func::JsonContains, [Jsonb(a), Jsonb(b)], _) => Bool(a.part().contains(b.part())),
+        (Func::JsonExists, [Jsonb(j), Text(k)], _) => Bool(j.part().has_key(k)),
+        (Func::JsonExistsAny, [Jsonb(j), Arr(k)], _) => Bool(texts(k).any(|k| j.part().has_key(k))),
+        (Func::JsonExistsAll, [Jsonb(j), Arr(k)], _) => Bool(texts(k).all(|k| j.part().has_key(k))),
         (Func::JsonConcat, [Jsonb(a), Jsonb(b)], _) => {
-            let items = |j: &Json| match j {
-                Json::Array(a) => a.clone(),
-                j => vec![j.clone()],
+            let items = |j: Json| match j {
+                Json::Array(a) => a,
+                j => vec![j],
             };
-            result(match (&**a, &**b) {
-                (Json::Object(a), Json::Object(b)) => {
-                    let all = a.iter().chain(b.iter());
-                    let all = all.map(|(k, v)| (k.to_owned(), v.clone()));
-                    Json::Object(Members::new(all.collect()))
-                }
+            result(match (a.tree()?, b.tree()?) {
+                (Json::Object(a), Json::Object(b)) => Json::Object(a.merge(b)),
                 (a, b) => Json::Array([items(a), items(b)].concat()),
             })?
         }
@@ -503,13 +491,12 @@ pub fn call(f: Func, args: &[Value]) -> Result<Option<Value>> {
         (Func::JsonDelete, [Jsonb(j), Arr(k)], _) => {
             delete_keys(j, &|key| texts(k).any(|k| k == key))?
         }
-        (Func::JsonDelete, [Jsonb(j), Int4(i)], _) => match &**j {
-            Json::Array(a) => {
-                let mut a = a.clone();
+        (Func::JsonDelete, [Jsonb(j), Int4(i)], _) => match j.tree()? {
+            Json::Array(mut a) => {
                 if let Some(i) = index(*i, a.len()) {
                     a.remove(i);
                 }
-                Jsonb(Box::new(Json::Array(a)))
+                Jsonb(Json::Array(a).into())
             }
             Json::Object(_) => {
                 return Err(invalid("cannot delete from object using integer index"));
@@ -517,21 +504,21 @@ pub fn call(f: Func, args: &[Value]) -> Result<Option<Value>> {
             _ => return Err(invalid("cannot delete from scalar")),
         },
         (Func::JsonDeletePath, [Jsonb(j), Arr(path)], _) => {
-            if is_scalar(j) {
+            if j.part().is_scalar() {
                 return Err(invalid("cannot delete path in scalar"));
             }
-            let mut j = j.clone();
+            let mut j = j.tree()?;
             if !path.items.is_empty() {
                 change(&mut j, &path.items, 0, Change::Delete)?;
             }
-            Jsonb(j)
+            Jsonb(j.into())
         }
         (Func::JsonbSet | Func::JsonbInsert, [Jsonb(j), Arr(path), Jsonb(v), rest @ ..], _) => {
-            if is_scalar(j) {
+            if j.part().is_scalar() {
                 return Err(invalid("cannot set path in scalar"));
             }
-            let mut j = (**j).clone();
-            let v = (**v).clone();
+            let mut j = j.tree()?;
+            let v = v.tree()?;
             let what = match f {
                 Func::JsonbSet => Change::Set(v, rest.first() != Some(&Bool(false))),
                 _ => Change::Insert(v, rest.first() == Some(&Bool(true))),
@@ -542,16 +529,16 @@ pub fn call(f: Func, args: &[Value]) -> Result<Option<Value>> {
             result(j)?
         }
         (Func::JsonStripNulls, [Jsonb(j)], _) => {
-            let mut j = j.clone();
+            let mut j = j.tree()?;
             strip_nulls(&mut j);
-            Jsonb(j)
+            Jsonb(j.into())
         }
         (Func::JsonStripNulls, [Value::Json(s)], _) => {
             let mut out = String::new();
             strip_text(s, &mut out)?;
             Value::Json(out)
         }
-        (Func::JsonbPretty, [Jsonb(j)], _) => Text(j.pretty()),
+        (Func::JsonbPretty, [Jsonb(j)], _) => Text(j.part().pretty()),
         (Func::JsonTypeof, [_], Some(d)) => Text(d.type_name().to_owned()),
         (Func::JsonArrayLength, [_], Some(d)) => match (d.items()?, d.type_name()) {
             (Some(a), _) => Int4(i32::try_from(a.len()).unwrap_or(i32::MAX)),

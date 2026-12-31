@@ -1,5 +1,6 @@
 //! JSON: the checks of the `json` type, which keeps its text as given, and
-//! the values of `jsonb`, which keeps what the text says.
+//! the values of `jsonb`, which keeps what the text says: here as a tree, to
+//! make and change them. They are read as they are stored ([`super::jsonb`]).
 //!
 //! A jsonb value is stored as a varlena: a tag byte for each value, then for
 //! a number or a string its length and bytes, for an array the number of its
@@ -33,14 +34,14 @@ pub enum Json {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Members(Vec<(String, Json)>);
 
-fn key_order(a: &str, b: &str) -> Ordering {
-    (a.len().cmp(&b.len())).then_with(|| a.as_bytes().cmp(b.as_bytes()))
+pub(super) fn key_order(a: &[u8], b: &[u8]) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
 impl Members {
     /// Of members in any order; the last of several with one key counts.
     pub fn new(mut members: Vec<(String, Json)>) -> Self {
-        members.sort_by(|a, b| key_order(&a.0, &b.0));
+        members.sort_by(|a, b| key_order(a.0.as_bytes(), b.0.as_bytes()));
         // `dedup_by` drops its first argument, the later one.
         members.dedup_by(|later, earlier| {
             let same = later.0 == earlier.0;
@@ -53,7 +54,8 @@ impl Members {
     }
 
     fn find(&self, key: &str) -> std::result::Result<usize, usize> {
-        self.0.binary_search_by(|(k, _)| key_order(k, key))
+        self.0
+            .binary_search_by(|(k, _)| key_order(k.as_bytes(), key.as_bytes()))
     }
 
     pub fn get(&self, key: &str) -> Option<&Json> {
@@ -73,6 +75,12 @@ impl Members {
 
     pub fn remove(&mut self, key: &str) -> Option<Json> {
         self.find(key).ok().map(|i| self.0.remove(i).1)
+    }
+
+    /// Of both; where they have the same key, that of `other`.
+    pub fn merge(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        Self::new(self.0)
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&str, &mut Json) -> bool) {
@@ -521,163 +529,7 @@ pub fn quote(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// How a value is written.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    /// As jsonb is: `{"a": [1, 2]}`.
-    Usual,
-    /// jsonb_pretty(): indented by this many levels.
-    Pretty(usize),
-}
-
 impl Json {
-    pub fn write(&self, out: &mut String) {
-        self.write_in(Layout::Usual, out);
-    }
-
-    /// jsonb_pretty()
-    pub fn pretty(&self) -> String {
-        let mut out = String::new();
-        self.write_in(Layout::Pretty(0), &mut out);
-        out
-    }
-
-    fn write_in(&self, layout: Layout, out: &mut String) {
-        let inner = match layout {
-            Layout::Usual => Layout::Usual,
-            Layout::Pretty(n) => Layout::Pretty(n + 1),
-        };
-        // What stands before item `i`, and after the last.
-        let before = |i: usize, out: &mut String| match layout {
-            Layout::Usual if i > 0 => out.push_str(", "),
-            Layout::Usual => {}
-            Layout::Pretty(n) => {
-                out.push_str(if i > 0 { ",\n" } else { "\n" });
-                out.extend(std::iter::repeat_n("    ", n + 1));
-            }
-        };
-        let after = |out: &mut String| {
-            if let Layout::Pretty(n) = layout {
-                out.push('\n');
-                out.extend(std::iter::repeat_n("    ", n));
-            }
-        };
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::Number(n) => drop(write!(out, "{n}")),
-            Json::String(s) => quote(s, out),
-            Json::Array(items) => {
-                out.push('[');
-                for (i, v) in items.iter().enumerate() {
-                    before(i, out);
-                    v.write_in(inner, out);
-                }
-                after(out);
-                out.push(']');
-            }
-            Json::Object(members) => {
-                out.push('{');
-                for (i, (k, v)) in members.iter().enumerate() {
-                    before(i, out);
-                    quote(k, out);
-                    out.push_str(": ");
-                    v.write_in(inner, out);
-                }
-                after(out);
-                out.push('}');
-            }
-        }
-    }
-
-    /// The bytes it takes in memory besides itself, about.
-    pub fn heap_size(&self) -> usize {
-        const ALLOCATION: usize = 16;
-        match self {
-            Json::Null | Json::Bool(_) => 0,
-            Json::Number(n) => ALLOCATION + n.encoded_len(),
-            Json::String(s) => ALLOCATION + s.capacity(),
-            Json::Array(items) => {
-                let inside: usize = items.iter().map(Json::heap_size).sum();
-                ALLOCATION + items.capacity() * size_of::<Json>() + inside
-            }
-            Json::Object(m) => {
-                let size = |(k, v): &(String, Json)| ALLOCATION + k.capacity() + v.heap_size();
-                let inside: usize = m.0.iter().map(size).sum();
-                ALLOCATION + m.0.capacity() * size_of::<(String, Json)>() + inside
-            }
-        }
-    }
-
-    /// PostgreSQL's order of values: null, strings, numbers, booleans,
-    /// arrays, objects; larger containers above smaller ones. For its old
-    /// indexes' sake an empty array that is a whole value is below all.
-    pub fn compare(&self, other: &Json) -> Ordering {
-        let empty = |j: &Json| matches!(j, Json::Array(a) if a.is_empty());
-        match (empty(self), empty(other)) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => self.compare_part(other),
-        }
-    }
-
-    fn compare_part(&self, other: &Json) -> Ordering {
-        let class = |j: &Json| match j {
-            Json::Null => 0,
-            Json::String(_) => 1,
-            Json::Number(_) => 2,
-            Json::Bool(_) => 3,
-            Json::Array(_) => 4,
-            Json::Object(_) => 5,
-        };
-        match (self, other) {
-            (Json::String(a), Json::String(b)) => a.as_bytes().cmp(b.as_bytes()),
-            (Json::Number(a), Json::Number(b)) => a.cmp(b),
-            (Json::Bool(a), Json::Bool(b)) => a.cmp(b),
-            (Json::Array(a), Json::Array(b)) => a.len().cmp(&b.len()).then_with(|| {
-                let mut parts = a.iter().zip(b).map(|(a, b)| a.compare_part(b));
-                parts.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
-            }),
-            (Json::Object(a), Json::Object(b)) => a.len().cmp(&b.len()).then_with(|| {
-                let part = |((k, v), (l, w)): ((&str, &Json), (&str, &Json))| {
-                    (k.as_bytes().cmp(l.as_bytes())).then_with(|| v.compare_part(w))
-                };
-                let mut parts = a.iter().zip(b.iter()).map(part);
-                parts.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
-            }),
-            _ => class(self).cmp(&class(other)),
-        }
-    }
-
-    fn same(&self, other: &Json) -> bool {
-        self.compare_part(other) == Ordering::Equal
-    }
-
-    /// `self @> other`
-    pub fn contains(&self, other: &Json) -> bool {
-        match (self, other) {
-            // An array contains a value of its own.
-            (
-                Json::Array(items),
-                Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_),
-            ) => items.iter().any(|i| i.same(other)),
-            _ => self.contains_part(other),
-        }
-    }
-
-    fn contains_part(&self, other: &Json) -> bool {
-        match (self, other) {
-            (Json::Object(a), Json::Object(b)) => {
-                (b.iter()).all(|(k, want)| a.get(k).is_some_and(|have| have.contains_part(want)))
-            }
-            (Json::Array(a), Json::Array(b)) => {
-                (b.iter()).all(|want| a.iter().any(|have| have.contains_part(want)))
-            }
-            _ => self.same(other),
-        }
-    }
-
     /// Appends the stored form.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -733,13 +585,13 @@ impl Json {
     }
 }
 
-const NULL: u8 = 0;
-const FALSE: u8 = 1;
-const TRUE: u8 = 2;
-const NUMBER: u8 = 3;
-const STRING: u8 = 4;
-const ARRAY: u8 = 5;
-const OBJECT: u8 = 6;
+pub(super) const NULL: u8 = 0;
+pub(super) const FALSE: u8 = 1;
+pub(super) const TRUE: u8 = 2;
+pub(super) const NUMBER: u8 = 3;
+pub(super) const STRING: u8 = 4;
+pub(super) const ARRAY: u8 = 5;
+pub(super) const OBJECT: u8 = 6;
 
 fn put_len(mut n: usize, out: &mut Vec<u8>) {
     while n >= 0x80 {
@@ -758,13 +610,13 @@ fn put_str(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn take_byte(buf: &mut &[u8]) -> Result<u8> {
+pub(super) fn take_byte(buf: &mut &[u8]) -> Result<u8> {
     let (b, rest) = buf.split_first().ok_or(TypeError::Truncated)?;
     *buf = rest;
     Ok(*b)
 }
 
-fn take_len(buf: &mut &[u8]) -> Result<usize> {
+pub(super) fn take_len(buf: &mut &[u8]) -> Result<usize> {
     let mut n = 0;
     for shift in [0, 7, 14, 21, 28] {
         let b = take_byte(buf)?;
@@ -776,7 +628,7 @@ fn take_len(buf: &mut &[u8]) -> Result<usize> {
     Err(TypeError::Corrupt("jsonb length"))
 }
 
-fn take_bytes<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
+pub(super) fn take_bytes<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
     let n = take_len(buf)?;
     let (b, rest) = buf.split_at_checked(n).ok_or(TypeError::Truncated)?;
     *buf = rest;
@@ -813,7 +665,7 @@ fn take_value(buf: &mut &[u8], depth: usize) -> Result<Json> {
             let n = count(buf)?;
             let member = |_| Ok((take_string(buf)?, take_value(buf, depth + 1)?));
             let members = (0..n).map(member).collect::<Result<Vec<_>>>()?;
-            if !members.is_sorted_by(|a, b| key_order(&a.0, &b.0).is_lt()) {
+            if !members.is_sorted_by(|a, b| key_order(a.0.as_bytes(), b.0.as_bytes()).is_lt()) {
                 return Err(TypeError::Corrupt("jsonb keys"));
             }
             Json::Object(Members(members))
@@ -825,14 +677,21 @@ fn take_value(buf: &mut &[u8], depth: usize) -> Result<Json> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::types::Jsonb;
     use proptest::prelude::*;
 
-    fn text(s: &str) -> String {
+    fn written(j: &Json) -> String {
         let mut out = String::new();
-        parse(s)
-            .unwrap_or_else(|e| panic!("{s}: {e:?}"))
-            .write(&mut out);
+        Jsonb::from(j).part().write(&mut out);
         out
+    }
+
+    fn compare(a: &Json, b: &Json) -> Ordering {
+        Jsonb::from(a).part().compare(Jsonb::from(b).part())
+    }
+
+    fn text(s: &str) -> String {
+        written(&parse(s).unwrap_or_else(|e| panic!("{s}: {e:?}")))
     }
 
     #[test]
@@ -900,7 +759,9 @@ pub(crate) mod tests {
         let mut b = Vec::new();
         v.encode(&mut b);
         assert_eq!(Json::decode(&b).unwrap(), v);
-        assert_eq!(v.compare(&v.clone()), Ordering::Equal);
+        assert_eq!(compare(&v, &v), Ordering::Equal);
+        assert_eq!(Jsonb::from_payload(&b).unwrap().tree().unwrap(), v);
+        assert_eq!(parse(&written(&v)).unwrap(), v);
         assert_eq!(parse(&deep(MAX_DEPTH + 1)), Err(JsonError::Depth));
         assert_eq!(check(&"[".repeat(1_000_000)), Err(JsonError::Depth));
     }
@@ -925,12 +786,16 @@ pub(crate) mod tests {
         assert_eq!(b.len(), v.encoded_len());
         for n in 0..b.len() {
             assert!(Json::decode(&b[..n]).is_err(), "{n}");
+            assert!(Jsonb::from_payload(&b[..n]).is_err(), "{n}");
         }
         for bad in [&[9][..], &[ARRAY, 0xFF, 0xFF, 0xFF, 0x7F, 0], &[NULL, NULL]] {
             assert!(Json::decode(bad).is_err());
+            assert!(Jsonb::from_payload(bad).is_err());
         }
         // Keys out of order would not be found.
-        assert!(Json::decode(&[OBJECT, 2, 1, b'b', NULL, 1, b'a', NULL]).is_err());
+        let unordered = [OBJECT, 2, 1, b'b', NULL, 1, b'a', NULL];
+        assert!(Json::decode(&unordered).is_err());
+        assert!(Jsonb::from_payload(&unordered).is_err());
     }
 
     /// Small values that are often alike.
@@ -953,24 +818,78 @@ pub(crate) mod tests {
     proptest! {
         #[test]
         fn roundtrip(v in any_json()) {
-            let mut s = String::new();
-            v.write(&mut s);
+            let s = written(&v);
+            let stored = Jsonb::from(&v);
             prop_assert_eq!(&parse(&s).unwrap(), &v);
-            prop_assert_eq!(&parse(&v.pretty()).unwrap(), &v);
+            prop_assert_eq!(&parse(&stored.part().pretty()).unwrap(), &v);
             check(&s).unwrap();
             let mut b = Vec::new();
             v.encode(&mut b);
             prop_assert_eq!(b.len(), v.encoded_len());
             prop_assert_eq!(&Json::decode(&b).unwrap(), &v);
-            prop_assert!(v.contains(&v));
+            prop_assert_eq!(&Jsonb::from_payload(&b).unwrap(), &stored);
+            prop_assert_eq!(&stored.tree().unwrap(), &v);
+            prop_assert!(stored.part().contains(stored.part()));
+        }
+
+        /// Damage is found when a value is read, or does no harm.
+        #[test]
+        fn a_damaged_value_is_an_error_or_a_value(
+            v in any_json(),
+            at in any::<proptest::sample::Index>(),
+            byte in any::<u8>(),
+        ) {
+            let mut b = Jsonb::from(&v).as_bytes().to_vec();
+            let i = at.index(b.len());
+            b[i] = byte;
+            let read = Jsonb::from_payload(&b);
+            prop_assert_eq!(read.is_ok(), Json::decode(&b).is_ok());
+            if let Ok(j) = read {
+                prop_assert!(j.part().contains(j.part()));
+                prop_assert_eq!(j.part().compare(j.part()), Ordering::Equal);
+            }
+        }
+
+        /// Reading in place answers as looking through the tree does.
+        #[test]
+        fn containment_is_that_of_the_trees(a in any_json(), b in any_json()) {
+            fn same(a: &Json, b: &Json) -> bool {
+                compare(a, b) == Ordering::Equal
+            }
+            fn inside(a: &Json, b: &Json) -> bool {
+                match (a, b) {
+                    (Json::Object(a), Json::Object(b)) => {
+                        b.iter().all(|(k, w)| a.get(k).is_some_and(|h| inside(h, w)))
+                    }
+                    (Json::Array(a), Json::Array(b)) => {
+                        b.iter().all(|w| a.iter().any(|h| inside(h, w)))
+                    }
+                    _ => same(a, b),
+                }
+            }
+            let scalar = !matches!(b, Json::Array(_) | Json::Object(_));
+            let want = match &a {
+                Json::Array(items) if scalar => items.iter().any(|i| same(i, &b)),
+                _ => inside(&a, &b),
+            };
+            let (x, y) = (Jsonb::from(&a), Jsonb::from(&b));
+            prop_assert_eq!(x.part().contains(y.part()), want);
+            for key in ["", "a", "b", "ab"] {
+                let want = match &a {
+                    Json::Object(m) => m.get(key).is_some(),
+                    Json::Array(v) => v.contains(&Json::String(key.to_owned())),
+                    j => *j == Json::String(key.to_owned()),
+                };
+                prop_assert_eq!(x.part().has_key(key), want);
+            }
         }
 
         #[test]
         fn the_order_is_total(a in any_json(), b in any_json(), c in any_json()) {
-            prop_assert_eq!(a.compare(&b), b.compare(&a).reverse());
+            prop_assert_eq!(compare(&a, &b), compare(&b, &a).reverse());
             let mut v = [a, b, c];
-            v.sort_by(Json::compare);
-            prop_assert!(v[0].compare(&v[2]).is_le());
+            v.sort_by(compare);
+            prop_assert!(compare(&v[0], &v[2]).is_le());
         }
     }
 }

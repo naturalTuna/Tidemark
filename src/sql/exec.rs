@@ -263,7 +263,7 @@ fn group_key_value(v: &Value, out: &mut Vec<u8>) {
             Value::Jsonb(j) => {
                 // As for numbers.
                 out.push(16);
-                crate::access::btree::key::json_key(j, out);
+                crate::access::btree::key::json_key(j.part(), out);
             }
             // Not read, so not grouped by either.
             Value::Stored(s) => {

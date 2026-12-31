@@ -1202,7 +1202,12 @@ impl Operator for NestedLoop {
 
 /// The hash table of a join.
 struct JoinTable {
-    rows: Vec<Row>,
+    /// The columns of the right input that anyone reads, and its width.
+    columns: Vec<usize>,
+    width: usize,
+    /// The values of these columns, row after row: a vector for each row, with
+    /// places for the other columns, would take several times the memory.
+    values: Vec<Value>,
     /// Which rows have matched (kept only for a join that returns the
     /// others at the end), and the next one to look at then.
     matched: Vec<bool>,
@@ -1220,9 +1225,12 @@ struct JoinTable {
 const NO_ROW: usize = usize::MAX;
 
 impl JoinTable {
-    fn new(memory: &Memory) -> Self {
+    fn new(memory: &Memory, read: &Need) -> Self {
+        let columns = read.0.iter().enumerate().filter(|(_, r)| **r);
         Self {
-            rows: Vec::new(),
+            columns: columns.map(|(i, _)| i).collect(),
+            width: read.0.len(),
+            values: Vec::new(),
             matched: Vec::new(),
             pos: 0,
             keys: KeySet::default(),
@@ -1233,8 +1241,31 @@ impl JoinTable {
         }
     }
 
+    fn len(&self) -> usize {
+        self.next.len()
+    }
+
+    /// The values kept of row `i`.
+    fn row(&self, i: usize) -> &[Value] {
+        let n = self.columns.len();
+        &self.values[i * n..(i + 1) * n]
+    }
+
+    /// Appends row `i` to `out`, with NULL in the columns nobody reads.
+    fn append(&self, i: usize, out: &mut Row) {
+        if self.columns.len() == self.width {
+            out.extend_from_slice(self.row(i));
+            return;
+        }
+        let from = out.len();
+        out.resize(from + self.width, Value::Null);
+        for (&c, v) in self.columns.iter().zip(self.row(i)) {
+            out[from + c].clone_from(v);
+        }
+    }
+
     fn clear(&mut self) {
-        self.rows.clear();
+        self.values.clear();
         self.matched.clear();
         self.pos = 0;
         self.keys = KeySet::default();
@@ -1244,11 +1275,11 @@ impl JoinTable {
         self.account.clear();
     }
 
-    /// Adds a row; `key`: `None` for one that matches nothing. `kept`:
-    /// the join returns unmatched rows.
-    fn add(&mut self, key: Option<&[u8]>, row: Row, kept: bool) -> Result<()> {
-        let at = self.rows.len();
-        let mut size = row_size(&row) + 2 * size_of::<usize>();
+    /// Adds a row, taking the values it keeps out of `row`; `key`: `None`
+    /// for one that matches nothing. `kept`: the join returns unmatched rows.
+    fn add(&mut self, key: Option<&[u8]>, row: &mut [Value], kept: bool) -> Result<()> {
+        let at = self.len();
+        let mut size = 2 * size_of::<usize>();
         if let Some(key) = key {
             let (number, new) = self.keys.insert(key);
             if new {
@@ -1260,7 +1291,11 @@ impl JoinTable {
                 self.last[number] = at;
             }
         }
-        self.rows.push(row);
+        for &c in &self.columns {
+            let v = (row.get_mut(c)).ok_or_else(|| SqlError::internal("a row too short"))?;
+            size += value_size(v);
+            self.values.push(std::mem::replace(v, Value::Null));
+        }
         self.next.push(NO_ROW);
         if kept {
             self.matched.push(false);
@@ -1274,7 +1309,7 @@ impl JoinTable {
             self.pos += 1;
             if !m {
                 join_nulls(&[], left_width, out);
-                out.extend_from_slice(&self.rows[self.pos - 1]);
+                self.append(self.pos - 1, out);
                 return true;
             }
         }
@@ -1335,12 +1370,14 @@ impl HashJoin {
         left_keys: Vec<Expr>,
         right_keys: Vec<Expr>,
         residual: Option<Expr>,
+        right_read: &Need,
         memory: Memory,
     ) -> Result<Self> {
-        let mut table = JoinTable::new(&memory);
+        let mut table = JoinTable::new(&memory, right_read);
         let mut parts: Option<Partitions> = None;
         let mut key = Vec::new();
-        while let Some(r) = right.next()? {
+        let mut r = Row::new();
+        while right.next_into(&mut r)? {
             // NULL never equals anything.
             let can_match = key_into(&right_keys, &r, &mut key)?;
             if !can_match && !kind.keeps_right() {
@@ -1350,10 +1387,12 @@ impl HashJoin {
                 p.push(&key, &r)?;
                 continue;
             }
-            table.add(can_match.then_some(&key), r, kind.keeps_right())?;
+            table.add(can_match.then_some(&key), &mut r, kind.keeps_right())?;
             if table.account.full() {
                 let mut p = Partitions::new(&memory, 0);
-                for r in table.rows.drain(..) {
+                for i in 0..table.len() {
+                    r.clear();
+                    table.append(i, &mut r);
                     key_into(&right_keys, &r, &mut key)?;
                     p.push(&key, &r)?;
                 }
@@ -1440,8 +1479,7 @@ impl HashJoin {
         while build.next_into(&mut row)? {
             let can_match = key_into(&self.right_keys, &row, &mut self.key)?;
             let key = can_match.then_some(self.key.as_slice());
-            self.table
-                .add(key, std::mem::take(&mut row), self.kind.keeps_right())?;
+            self.table.add(key, &mut row, self.kind.keeps_right())?;
             if self.table.account.full() {
                 parts.more = true;
                 parts.matched.get_or_insert_default();
@@ -1499,7 +1537,9 @@ impl Operator for HashJoin {
             while self.at != NO_ROW {
                 let i = self.at;
                 self.at = self.table.next[i];
-                join_into(&self.current, &self.table.rows[i], out);
+                out.clear();
+                out.extend_from_slice(&self.current);
+                self.table.append(i, out);
                 if passes(&self.residual, out)? {
                     if !self.matched {
                         self.matched = true;
@@ -3067,14 +3107,16 @@ fn build_checked(
             residual,
         } => {
             let (lneed, rneed) = need.and(residual).split(left.width());
+            let rneed = rneed.and(right_keys);
             Box::new(HashJoin::new(
                 build_for(left, env, ins.as_deref_mut(), lneed.and(left_keys))?,
-                build_for(right, env, ins.as_deref_mut(), rneed.and(right_keys))?,
+                build_for(right, env, ins.as_deref_mut(), rneed.clone())?,
                 (left.width(), right.width()),
                 *kind,
                 left_keys.clone(),
                 right_keys.clone(),
                 residual.clone(),
+                &rneed,
                 memory,
             )?)
         }

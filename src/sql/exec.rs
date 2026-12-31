@@ -1689,6 +1689,16 @@ fn acc_value(
 /// Adds `row` to the aggregate `call` (without DISTINCT). Returns the
 /// memory its state grew by.
 pub(super) fn acc_row(acc: &mut Acc, call: &AggCall, row: &[Value]) -> Result<usize> {
+    if !matches!(acc, Acc::Strings(_)) {
+        // The usual case, without a value to move around for each row.
+        if passes(&call.filter, row)? {
+            match &call.arg {
+                Some(a) => acc_add(acc, call.func, &*a.eval_ref(row)?)?,
+                None => acc_add(acc, call.func, &Value::Null)?,
+            }
+        }
+        return Ok(0);
+    }
     match acc_input(call, row)? {
         Some((v, separator)) => acc_value(acc, call, v, separator, || sort_key(row, &call.order)),
         None => Ok(0),

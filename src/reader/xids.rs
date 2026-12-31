@@ -314,6 +314,9 @@ impl TransactionManager for ReaderTxnManager {
         self.known.snapshot_for(txn)
     }
 
+    /// Nothing reads through one here: a cursor's rows are read at once.
+    fn pin_snapshot(&self, _txn: TxnId) {}
+
     fn release_snapshot(&self, txn: TxnId) {
         self.known.release_snapshot(txn)
     }

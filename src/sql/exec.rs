@@ -3,14 +3,14 @@
 //! are kept in memory (DESIGN r11: no spill).
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use super::arrays;
 use super::datum::format_value;
@@ -42,7 +42,7 @@ pub type Row = Vec<Value>;
 ///
 /// A row's columns that the operator above does not read (it said so when
 /// the tree was built, see [`Need`]) hold any value.
-pub trait Operator {
+pub trait Operator: Send {
     fn next(&mut self) -> Result<Option<Row>>;
 
     /// Puts the next row in `row`, whose memory is used again; false at the
@@ -1891,7 +1891,7 @@ struct RecursiveUnion {
     round: Option<Round>,
     env: Arc<ExecEnv>,
     /// EXPLAIN ANALYZE: the statistics of the step's nodes, in pre-order.
-    stats: Option<Vec<Rc<RefCell<NodeStats>>>>,
+    stats: Option<Vec<Arc<Mutex<NodeStats>>>>,
 }
 
 /// Sets the rows of work table `id` in `plan`.
@@ -1929,7 +1929,7 @@ impl RecursiveUnion {
         let mut i = 0;
         round.plan.walk(&mut |p| {
             if let Some(s) = stats.get(i) {
-                s.borrow_mut().add(&ins.get(p).unwrap_or_default());
+                s.lock().add(&ins.get(p).unwrap_or_default());
             }
             i += 1;
         });
@@ -2014,13 +2014,13 @@ impl NodeStats {
 /// the plan must stay in place between running and reporting).
 #[derive(Debug, Default)]
 pub struct Instrument {
-    nodes: HashMap<*const Plan, Rc<RefCell<NodeStats>>>,
+    nodes: HashMap<usize, Arc<Mutex<NodeStats>>>,
 }
 
 impl Instrument {
-    fn node(&mut self, plan: &Plan) -> Rc<RefCell<NodeStats>> {
+    fn node(&mut self, plan: &Plan) -> Arc<Mutex<NodeStats>> {
         self.nodes
-            .entry(std::ptr::from_ref(plan))
+            .entry(std::ptr::from_ref(plan).addr())
             .or_default()
             .clone()
     }
@@ -2028,40 +2028,40 @@ impl Instrument {
     /// The statistics of `plan` (`None`: never built).
     pub fn get(&self, plan: &Plan) -> Option<NodeStats> {
         self.nodes
-            .get(&std::ptr::from_ref(plan))
-            .map(|s| *s.borrow())
+            .get(&std::ptr::from_ref(plan).addr())
+            .map(|s| *s.lock())
     }
 
     /// Sets the statistics shown for `plan`.
     pub fn set(&mut self, plan: &Plan, stats: NodeStats) {
-        *self.node(plan).borrow_mut() = stats;
+        *self.node(plan).lock() = stats;
     }
 
     /// Records into the statistics of `plan` directly, for a scan run
     /// outside an operator tree (UPDATE and DELETE).
     pub fn record(&mut self, plan: &Plan, took: Duration, produced: bool) {
-        self.node(plan).borrow_mut().record(took, produced);
+        self.node(plan).lock().record(took, produced);
     }
 }
 
 /// An operator that times its input (EXPLAIN ANALYZE).
 struct Timed {
     input: Box<dyn Operator>,
-    stats: Rc<RefCell<NodeStats>>,
+    stats: Arc<Mutex<NodeStats>>,
 }
 
 impl Operator for Timed {
     fn next(&mut self) -> Result<Option<Row>> {
         let start = Instant::now();
         let r = self.input.next()?;
-        self.stats.borrow_mut().record(start.elapsed(), r.is_some());
+        self.stats.lock().record(start.elapsed(), r.is_some());
         Ok(r)
     }
 
     fn next_into(&mut self, row: &mut Row) -> Result<bool> {
         let start = Instant::now();
         let r = self.input.next_into(row)?;
-        self.stats.borrow_mut().record(start.elapsed(), r);
+        self.stats.lock().record(start.elapsed(), r);
         Ok(r)
     }
 }
@@ -2297,7 +2297,7 @@ fn build_checked(
                 Plan::TidScan { input } => input,
                 p => p,
             });
-            stats.borrow_mut().total += start.elapsed();
+            stats.lock().total += start.elapsed();
             Box::new(Timed { input: op, stats })
         }
     })
@@ -2380,7 +2380,7 @@ impl Correlated {
     /// (the subquery's plan), keyed by its nodes.
     pub fn instrument(&self, plan: &Plan) -> Option<Instrument> {
         let stats = self.0.stats.as_ref()?;
-        let stats = stats.lock().ok()?;
+        let stats = stats.lock();
         let mut ins = Instrument::default();
         let mut i = 0;
         plan.walk(&mut |p| {
@@ -2411,9 +2411,8 @@ pub fn eval_correlated(sp: &SubPlan, c: &Correlated, row: &[Value]) -> Result<Va
     let result = sub_result(&sp.kind, op.as_mut())?;
     drop(op);
     state.loops.fetch_add(1, AtomicOrdering::Relaxed);
-    if let (Some(stats), Some(fresh)) = (&state.stats, &fresh)
-        && let Ok(mut stats) = stats.lock()
-    {
+    if let (Some(stats), Some(fresh)) = (&state.stats, &fresh) {
+        let mut stats = stats.lock();
         let mut i = 0;
         plan.walk(&mut |p| {
             if stats.len() <= i {

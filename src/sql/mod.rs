@@ -12,7 +12,9 @@ pub mod alter;
 pub mod arrays;
 pub mod autovacuum;
 pub mod binder;
+pub mod calls;
 pub mod copy;
+pub mod cursor;
 pub mod exec;
 pub mod explain;
 pub mod funcs;
@@ -29,6 +31,7 @@ pub mod sequence;
 pub mod session;
 pub mod settings;
 pub mod sysviews;
+mod to_char;
 pub mod view;
 mod window;
 pub mod writer;
@@ -40,9 +43,13 @@ mod alter_tests;
 #[cfg(test)]
 mod array_tests;
 #[cfg(test)]
+mod calls_tests;
+#[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
 mod copy_tests;
+#[cfg(test)]
+mod cursor_tests;
 #[cfg(test)]
 mod explain_tests;
 #[cfg(test)]
@@ -69,6 +76,8 @@ mod settings_tests;
 mod subquery_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod to_char_tests;
 #[cfg(test)]
 mod type_tests;
 #[cfg(test)]

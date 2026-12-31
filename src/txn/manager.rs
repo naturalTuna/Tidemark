@@ -114,6 +114,10 @@ impl TransactionManager for LocalTxnManager {
         self.procs.snapshot_for(txn)
     }
 
+    fn pin_snapshot(&self, txn: TxnId) {
+        self.procs.pin_snapshot(txn)
+    }
+
     fn release_snapshot(&self, txn: TxnId) {
         self.procs.release_snapshot(txn)
     }

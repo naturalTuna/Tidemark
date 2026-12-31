@@ -102,6 +102,10 @@ pub trait TransactionManager: Send + Sync + fmt::Debug {
     /// keeps what it can see.
     fn snapshot_for(&self, txn: TxnId) -> Snapshot;
 
+    /// Keeps `txn`'s registered snapshot in the vacuum horizon until
+    /// [`TransactionManager::release_snapshot`].
+    fn pin_snapshot(&self, txn: TxnId);
+
     /// Forgets `txn`'s registered snapshot.
     fn release_snapshot(&self, txn: TxnId);
 

@@ -162,6 +162,7 @@ mod tests {
         fn snapshot_for(&self, _: TxnId) -> Snapshot {
             unreachable!()
         }
+        fn pin_snapshot(&self, _txn: TxnId) {}
         fn release_snapshot(&self, _: TxnId) {}
         fn oldest_xmin(&self) -> Xid {
             Xid::INVALID

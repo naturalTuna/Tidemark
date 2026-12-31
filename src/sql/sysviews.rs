@@ -47,6 +47,7 @@ pub fn view(
         "pg_locks" => locks(env),
         "pg_stat_replication" => stat_replication(env),
         "pg_stat_ssl" => stat_ssl(env),
+        "pg_cursors" => cursors(env),
         "tm_wait_events" => tm_wait_events(env),
         "tm_settings" => tm_settings(env),
         "pg_settings" => pg_settings(txn, env)?,
@@ -68,7 +69,8 @@ pub fn view(
 
 /// Names of the system views of this module. No table or index may take the
 /// name of a system view ([`is_view`]).
-pub const VIEW_NAMES: [&str; 16] = [
+pub const VIEW_NAMES: [&str; 17] = [
+    "pg_cursors",
     "pg_settings",
     "pg_stat_user_tables",
     "pg_stat_activity",
@@ -96,6 +98,34 @@ pub fn is_view(name: &str) -> bool {
 
 fn text(s: &str) -> Value {
     Value::Text(s.to_owned())
+}
+
+/// The session's cursors.
+fn cursors(env: Option<Env<'_>>) -> ViewRows {
+    use DataType::{Bool, Text, TimestampTz};
+    let rows = env.into_iter().flat_map(|e| e.cursors.iter());
+    ViewRows {
+        columns: vec![
+            ("name", Text),
+            ("statement", Text),
+            ("is_holdable", Bool),
+            ("is_binary", Bool),
+            ("is_scrollable", Bool),
+            ("creation_time", TimestampTz),
+        ],
+        rows: rows
+            .map(|(name, c)| {
+                vec![
+                    text(name),
+                    text(&c.statement),
+                    Value::Bool(c.hold),
+                    Value::Bool(false),
+                    Value::Bool(c.scroll),
+                    Value::TimestampTz(c.created),
+                ]
+            })
+            .collect(),
+    }
 }
 
 fn stat_activity(env: Option<Env<'_>>) -> ViewRows {
@@ -288,6 +318,9 @@ fn locks(env: Option<Env<'_>>) -> ViewRows {
         ("locktype", Text),
         ("relation", Int8),
         ("transactionid", Int8),
+        ("classid", Int8),
+        ("objid", Int8),
+        ("objsubid", Int4),
         ("mode", Text),
         ("granted", Bool),
         ("pid", Int4),
@@ -307,10 +340,21 @@ fn locks(env: Option<Env<'_>>) -> ViewRows {
                 // counterpart: it uses tuple locks).
                 LockTag::Key { index, .. } => ("key", Value::Int8(i64::from(index.0)), Value::Null),
                 LockTag::Role(_) => ("role", Value::Null, Value::Null),
+                LockTag::Advisory { .. } => ("advisory", Value::Null, Value::Null),
+            };
+            // As PostgreSQL shows an advisory lock: the halves of its number,
+            // and 2 if it was given as two.
+            let [class, obj, sub] = match l.tag {
+                LockTag::Advisory { key, two } => [
+                    Value::Int8(key.cast_unsigned().unbounded_shr(32).cast_signed()),
+                    Value::Int8(key & 0xffff_ffff),
+                    Value::Int4(if two { 2 } else { 1 }),
+                ],
+                _ => [Value::Null, Value::Null, Value::Null],
             };
             let pid = backends
                 .iter()
-                .find(|b| b.txn == Some(l.owner))
+                .find(|b| b.txn == Some(l.owner) || b.lock_owner == Some(l.owner))
                 .map_or(Value::Null, |b| {
                     Value::Int4(i32::try_from(b.pid).unwrap_or(i32::MAX))
                 });
@@ -318,6 +362,9 @@ fn locks(env: Option<Env<'_>>) -> ViewRows {
                 text(kind),
                 rel,
                 xid,
+                class,
+                obj,
+                sub,
                 text(l.mode.pg_name()),
                 Value::Bool(l.granted),
                 pid,

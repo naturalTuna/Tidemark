@@ -44,6 +44,7 @@ pub mod code {
     pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
     pub const DUPLICATE_OBJECT: &str = "42710";
     pub const OBJECT_IN_USE: &str = "55006";
+    pub const DUPLICATE_CURSOR: &str = "42P03";
     pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
     pub const RESERVED_NAME: &str = "42939";
     pub const INVALID_SCHEMA_NAME: &str = "3F000";
@@ -60,6 +61,7 @@ pub mod code {
     pub const UNDEFINED_COLUMN: &str = "42703";
     pub const UNDEFINED_TABLE: &str = "42P01";
     pub const UNDEFINED_OBJECT: &str = "42704";
+    pub const AMBIGUOUS_FUNCTION: &str = "42725";
     pub const UNDEFINED_FUNCTION: &str = "42883";
     pub const DUPLICATE_TABLE: &str = "42P07";
     pub const DUPLICATE_COLUMN: &str = "42701";

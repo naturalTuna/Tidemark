@@ -331,3 +331,13 @@ fn changing_between_the_types_rewrites_the_times() {
         "2020-01-01 09:00:00+09"
     );
 }
+
+#[test]
+fn reset_time_zone() {
+    let db = super::tests::db();
+    let mut s = db.session();
+    s.execute("set time zone 'Asia/Seoul'").unwrap();
+    assert_eq!(answer(&mut s, "show time zone"), "Asia/Seoul");
+    s.execute("reset time zone").unwrap();
+    assert_eq!(answer(&mut s, "show timezone"), "UTC");
+}

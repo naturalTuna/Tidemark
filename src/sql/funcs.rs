@@ -6,11 +6,12 @@
 use super::arrays;
 use super::datum::{
     EPOCH_2000_DAYS, USECS_PER_DAY, civil_from_days, days_from_civil, escape, format_value,
-    from_local, hex, parse_escaped, parse_hex, to_local, unknown_zone,
+    from_local, hex, parse_escaped, parse_hex, to_local, unix_seconds, unknown_zone,
 };
 use super::error::{Result, SqlError, code};
 use super::expr::{Func, compare, float_result};
 use super::pgcatalog;
+use super::to_char;
 use crate::types::zone::{self, Zone};
 use crate::types::{DataType, Elem, Numeric, TimestampMicros, Value};
 
@@ -109,6 +110,10 @@ const SIGS: &[Sig] = &[
     sig("ln", &[F8], F8, Func::Ln),
     sig("log", &[F8], F8, Func::Log10),
     // timestamptz is the preferred type of the others.
+    sig("to_char", &[TZ, T], T, Func::ToChar),
+    sig("to_char", &[TS, T], T, Func::ToChar),
+    sig("to_char", &[NUM, T], T, Func::ToChar),
+    sig("to_char", &[F8, T], T, Func::ToChar),
     sig("date_trunc", &[T, TZ], TZ, Func::DateTrunc),
     sig("date_trunc", &[T, TS], TS, Func::DateTrunc),
     sig("date_trunc", &[T, TZ, T], TZ, Func::DateTrunc),
@@ -602,6 +607,19 @@ pub fn call(f: Func, args: &[Value]) -> Result<Value> {
         (Func::Exp, [Float8(x)]) => float_result(x.exp(), *x, *x, x.is_infinite()),
         (Func::Ln, [Float8(x)]) => logarithm(*x, f64::ln),
         (Func::Log10, [Float8(x)]) => logarithm(*x, f64::log10),
+        (Func::ToChar, [Value::Timestamp(t), Text(p)]) => Ok(to_char::timestamp(*t, 0, None, p)),
+        (Func::ToChar, [Value::TimestampTz(t), Text(p)]) => {
+            let zone = zone::current();
+            let clock = zone.at(unix_seconds(*t));
+            let local = t.saturating_add(i64::from(clock.offset) * 1_000_000);
+            Ok(to_char::timestamp(
+                local,
+                clock.offset,
+                Some(&clock.abbreviation),
+                p,
+            ))
+        }
+        (Func::ToChar, [n, Text(p)]) => to_char::number(n, p),
         (Func::DateTrunc, [Text(unit), Value::Timestamp(t)]) => {
             Ok(Value::Timestamp(date_trunc(unit, *t, TS)?))
         }

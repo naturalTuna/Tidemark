@@ -61,11 +61,15 @@ pub enum LockTag {
     /// A role (its oid), against DROP ROLE while something comes to refer
     /// to it. 0 stands for PUBLIC.
     Role(u32),
+    /// What an application agreed on: a number, or `two` of 32 bits side by
+    /// side (advisory locks).
+    Advisory { key: i64, two: bool },
 }
 
 impl LockTag {
+    /// Whether it counts against the bound on key locks.
     fn is_key(&self) -> bool {
-        matches!(self, LockTag::Key { .. })
+        matches!(self, LockTag::Key { .. } | LockTag::Advisory { .. })
     }
 
     /// Index into [`LockManager::waits`], in [`WAIT_EVENTS`] order.
@@ -75,6 +79,7 @@ impl LockTag {
             LockTag::Transaction(_) => 1,
             LockTag::Key { .. } => 2,
             LockTag::Role(_) => 3,
+            LockTag::Advisory { .. } => 4,
         }
     }
 }
@@ -82,7 +87,7 @@ impl LockTag {
 /// Wait event names of the lock tags (PostgreSQL's Lock wait events;
 /// `key` and `role` have no counterpart there: it counts a role under
 /// `object`).
-const WAIT_EVENTS: [&str; 4] = ["relation", "transactionid", "key", "role"];
+const WAIT_EVENTS: [&str; 5] = ["relation", "transactionid", "key", "role", "advisory"];
 
 /// Default bound on the number of key locks (distinct locked keys).
 pub const DEFAULT_MAX_KEY_LOCKS: usize = 1_000_000;
@@ -150,6 +155,11 @@ impl LockState {
         self.holders.iter().any(|(o, _)| *o == owner)
     }
 
+    /// Whether `owner` or one it acts for holds the lock.
+    fn held_by_us(&self, owner: TxnId, joined: &Joined) -> bool {
+        self.holders.iter().any(|(o, _)| joined.same(*o, owner))
+    }
+
     fn counts(&self, owner: TxnId) -> Option<&Counts> {
         self.holders
             .iter()
@@ -170,9 +180,9 @@ impl LockState {
 
     /// Whether `mode` conflicts with a mode held by an owner other than
     /// `owner`.
-    fn conflicts_with_holders(&self, owner: TxnId, mode: LockMode) -> bool {
+    fn conflicts_with_holders(&self, owner: TxnId, mode: LockMode, joined: &Joined) -> bool {
         self.holders.iter().any(|(o, counts)| {
-            *o != owner
+            !joined.same(*o, owner)
                 && LockMode::ALL
                     .iter()
                     .any(|m| counts[m.index()] > 0 && mode.conflicts(*m))
@@ -196,14 +206,14 @@ impl LockState {
 
     /// Grants waiters in queue order while they are compatible with the
     /// holders and with the waiters still ahead of them.
-    fn wake(&mut self) -> bool {
+    fn wake(&mut self, joined: &Joined) -> bool {
         let mut woke = false;
         let mut still_waiting: Vec<LockMode> = Vec::new();
         let mut i = 0;
         while i < self.waiters.len() {
             let w = &self.waiters[i];
             let blocked_by_queue = still_waiting.iter().any(|m| w.mode.conflicts(*m));
-            if !blocked_by_queue && !self.conflicts_with_holders(w.owner, w.mode) {
+            if !blocked_by_queue && !self.conflicts_with_holders(w.owner, w.mode, joined) {
                 if let Some(w) = self.waiters.remove(i) {
                     w.granted.store(true, Ordering::SeqCst);
                     self.grant(w.owner, w.mode);
@@ -230,6 +240,24 @@ impl Drop for WaitTimer<'_> {
     }
 }
 
+/// The transactions that act for another owner too: a session's, for the
+/// owner of the locks that the session keeps ([`LockManager::join`]).
+#[derive(Debug, Default)]
+struct Joined(HashMap<TxnId, TxnId>);
+
+impl Joined {
+    fn of(&self, owner: TxnId) -> TxnId {
+        match self.0.is_empty() {
+            true => owner,
+            false => self.0.get(&owner).copied().unwrap_or(owner),
+        }
+    }
+
+    fn same(&self, a: TxnId, b: TxnId) -> bool {
+        a == b || self.of(a) == self.of(b)
+    }
+}
+
 /// The locks, and per owner the tags it holds or waits for, so that the
 /// end of a transaction visits its own locks only (PostgreSQL keeps a
 /// backend-local LOCALLOCK table for this). A tag may be listed for an
@@ -239,6 +267,7 @@ impl Drop for WaitTimer<'_> {
 struct Table {
     locks: HashMap<LockTag, LockState>,
     owned: HashMap<TxnId, Vec<LockTag>>,
+    joined: Joined,
 }
 
 impl Table {
@@ -415,12 +444,12 @@ impl LockManager {
                 t.locks.entry(tag.clone()).or_default()
             }
         };
-        let holds = state.holds_any(owner);
-        if !holds {
+        let holds = state.held_by_us(owner, &t.joined);
+        if !state.holds_any(owner) {
             t.owned.entry(owner).or_default().push(tag.clone());
         }
         let ahead_conflict = !holds && state.waiters.iter().any(|w| mode.conflicts(w.mode));
-        if !ahead_conflict && !state.conflicts_with_holders(owner, mode) {
+        if !ahead_conflict && !state.conflicts_with_holders(owner, mode, &t.joined) {
             state.grant(owner, mode);
             return Ok(());
         }
@@ -451,7 +480,7 @@ impl LockManager {
                 // Checked once, like PostgreSQL: a cycle completed later is
                 // found by the waiter whose wait completes it.
                 deadlock_check = None;
-                Self::in_cycle(&table.locks, owner).then_some(LockError::Deadlock)
+                Self::in_cycle(&table, owner).then_some(LockError::Deadlock)
             } else {
                 None
             };
@@ -459,7 +488,8 @@ impl LockManager {
                 let t = &mut *table;
                 Self::cancel_wait(&mut t.locks, &tag, &granted);
                 // Our departure may unblock waiters queued behind us.
-                if t.locks.get_mut(&tag).is_some_and(LockState::wake) {
+                let joined = &t.joined;
+                if t.locks.get_mut(&tag).is_some_and(|s| s.wake(joined)) {
                     self.cv.notify_all();
                 }
                 if !t.locks.get(&tag).is_some_and(|s| s.holds_any(owner)) {
@@ -489,23 +519,25 @@ impl LockManager {
     /// Whether `me` waits in a cycle of the wait-for graph. An owner waits
     /// for every other owner holding a conflicting mode on the lock it is
     /// queued for, and for every conflicting waiter queued ahead of it.
-    fn in_cycle(table: &HashMap<LockTag, LockState>, me: TxnId) -> bool {
+    fn in_cycle(table: &Table, me: TxnId) -> bool {
+        let joined = &table.joined;
+        let me = joined.of(me);
         let mut edges: HashMap<TxnId, Vec<TxnId>> = HashMap::new();
-        for state in table.values() {
+        for state in table.locks.values() {
             for (i, w) in state.waiters.iter().enumerate() {
-                let out = edges.entry(w.owner).or_default();
+                let out = edges.entry(joined.of(w.owner)).or_default();
                 for (holder, counts) in &state.holders {
-                    if *holder != w.owner
+                    if !joined.same(*holder, w.owner)
                         && LockMode::ALL
                             .iter()
                             .any(|m| counts[m.index()] > 0 && w.mode.conflicts(*m))
                     {
-                        out.push(*holder);
+                        out.push(joined.of(*holder));
                     }
                 }
                 for ahead in state.waiters.iter().take(i) {
-                    if ahead.owner != w.owner && w.mode.conflicts(ahead.mode) {
-                        out.push(ahead.owner);
+                    if !joined.same(ahead.owner, w.owner) && w.mode.conflicts(ahead.mode) {
+                        out.push(joined.of(ahead.owner));
                     }
                 }
             }
@@ -553,7 +585,7 @@ impl LockManager {
         if gone {
             state.remove_holder(owner);
         }
-        let woke = state.wake();
+        let woke = state.wake(&t.joined);
         if gone {
             t.forget(owner, &tag);
         }
@@ -566,6 +598,8 @@ impl LockManager {
     /// Releases every lock held by `owner` (at transaction end).
     pub fn release_all(&self, owner: TxnId) {
         let mut table = self.table.lock();
+        let table = &mut *table;
+        table.joined.0.remove(&owner);
         let Some(tags) = table.owned.remove(&owner) else {
             return;
         };
@@ -574,13 +608,19 @@ impl LockManager {
             if let Some(state) = table.locks.get_mut(tag)
                 && state.remove_holder(owner)
             {
-                woke |= state.wake();
+                woke |= state.wake(&table.joined);
             }
             self.remove_if_empty(&mut table.locks, tag);
         }
         if woke {
             self.cv.notify_all();
         }
+    }
+
+    /// Until its end, transaction `txn` acts for `session` as well: neither
+    /// waits for the other, and a deadlock may go through both.
+    pub fn join(&self, txn: TxnId, session: TxnId) {
+        self.table.lock().joined.0.insert(txn, session);
     }
 
     /// Waits until transaction `xid` has ended (its lock is free).

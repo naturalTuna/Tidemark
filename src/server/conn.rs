@@ -43,7 +43,8 @@ use crate::auth::scram::{
     Binding, MECHANISM, MECHANISM_PLUS, ScramError, ServerExchange, Verifier,
 };
 use crate::catalog::UserInfo;
-use crate::sql::binder::{CopySource, Kind, classify};
+use crate::sql::binder::{CopySource, Kind, Utility, classify};
+use crate::sql::cursor::Direction;
 use crate::sql::datum::format_value;
 use crate::sql::error::{SqlError, code};
 use crate::sql::params::{self, ParamType, PlanCache};
@@ -118,7 +119,7 @@ impl Prepared {
 /// Rows of a portal not sent yet (Execute with a row limit).
 struct Pending {
     rows: VecDeque<Vec<Value>>,
-    types: Vec<DataType>,
+    columns: Vec<OutCol>,
     tag: String,
 }
 
@@ -769,7 +770,7 @@ impl Conn {
             }
             let r = match m {
                 F::Query(q) => {
-                    self.simple_query(session, &mut statements, &q.query)?;
+                    self.simple_query(session, &mut statements, &mut portals, &q.query)?;
                     Ok(())
                 }
                 F::Parse(p) => self.parse(session, &mut statements, p),
@@ -836,6 +837,7 @@ impl Conn {
         &mut self,
         session: &mut Session,
         statements: &mut HashMap<String, Prepared>,
+        portals: &mut HashMap<String, Portal>,
         sql: &str,
     ) -> Result<()> {
         session.begin_statement(sql);
@@ -850,9 +852,13 @@ impl Conn {
                 session.begin_group(stmts.len() > 1);
                 let mut ok = true;
                 for s in &stmts {
-                    let r = session
-                        .run_with_input(s, &CopyIn(RefCell::new(&mut *self)))
-                        .and_then(|r| forget(session, statements, r));
+                    let r = match self.portal_command(session, statements, portals, s) {
+                        Ok(Some(r)) => Ok(r),
+                        Ok(None) => session
+                            .run_with_input(s, &CopyIn(RefCell::new(&mut *self)))
+                            .and_then(|r| forget(session, statements, r)),
+                        Err(e) => session.fail_block().and(Err(e)),
+                    };
                     match r {
                         Ok(r) => {
                             let _zone = session.enter_zone();
@@ -1093,6 +1099,9 @@ impl Conn {
                 None => None,
             };
             (cols, Vec::new())
+        } else if let (None, Some(columns)) = (portals.get(&name), session.cursor_columns(&name)) {
+            // A cursor is a portal (psycopg describes it as one).
+            (Some(columns), Vec::new())
         } else {
             let Some(p) = portals.get(&name) else {
                 return Err(SqlError::new(
@@ -1137,55 +1146,14 @@ impl Conn {
         };
         let limit = usize::try_from(e.max_rows).ok().filter(|&n| n > 0);
         if p.pending.is_none() {
-            let Some(stmt) = &mut p.stmt else {
+            if p.stmt.is_none() {
                 return self
                     .send(B::EmptyQueryResponse(EmptyQueryResponse::new()))
                     .map_err(io_to_sql);
-            };
-            session.begin_statement(&p.sql);
-            session.begin_group(false);
-            let r = match stmt {
-                PortalStmt::Substituted(s) => {
-                    session.run_with_input(s, &CopyIn(RefCell::new(&mut *self)))
-                }
-                PortalStmt::Prepared {
-                    stmt,
-                    types,
-                    values,
-                    cache,
-                } => session.run_prepared(
-                    stmt,
-                    types,
-                    std::mem::take(values),
-                    &mut cache.borrow_mut(),
-                ),
-            };
-            session.end_statement();
-            let r = forget(session, statements, r?)?;
-            for n in &r.notices {
-                self.notice(n).map_err(io_to_sql)?;
             }
-            for (k, v) in &r.reports {
-                self.send(B::ParameterStatus(ParameterStatus::new(
-                    k.clone(),
-                    v.clone(),
-                )))
-                .map_err(io_to_sql)?;
+            if self.start(session, statements, p)? {
+                return Ok(());
             }
-            if let Some(c) = &r.copy_out {
-                // COPY TO STDOUT runs to the end whatever max_rows says,
-                // as in PostgreSQL.
-                self.copy_out(c).map_err(io_to_sql)?;
-                p.stmt = None;
-                return self
-                    .send(B::CommandComplete(CommandComplete::new(r.tag)))
-                    .map_err(io_to_sql);
-            }
-            p.pending = Some(Pending {
-                rows: r.rows.into(),
-                types: r.columns.iter().map(|c| c.ty).collect(),
-                tag: r.tag,
-            });
         }
         let formats = p.formats.clone();
         let Some(pending) = p.pending.as_mut() else {
@@ -1194,7 +1162,7 @@ impl Conn {
         let n = limit.unwrap_or(pending.rows.len()).min(pending.rows.len());
         let batch: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
         let done = pending.rows.is_empty();
-        let types = pending.types.clone();
+        let types: Vec<DataType> = pending.columns.iter().map(|c| c.ty).collect();
         let tag = if pending.tag.starts_with("SELECT") {
             format!("SELECT {n}")
         } else {
@@ -1214,6 +1182,113 @@ impl Conn {
         }
         self.send(B::PortalSuspended(PortalSuspended::new()))
             .map_err(io_to_sql)
+    }
+
+    /// Runs the statement of portal `p`, whose rows are then pending; true
+    /// if it was a COPY, which has sent them all.
+    fn start(
+        &mut self,
+        session: &mut Session,
+        statements: &mut HashMap<String, Prepared>,
+        p: &mut Portal,
+    ) -> std::result::Result<bool, SqlError> {
+        let Some(stmt) = &mut p.stmt else {
+            return Err(SqlError::internal("portal without a statement"));
+        };
+        session.begin_statement(&p.sql);
+        session.begin_group(false);
+        let r = match stmt {
+            PortalStmt::Substituted(s) => {
+                session.run_with_input(s, &CopyIn(RefCell::new(&mut *self)))
+            }
+            PortalStmt::Prepared {
+                stmt,
+                types,
+                values,
+                cache,
+            } => session.run_prepared(stmt, types, std::mem::take(values), &mut cache.borrow_mut()),
+        };
+        session.end_statement();
+        let r = forget(session, statements, r?)?;
+        for n in &r.notices {
+            self.notice(n).map_err(io_to_sql)?;
+        }
+        for (k, v) in &r.reports {
+            self.send(B::ParameterStatus(ParameterStatus::new(
+                k.clone(),
+                v.clone(),
+            )))
+            .map_err(io_to_sql)?;
+        }
+        if let Some(c) = &r.copy_out {
+            // COPY TO STDOUT runs to the end whatever max_rows says,
+            // as in PostgreSQL.
+            self.copy_out(c).map_err(io_to_sql)?;
+            p.stmt = None;
+            self.send(B::CommandComplete(CommandComplete::new(r.tag)))
+                .map_err(io_to_sql)?;
+            return Ok(true);
+        }
+        p.pending = Some(Pending {
+            rows: r.rows.into(),
+            columns: r.columns,
+            tag: r.tag,
+        });
+        Ok(false)
+    }
+
+    /// MOVE, FETCH and CLOSE of a portal, which SQL knows as a cursor
+    /// (asyncpg moves its cursors so); `None` for any other statement.
+    fn portal_command(
+        &mut self,
+        session: &mut Session,
+        statements: &mut HashMap<String, Prepared>,
+        portals: &mut HashMap<String, Portal>,
+        stmt: &ast::Statement,
+    ) -> std::result::Result<Option<QueryResult>, SqlError> {
+        if !matches!(
+            stmt,
+            ast::Statement::Fetch { .. } | ast::Statement::Close { .. }
+        ) || session.status() != 'T'
+        {
+            return Ok(None);
+        }
+        match classify(stmt)? {
+            Kind::Utility(Utility::CloseCursor(Some(name))) => Ok(portals
+                .remove(&name)
+                .map(|_| QueryResult::tag("CLOSE CURSOR"))),
+            Kind::Utility(Utility::Fetch { name, to, keep }) => {
+                let Some(p) = portals.get_mut(&name) else {
+                    return Ok(None);
+                };
+                let Direction::Forward(n) = to else {
+                    return Err(SqlError::new(
+                        code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "cursor can only scan forward",
+                    ));
+                };
+                if p.pending.is_none() && p.stmt.is_some() {
+                    self.start(session, statements, p)?;
+                }
+                let (mut rows, mut columns) = (Vec::new(), Vec::new());
+                if let Some(pending) = p.pending.as_mut() {
+                    let n = n.and_then(|n| usize::try_from(n).ok());
+                    let n = n.unwrap_or(usize::MAX).min(pending.rows.len());
+                    rows.extend(pending.rows.drain(..n));
+                    columns.clone_from(&pending.columns);
+                }
+                Ok(Some(match keep {
+                    true => QueryResult {
+                        tag: format!("FETCH {}", rows.len()),
+                        columns,
+                        rows,
+                        ..QueryResult::tag("")
+                    },
+                    false => QueryResult::tag(format!("MOVE {}", rows.len())),
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -1435,8 +1510,7 @@ fn binary(ty: DataType, v: &Value) -> Option<Vec<u8>> {
             let int = |out: &mut Vec<u8>, n: usize| {
                 out.extend(i32::try_from(n).unwrap_or(i32::MAX).to_be_bytes());
             };
-            // An oidvector's elements are oids, which are bigint here.
-            let oids = elem.is_vector() && elem.ty() == DataType::Int8;
+            let oids = elem.is_oid();
             let nulls = a.items.iter().any(Value::is_null);
             let mut out = Vec::new();
             int(&mut out, usize::from(!a.items.is_empty()));

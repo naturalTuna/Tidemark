@@ -21,6 +21,8 @@ struct State {
     /// xmin of the snapshot each transaction is using (PostgreSQL's
     /// MyProc->xmin): tuples deleted before it may still be visible to it.
     xmins: HashMap<TxnId, Xid>,
+    /// The xmin of the oldest snapshot an open cursor of a transaction uses.
+    pinned: HashMap<TxnId, Xid>,
     /// xmin reported by each attached reader node, by its connection
     /// (PostgreSQL's hot_standby_feedback xmin of a walsender).
     remote_xmins: HashMap<u64, Xid>,
@@ -41,6 +43,7 @@ impl ProcArray {
                 next_xid,
                 running: BTreeSet::new(),
                 xmins: HashMap::new(),
+                pinned: HashMap::new(),
                 remote_xmins: HashMap::new(),
             }),
             next_txn: AtomicU64::new(1),
@@ -91,7 +94,18 @@ impl ProcArray {
 
     /// Forgets `txn`'s registered snapshot (at transaction end).
     pub fn release_snapshot(&self, txn: TxnId) {
-        self.state.lock().xmins.remove(&txn);
+        let mut s = self.state.lock();
+        s.xmins.remove(&txn);
+        s.pinned.remove(&txn);
+    }
+
+    /// Keeps `txn`'s registered snapshot in the horizon until it ends, also
+    /// when it takes later ones.
+    pub fn pin_snapshot(&self, txn: TxnId) {
+        let mut s = self.state.lock();
+        if let Some(&x) = s.xmins.get(&txn) {
+            s.pinned.entry(txn).or_insert(x);
+        }
     }
 
     /// Records the xmin a reader node reported over connection `id`, or
@@ -114,7 +128,7 @@ impl ProcArray {
         if let Some(&x) = s.running.first() {
             oldest = oldest.min(x);
         }
-        if let Some(&x) = s.xmins.values().min() {
+        if let Some(&x) = s.xmins.values().chain(s.pinned.values()).min() {
             oldest = oldest.min(x);
         }
         if let Some(&x) = s.remote_xmins.values().min() {
@@ -178,6 +192,22 @@ mod tests {
         let s3 = pa.snapshot();
         assert_eq!((s3.xmin, s3.xmax), (Xid(12), Xid(12)));
         assert!(s3.running.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_snapshot_holds_the_horizon() {
+        let pa = ProcArray::new(Xid(10));
+        let (txn, writer) = (TxnId(1), pa.assign_xid());
+        pa.snapshot_for(txn);
+        pa.pin_snapshot(txn);
+        pa.remove(writer);
+        pa.snapshot_for(txn);
+        assert_eq!(pa.oldest_xmin(), writer);
+        // A later pin does not advance it.
+        pa.pin_snapshot(txn);
+        assert_eq!(pa.oldest_xmin(), writer);
+        pa.release_snapshot(txn);
+        assert!(pa.oldest_xmin() > writer);
     }
 
     #[test]

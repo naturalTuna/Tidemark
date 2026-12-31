@@ -37,6 +37,7 @@ use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 /// aggregation layout is known (no real row is this wide).
 const AGG_MARK: usize = 1 << 40;
 
+mod calls;
 mod catalog;
 mod sequence;
 mod sets;
@@ -235,6 +236,22 @@ pub enum Utility {
     /// SET SESSION CHARACTERISTICS AS TRANSACTION: the defaults of the
     /// transactions to come.
     SetCharacteristics(Modes),
+    /// DECLARE CURSOR; `statement` is its text.
+    Declare {
+        name: String,
+        statement: String,
+        query: Box<ast::Query>,
+        scroll: bool,
+        hold: bool,
+    },
+    /// FETCH, or MOVE if not `keep`.
+    Fetch {
+        name: String,
+        to: super::cursor::Direction,
+        keep: bool,
+    },
+    /// CLOSE of one cursor, or of all.
+    CloseCursor(Option<String>),
     /// DEALLOCATE of one prepared statement, or of all.
     Deallocate(Option<String>),
     Discard(Discard),
@@ -1049,6 +1066,39 @@ fn set_value(values: &[ast::Expr]) -> Result<Option<String>> {
     Ok(Some(parts.join(", ")))
 }
 
+/// DECLARE CURSOR.
+fn declare(stmt: &ast::Statement, parts: &[ast::Declare]) -> Result<Utility> {
+    let [d] = parts else {
+        return Err(SqlError::unsupported("DECLARE of several cursors"));
+    };
+    let ([name], Some(query), Some(ast::DeclareType::Cursor)) =
+        (d.names.as_slice(), &d.for_query, &d.declare_type)
+    else {
+        return Err(SqlError::unsupported("DECLARE of other than a cursor"));
+    };
+    if d.binary == Some(true) {
+        return Err(SqlError::unsupported("DECLARE BINARY CURSOR"));
+    }
+    let (scroll, hold) = (d.scroll == Some(true), d.hold == Some(true));
+    if let (Some(l), true) = (query.locks.first(), scroll || hold) {
+        let kind = match hold {
+            true => "CURSOR WITH HOLD",
+            false => "SCROLL CURSOR",
+        };
+        return Err(SqlError::new(
+            code::FEATURE_NOT_SUPPORTED,
+            format!("DECLARE {kind} ... FOR {} is not supported", l.lock_type),
+        ));
+    }
+    Ok(Utility::Declare {
+        name: ident(name),
+        statement: stmt.to_string(),
+        query: query.clone(),
+        scroll,
+        hold,
+    })
+}
+
 /// Splits off statements that need no catalog binding.
 pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
     use ast::Statement as S;
@@ -1093,6 +1143,22 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             let all = name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all");
             Utility::Deallocate((!all).then(|| ident(name)))
         }
+        S::Declare { stmts, .. } => declare(stmt, stmts)?,
+        S::Fetch {
+            name,
+            direction,
+            into,
+            ..
+        } => Utility::Fetch {
+            name: ident(name),
+            to: super::cursor::direction(direction)?,
+            // See `cursor::parse_fetch`.
+            keep: into.is_none(),
+        },
+        S::Close { cursor } => Utility::CloseCursor(match cursor {
+            ast::CloseCursor::All => None,
+            ast::CloseCursor::Specific { name } => Some(ident(name)),
+        }),
         S::Discard { object_type } => Utility::Discard(match object_type {
             ast::DiscardObject::ALL => Discard::All,
             ast::DiscardObject::SEQUENCES => Discard::Sequences,
@@ -2175,6 +2241,8 @@ pub struct Binder<'a> {
     /// Whether the rows of the query being bound are only compared
     /// (`x IN (SELECT ...)`).
     comparing: bool,
+    /// The statement casts to `oid[]`.
+    oid_arrays: bool,
 }
 
 /// What a view's query names.
@@ -2397,6 +2465,8 @@ pub struct Env<'a> {
     pub settings: &'a parking_lot::Mutex<Vec<super::settings::ServerSetting>>,
     /// The session's own (current_setting(), pg_settings).
     pub session: &'a super::settings::Settings,
+    pub cursors: &'a super::cursor::Cursors,
+    pub calls: &'a Arc<super::calls::SessionCalls>,
     /// For what the settings are by default, and the connection limit.
     pub db: &'a super::session::Database,
 }
@@ -2426,6 +2496,7 @@ impl<'a> Binder<'a> {
             recording: None,
             objects: None,
             comparing: false,
+            oid_arrays: false,
         }
     }
 
@@ -2459,7 +2530,16 @@ impl<'a> Binder<'a> {
         match stmt {
             S::Query(q) => {
                 self.top = true;
-                let (plan, columns) = self.bind_query(q)?;
+                let (plan, mut columns) = self.bind_query(q)?;
+                if self.oid_arrays && self.objects.is_some() {
+                    // Without the type it expects, asyncpg asks about that
+                    // of this answer, without end.
+                    for c in &mut columns {
+                        if c.ty == DataType::Array(Elem::INT8) {
+                            c.ty = DataType::Array(Elem::OID);
+                        }
+                    }
+                }
                 Ok(Bound::Query {
                     plan,
                     columns,
@@ -6217,6 +6297,8 @@ fn depends_on_zone(e: &Expr, columns: &[DataType]) -> bool {
             to => is_string(*to) && is_tz(arg),
         },
         Expr::Func { func, args } => match func {
+            // As PostgreSQL has it, whatever it shows.
+            Func::ToChar => true,
             Func::DateTrunc if args.len() == 3 => false,
             Func::DateTrunc
             | Func::DatePart

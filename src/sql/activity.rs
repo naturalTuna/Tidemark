@@ -56,6 +56,8 @@ pub struct BackendInfo {
     pub query: String,
     /// The session's most recent transaction.
     pub txn: Option<TxnId>,
+    /// Whom the locks that the session keeps belong to.
+    pub lock_owner: Option<TxnId>,
     /// The TLS session (`None` for plaintext; pg_stat_ssl).
     pub ssl: Option<SslInfo>,
 }
@@ -107,6 +109,7 @@ impl Activity {
                 state: BackendState::Idle,
                 query: String::new(),
                 txn: None,
+                lock_owner: None,
                 ssl: None,
             },
         );
@@ -172,7 +175,7 @@ impl Activity {
         self.backends
             .lock()
             .values()
-            .find(|b| b.txn == Some(txn))
+            .find(|b| b.txn == Some(txn) || b.lock_owner == Some(txn))
             .map(|b| b.pid)
     }
 }

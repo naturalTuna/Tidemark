@@ -255,6 +255,7 @@ fn every_view_can_be_read() {
             "pg_publication",
             "pg_publication_namespace",
             "pg_publication_rel",
+            "pg_range",
             "pg_rewrite",
             "pg_shdescription",
             "pg_statistic_ext",
@@ -615,4 +616,17 @@ fn select_lists_may_return_sets() {
         let e = s.execute(sql).unwrap_err();
         assert_eq!(e.code, code, "{sql}: {e}");
     }
+}
+
+/// asyncpg asks about types it does not know this way, and then about those
+/// of the answer, but for oid[] and text[].
+#[test]
+fn oids_of_the_catalogs_are_sent_as_such() {
+    let db = db();
+    let mut s = db.session();
+    let r = s
+        .execute("select array_agg(oid), array_agg(typname::text) from pg_type where oid = any('{23}'::oid[])")
+        .unwrap();
+    let types: Vec<u32> = r[0].columns.iter().map(|c| c.ty.oid()).collect();
+    assert_eq!(types, [1028, 1009]);
 }

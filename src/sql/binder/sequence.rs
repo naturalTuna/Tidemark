@@ -122,6 +122,13 @@ impl Binder<'_> {
             self.reusable = false;
             parameter = Some(s.clone());
         }
+        if let ast::Expr::Function(_) = name {
+            // pg_get_serial_sequence('t', 'id') is known when it is bound.
+            let bound = self.bind_expr(name, &Scope::default(), Clause::Values)?;
+            if let Expr::Const(Value::Text(s)) = bound.expr {
+                parameter = Some(s);
+            }
+        }
         let text = match &parameter {
             Some(s) => s,
             None => literal_name(name).ok_or_else(|| {

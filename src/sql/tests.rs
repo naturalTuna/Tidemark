@@ -2099,6 +2099,7 @@ fn tm_wait_events_counts_blocked_waits() {
             &["IO", "DataFileWrite"],
             &["IO", "WALSync"],
             &["LWLock", "WALWrite"],
+            &["Lock", "advisory"],
             &["Lock", "key"],
             &["Lock", "relation"],
             &["Lock", "role"],

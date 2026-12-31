@@ -1791,3 +1791,37 @@ fn an_error_is_sent_before_sync() {
     c.send(F::Sync(SyncMsg::new()));
     assert_eq!(show(&c.until_ready()), ["Z I"]);
 }
+
+/// SQL knows a portal as a cursor: asyncpg moves its cursors with MOVE.
+#[test]
+fn a_portal_can_be_moved_and_closed_as_a_cursor() {
+    let srv = start(|_| {});
+    let mut c = Client::connect(srv.addr);
+    c.query("BEGIN");
+    c.send(F::Parse(Parse::new(
+        None,
+        "SELECT generate_series(1, 9)".into(),
+        vec![],
+    )));
+    c.send(F::Bind(Bind::new(
+        Some("p".into()),
+        None,
+        vec![],
+        vec![],
+        vec![],
+    )));
+    c.send(F::Sync(SyncMsg::new()));
+    c.until_ready();
+    let mut ask = |sql: &str| show(&c.query(sql));
+    assert_eq!(ask("MOVE FORWARD 3 p"), ["C MOVE 3", "Z T"]);
+    assert_eq!(
+        ask("FETCH 2 FROM p")[1..],
+        ["D 4", "D 5", "C FETCH 2", "Z T"]
+    );
+    c.send(F::Execute(Execute::new(Some("p".into()), 1)));
+    c.send(F::Sync(SyncMsg::new()));
+    assert_eq!(show(&c.until_ready()), ["D 6", "s", "Z T"]);
+    let mut ask = |sql: &str| show(&c.query(sql));
+    assert_eq!(ask("CLOSE p"), ["C CLOSE CURSOR", "Z T"]);
+    assert_eq!(ask("CLOSE p").last().map(String::as_str), Some("Z E"));
+}

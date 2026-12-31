@@ -88,7 +88,7 @@ pub fn format_timestamptz(t: TimestampMicros) -> String {
 }
 
 /// The second of an instant or local time, counted from 1970.
-fn unix_seconds(t: TimestampMicros) -> i64 {
+pub(super) fn unix_seconds(t: TimestampMicros) -> i64 {
     t.div_euclid(1_000_000) + EPOCH_2000_DAYS * 86_400
 }
 

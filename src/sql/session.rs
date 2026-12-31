@@ -27,7 +27,9 @@ use super::binder::{
     Binder, Bound, ConstraintDef, CopySource, CopyTarget, Discard, Env as BindEnv, Kind, Modes,
     OnConflict, Returning, Rules, Signal, Utility, classify, new_stored, parse_expr,
 };
+use super::calls::SessionCalls;
 use super::copy;
+use super::cursor::{self, Cursor, Cursors};
 use super::datum::{format_value, parse_value};
 use super::error::{Result, SqlError, code};
 use super::exec::{self, ExecEnv};
@@ -137,6 +139,9 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
         Kind::Copy(..) => return None,
         Kind::Utility(u) => match u {
             Utility::Begin(_)
+            | Utility::Declare { .. }
+            | Utility::Fetch { .. }
+            | Utility::CloseCursor(_)
             | Utility::Commit
             | Utility::Rollback
             | Utility::Savepoint(_)
@@ -377,7 +382,11 @@ impl Database {
         let cancel_key = new_cancel_key(pid);
         self.activity
             .set_interrupt(pid, cancel_key, interrupt.clone());
+        let calls = SessionCalls::new(self.locks.clone(), self.catalog.txn_manager().begin());
+        let owner = calls.owner();
+        self.activity.update(pid, |b| b.lock_owner = Some(owner));
         Session {
+            calls: Arc::new(calls),
             db: self.clone(),
             state: State::Idle,
             // Read before the settings: a change in between is seen again.
@@ -391,6 +400,7 @@ impl Database {
             cancel_key,
             params: RefCell::new(None),
             sequences: Arc::default(),
+            cursors: Cursors::default(),
             local: None,
             reports: Vec::new(),
         }
@@ -550,7 +560,7 @@ pub struct CopyOut {
 }
 
 impl QueryResult {
-    pub(super) fn tag(tag: impl Into<String>) -> Self {
+    pub fn tag(tag: impl Into<String>) -> Self {
         Self {
             copy_out: None,
             columns: Vec::new(),
@@ -622,6 +632,8 @@ pub struct Session {
     /// The prepared statement being run by [`Session::run_prepared`].
     params: RefCell<Option<ParamCtx>>,
     sequences: Arc<SessionSequences>,
+    cursors: Cursors,
+    calls: Arc<SessionCalls>,
 }
 
 /// A prepared statement's execution: its parameters and cached plan.
@@ -656,6 +668,7 @@ struct Group {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.calls.unlock_all();
         self.db.activity.remove(self.pid);
     }
 }
@@ -684,6 +697,7 @@ pub fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
             p.expected_ref::<()>("end of statement", p.peek_token_ref())?;
         }
         let is_kw = |n: usize, k: Keyword| matches!(&p.peek_nth_token_ref(n).token, Token::Word(w) if w.keyword == k);
+        let is_word = |n: usize, k: &str| matches!(&p.peek_nth_token_ref(n).token, Token::Word(w) if w.value.eq_ignore_ascii_case(k));
         let create_user =
             is_kw(0, Keyword::CREATE) && is_kw(1, Keyword::USER) && !is_kw(2, Keyword::MAPPING);
         let stmt = if create_user {
@@ -694,6 +708,15 @@ pub fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
         } else if is_kw(0, Keyword::ALTER) && is_kw(1, Keyword::SEQUENCE) {
             let _ = p.parse_keywords(&[Keyword::ALTER, Keyword::SEQUENCE]);
             sequence::parse_alter(&mut p)?
+        } else if is_kw(0, Keyword::FETCH) || is_word(0, "move") {
+            cursor::parse_fetch(&mut p)?
+        } else if is_kw(0, Keyword::RESET) && is_kw(1, Keyword::TIME) && is_kw(2, Keyword::ZONE) {
+            for _ in 0..3 {
+                p.next_token();
+            }
+            ast::Statement::Reset(ast::ResetStatement {
+                reset: ast::Reset::ConfigurationParameter(ast::Ident::new("timezone").into()),
+            })
         } else {
             p.parse_statement()?
         };
@@ -730,6 +753,7 @@ impl Session {
     /// else rolls it back. An explicit block stays as it is.
     pub fn end_group(&mut self, ok: bool) -> Result<()> {
         let r = self.end_implicit(ok);
+        self.end_cursors();
         self.end_local()?;
         r
     }
@@ -747,12 +771,12 @@ impl Session {
                     self.interrupt.begin();
                 }
                 self.interrupt.arm(self.settings.statement_timeout);
-                let r = t.commit();
+                let r = self.commit(t);
                 self.interrupt.disarm();
                 if opened {
                     self.interrupt.end();
                 }
-                Ok(r?)
+                r
             }
             State::Implicit(t) => Ok(t.abort()?),
             other => {
@@ -875,6 +899,8 @@ impl Session {
             pool: self.db.catalog.pool(),
             settings: &self.db.server_settings,
             session: &self.settings,
+            cursors: &self.cursors,
+            calls: &self.calls,
             db: &self.db,
         }
     }
@@ -901,6 +927,7 @@ impl Session {
         t.set_read_only(modes.read_only.unwrap_or(self.settings.default_read_only));
         t.set_interrupt(self.interrupt.clone());
         let id = t.id();
+        self.calls.begin(id);
         self.db.activity.update(self.pid, |b| b.txn = Some(id));
         t
     }
@@ -1078,6 +1105,8 @@ impl Session {
                     ));
                 }
                 self.sequences = Arc::default();
+                self.cursors = Cursors::default();
+                self.calls.unlock_all();
                 QueryResult {
                     reports: self.reset_all(defaults)?,
                     deallocate: Some(Deallocate::All),
@@ -1138,7 +1167,166 @@ impl Session {
     /// Fails an open block (an error outside statement execution, such as
     /// a bad Bind message).
     pub fn fail_block(&mut self) -> Result<()> {
-        self.fail()
+        let r = self.fail();
+        self.end_cursors();
+        r
+    }
+
+    /// Makes the changes that set_config() asked for in the statement that
+    /// gave `r`; none if it failed.
+    fn apply_changes(&mut self, r: &mut Result<QueryResult>) -> Result<()> {
+        let changes = self.calls.take_changes();
+        let (Ok(r), false) = (r, changes.is_empty()) else {
+            return Ok(());
+        };
+        let defaults = self.db.default_settings();
+        for c in changes {
+            // Without a block the transaction has ended already, and with it
+            // what is local to it.
+            let depth = match &self.state {
+                State::Block(t) | State::Implicit(t) => Some(t.savepoint_depth()),
+                State::Idle | State::Failed(_) => None,
+            };
+            if c.local && depth.is_none() {
+                continue;
+            }
+            let local = depth.filter(|_| c.local);
+            self.set(&c.name, Some(&c.value), local, &defaults)?;
+            let name = settings::canonical_name(&c.name)?;
+            if settings::is_reported(name) {
+                let (n, v) = self.settings.show(name, None, 0)?;
+                r.reports.push((n.to_owned(), v));
+            }
+        }
+        let policy = self.policy();
+        if let State::Block(t) | State::Implicit(t) = &mut self.state {
+            t.set_policy(policy);
+        }
+        Ok(())
+    }
+
+    /// Closes the cursors of a transaction that has ended.
+    fn end_cursors(&mut self) {
+        if matches!(self.state, State::Idle | State::Failed(None)) {
+            self.cursors.end_transaction(false);
+            self.calls.end_transaction();
+        }
+    }
+
+    /// Commits `t`, after reading the rest of the rows of its cursors WITH
+    /// HOLD, which stay.
+    fn commit(&mut self, t: Box<Transaction>) -> Result<()> {
+        if let Err(e) = self.cursors.before_commit() {
+            t.abort()?;
+            return Err(e);
+        }
+        t.commit()?;
+        self.cursors.end_transaction(true);
+        Ok(())
+    }
+
+    /// DECLARE, FETCH, MOVE and CLOSE; `txn`: the open transaction.
+    fn cursor_command(&mut self, txn: &mut Transaction, u: &Utility) -> Result<QueryResult> {
+        match u {
+            Utility::Declare {
+                name,
+                statement,
+                query,
+                scroll,
+                hold,
+            } => {
+                self.cursors.check_new(name)?;
+                let r = self.declare(txn, statement, query, (*scroll, *hold));
+                self.cursors
+                    .insert(name.clone(), self.checked_for_conflict(txn, r)?);
+                txn.next_command();
+                Ok(QueryResult::tag("DECLARE CURSOR"))
+            }
+            Utility::Fetch { name, to, keep } => {
+                let (rows, count) = self.cursors.fetch(name, *to, *keep)?;
+                // As for a query that takes values of a sequence.
+                if self.sequences.take_unflushed() {
+                    txn.write_xid()?;
+                }
+                self.fetched(name, rows, count, *keep)
+            }
+            u => self.close_cursor(u),
+        }
+    }
+
+    fn fetched(
+        &self,
+        name: &str,
+        rows: Vec<Vec<Value>>,
+        count: u64,
+        keep: bool,
+    ) -> Result<QueryResult> {
+        if !keep {
+            return Ok(QueryResult::tag(format!("MOVE {count}")));
+        }
+        Ok(QueryResult {
+            columns: self.cursors.get(name)?.columns.clone(),
+            rows,
+            ..QueryResult::tag(format!("FETCH {count}"))
+        })
+    }
+
+    fn close_cursor(&mut self, u: &Utility) -> Result<QueryResult> {
+        let Utility::CloseCursor(name) = u else {
+            return Err(SqlError::internal("not a cursor command"));
+        };
+        self.cursors.close(name.as_deref())?;
+        Ok(QueryResult::tag(match name {
+            Some(_) => "CLOSE CURSOR",
+            None => "CLOSE CURSOR ALL",
+        }))
+    }
+
+    /// Opens the plan of a cursor for `query` (see [`cursor`]).
+    fn declare(
+        &self,
+        txn: &mut Transaction,
+        statement: &str,
+        query: &ast::Query,
+        options: (bool, bool),
+    ) -> Result<Cursor> {
+        txn.statement_snapshot();
+        let stmt = ast::Statement::Query(Box::new(query.clone()));
+        let bound = Binder::new(&self.db.catalog, txn)
+            .with_env(self.env_for_binder())
+            .bind(&stmt)?;
+        let mut bound = self.optimize_statement(txn, bound)?;
+        let columns = bound.columns().map(<[OutCol]>::to_vec).unwrap_or_default();
+        let cursor = Cursor::new(
+            statement.to_owned(),
+            columns,
+            options,
+            txn.savepoint_depth(),
+            now_micros(),
+        );
+        let mut at_once = self.db.reader.is_some();
+        if let Bound::Query { plan, signals, .. } = &bound {
+            at_once |= !signals.is_empty();
+            plan.walk(&mut |p| at_once |= matches!(p, Plan::LockRows { .. }));
+        }
+        if at_once {
+            let rows = self.execute_optimized(txn, bound)?.rows;
+            return Ok(cursor.read_rows(rows));
+        }
+        let env = self.env(txn);
+        let Some((plan, _)) = bound.parts_mut() else {
+            return Err(SqlError::internal("cursor for other than a query"));
+        };
+        exec::run_subplans(plan, &env, None)?;
+        let op = exec::build(plan, &env)?;
+        txn.pin_snapshot();
+        Ok(cursor.read_plan(op))
+    }
+
+    /// The columns of the open cursor `name`: what a Describe of a portal
+    /// by its name asks for.
+    pub fn cursor_columns(&self, name: &str) -> Option<Vec<OutCol>> {
+        Some(self.cursors.get(name).ok()?.columns.clone())
     }
 
     /// Sets a parameter given in the startup message.
@@ -1201,6 +1389,18 @@ impl Session {
             }
             Kind::Utility(Utility::ShowAll) => {
                 return Ok(Some(text_columns(SHOW_ALL_COLUMNS)));
+            }
+            Kind::Utility(Utility::Fetch {
+                name, keep: true, ..
+            }) => {
+                let columns = self.cursors.get(&name).map(|c| c.columns.clone());
+                return match columns {
+                    Ok(c) => Ok(Some(c)),
+                    Err(e) => {
+                        self.fail()?;
+                        Err(e)
+                    }
+                };
             }
             Kind::Utility(Utility::SwitchWal { columns }) => {
                 return Ok(Some(text_columns(columns)));
@@ -1369,8 +1569,11 @@ impl Session {
         self.interrupt.arm(self.settings.statement_timeout);
         let mut r = self.run_statement(stmt, input);
         self.interrupt.disarm();
+        self.end_cursors();
+        self.apply_changes(&mut r)?;
         self.end_local()?;
         if let Ok(q) = &mut r {
+            q.notices.extend(self.calls.take_warnings());
             q.notices.extend(self.interrupt.take_warnings());
         }
         r
@@ -1463,7 +1666,10 @@ impl Session {
             self.fail()?;
             return Err(read_only(what));
         }
-        if !matches!(kind, Kind::Plannable(_) | Kind::Copy(..)) {
+        if !matches!(
+            kind,
+            Kind::Plannable(_) | Kind::Copy(..) | Kind::Utility(Utility::Declare { .. })
+        ) {
             return self.run_kind(kind);
         }
         let mark = match reader.begin_read() {
@@ -1485,7 +1691,10 @@ impl Session {
 
     fn run_kind(&mut self, kind: Kind<'_>) -> Result<QueryResult> {
         if matches!(self.state, State::Idle)
-            && matches!(kind, Kind::Utility(Utility::Set { local: true, .. }))
+            && matches!(
+                kind,
+                Kind::Utility(Utility::Set { local: true, .. } | Utility::Declare { .. })
+            )
             && self.group.is_some_and(|g| g.multi)
         {
             // It applies to the implicit transaction of the message.
@@ -1546,7 +1755,7 @@ impl Session {
                 }
             }
             Kind::Utility(Utility::Commit) => {
-                t.commit()?;
+                self.commit(t)?;
                 Ok(QueryResult::tag("COMMIT")
                     .with_notice("WARNING: there is no transaction in progress"))
             }
@@ -1606,6 +1815,8 @@ impl Session {
             }
             (State::Block(mut t), Kind::Utility(Utility::Release(name))) => {
                 let r = t.release_savepoint(&name);
+                self.cursors.release(t.savepoint_depth());
+                self.calls.release(t.savepoint_depth());
                 if let Some(l) = &mut self.local {
                     l.release(t.savepoint_depth());
                 }
@@ -1638,7 +1849,7 @@ impl Session {
                     .with_notice("WARNING: there is already a transaction in progress"))
             }
             (State::Block(t), Kind::Utility(Utility::Commit)) => {
-                t.commit()?;
+                self.commit(t)?;
                 Ok(QueryResult::tag("COMMIT"))
             }
             (State::Idle, Kind::Utility(Utility::Commit)) => Ok(QueryResult::tag("COMMIT")
@@ -1701,6 +1912,42 @@ impl Session {
                     "VACUUM cannot run inside a transaction block",
                 ))
             }
+            (
+                State::Block(mut t),
+                Kind::Utility(
+                    u @ (Utility::Declare { .. } | Utility::Fetch { .. } | Utility::CloseCursor(_)),
+                ),
+            ) => {
+                let r = self.cursor_command(&mut t, &u);
+                self.state = State::Block(t);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r
+            }
+            (State::Idle, Kind::Utility(u @ Utility::Declare { hold: true, .. })) => {
+                let mut t = self.begin(Modes::default());
+                match self.cursor_command(&mut t, &u) {
+                    Ok(r) => {
+                        self.commit(Box::new(t))?;
+                        Ok(r)
+                    }
+                    Err(e) => {
+                        t.abort()?;
+                        Err(e)
+                    }
+                }
+            }
+            (State::Idle, Kind::Utility(Utility::Declare { .. })) => Err(SqlError::new(
+                code::NO_ACTIVE_SQL_TRANSACTION,
+                "DECLARE CURSOR can only be used in transaction blocks",
+            )),
+            // Only one WITH HOLD is open here, whose rows are in memory.
+            (State::Idle, Kind::Utility(Utility::Fetch { name, to, keep })) => {
+                let (rows, count) = self.cursors.fetch(&name, to, keep)?;
+                self.fetched(&name, rows, count, keep)
+            }
+            (State::Idle, Kind::Utility(u @ Utility::CloseCursor(_))) => self.close_cursor(&u),
             (State::Idle, Kind::Utility(Utility::Vacuum { table })) => {
                 self.vacuum(table.as_deref())
             }
@@ -1761,7 +2008,12 @@ impl Session {
                 self.base_backup(&label, columns)
             }
             (State::Block(mut t), kind) => {
-                let r = self.run_in(&mut t, &kind);
+                let r = match kind {
+                    // It may change what an open cursor reads.
+                    Kind::Utility(_) => self.cursors.read_plans(),
+                    _ => Ok(()),
+                };
+                let r = r.and_then(|()| self.run_in(&mut t, &kind));
                 let r = self.checked_for_conflict(&t, r);
                 t.next_command();
                 self.state = State::Block(t);
@@ -1793,7 +2045,7 @@ impl Session {
     /// cannot be trusted and it fails with 40001 (PostgreSQL cancels
     /// such a statement while it runs; here its result is held back,
     /// nothing has been sent yet).
-    fn checked_for_conflict(&self, t: &Transaction, r: Result<QueryResult>) -> Result<QueryResult> {
+    fn checked_for_conflict<T>(&self, t: &Transaction, r: Result<T>) -> Result<T> {
         match &self.db.reader {
             Some(reader) if reader.txn().known().has_conflict(t.id()) => {
                 Err(SqlError::recovery_conflict())
@@ -2087,6 +2339,8 @@ impl Session {
         match crate::access::undo::rollback_to_savepoint(self.db.catalog.pool(), &mut t, name) {
             Ok(()) => {
                 let depth = t.savepoint_depth();
+                self.cursors.roll_back(depth);
+                self.calls.roll_back(t.id(), depth);
                 if let Some(l) = &mut self.local {
                     let to = l.roll_back(depth, &self.db.default_settings())?;
                     self.leave_local(to)?;
@@ -2551,6 +2805,9 @@ impl Session {
                 }
             }
             Utility::Begin(_)
+            | Utility::Declare { .. }
+            | Utility::Fetch { .. }
+            | Utility::CloseCursor(_)
             | Utility::Commit
             | Utility::Rollback
             | Utility::Savepoint(_)

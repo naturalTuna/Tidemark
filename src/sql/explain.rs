@@ -201,6 +201,7 @@ fn subplans(e: &Expr) -> Vec<&SubPlan> {
             | Expr::TxnStart
             | Expr::OuterParam(_) => {}
             Expr::Sequence(c) => c.args.iter().for_each(|a| go(a, out)),
+            Expr::Session(c) => c.args.iter().for_each(|a| go(a, out)),
             Expr::Neg(a) | Expr::Not(a) => go(a, out),
             Expr::IsNull { arg, .. } | Expr::Cast { arg, .. } | Expr::Lookup { arg, .. } => {
                 go(arg, out)
@@ -759,6 +760,10 @@ fn expr(e: &Expr, l: &[String]) -> String {
         // A correlated subquery's parameter: a column of the outer row.
         Expr::OuterParam(i) => format!("$outer{}", i + 1),
         Expr::TxnStart => "now()".to_owned(),
+        Expr::Session(c) => {
+            let args: Vec<String> = c.args.iter().map(x).collect();
+            format!("{}({})", c.name, args.join(", "))
+        }
         Expr::Sequence(c) => {
             let name = c
                 .target

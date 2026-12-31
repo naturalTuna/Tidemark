@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::calls::SessionCall;
 use super::datum::{
     DATE_RANGE, TIMESTAMP_END, USECS_PER_DAY, format_value, from_local, parse_value, to_local,
 };
@@ -142,6 +143,7 @@ pub enum Func {
     Exp,
     Ln,
     Log10,
+    ToChar,
     DateTrunc,
     /// timezone(zone, time), which is `time AT TIME ZONE zone`.
     AtTimeZone,
@@ -315,6 +317,8 @@ pub enum Expr {
     OuterParam(usize),
     /// nextval() and the like. Volatile: each evaluation counts.
     Sequence(Box<SeqCall>),
+    /// A function that acts on the session.
+    Session(Box<SessionCall>),
 }
 
 /// A subquery in an expression. One that reads nothing of the enclosing
@@ -998,6 +1002,7 @@ impl Expr {
                 return Err(SqlError::internal("unbound parameter"));
             }
             Expr::Sequence(c) => c.eval(row)?,
+            Expr::Session(c) => c.eval(row)?,
             Expr::SubPlan(sp) => match (&sp.kind, &sp.result) {
                 (_, Some(SubResult::PerRow(c))) => return super::exec::eval_correlated(sp, c, row),
                 (SubKind::Scalar | SubKind::Exists | SubKind::Array, Some(SubResult::Value(v))) => {
@@ -1141,6 +1146,7 @@ impl Expr {
             found |= matches!(
                 e,
                 Expr::Sequence(_)
+                    | Expr::Session(_)
                     | Expr::Func {
                         func: Func::GenRandomUuid,
                         ..
@@ -1192,6 +1198,7 @@ impl Expr {
                 }
             }
             Expr::Sequence(c) => c.args.iter().for_each(|e| e.walk(f)),
+            Expr::Session(c) => c.args.iter().for_each(|e| e.walk(f)),
             // The subquery's own plan reads its own rows, not this one's;
             // its parameters read this row.
             Expr::SubPlan(sp) => {
@@ -1244,6 +1251,7 @@ impl Expr {
             }
             Expr::Coalesce(args) | Expr::Func { args, .. } => args.iter_mut().try_for_each(f),
             Expr::Sequence(c) => c.args.iter_mut().try_for_each(f),
+            Expr::Session(c) => c.args.iter_mut().try_for_each(f),
             Expr::SubPlan(sp) => {
                 let sp = &mut **sp;
                 if let SubKind::In(arg) = &mut sp.kind {
@@ -1383,6 +1391,11 @@ impl Expr {
                 let mut c = c.clone();
                 c.args = c.args.iter().map(|e| Ok(*b(e)?)).collect::<Result<_>>()?;
                 Expr::Sequence(c)
+            }
+            Expr::Session(c) => {
+                let mut c = c.clone();
+                c.args = c.args.iter().map(|e| Ok(*b(e)?)).collect::<Result<_>>()?;
+                Expr::Session(c)
             }
             Expr::SubPlan(sp) => {
                 let mut sp = sp.clone();

@@ -194,6 +194,10 @@ impl Actor {
         })
     }
 
+    pub fn exists(&self) -> bool {
+        self.info.is_some()
+    }
+
     /// The role with oid `oid`, whose view is read.
     pub fn of(cat: &Catalog, txn: &mut Transaction, oid: u32) -> Result<Self> {
         Ok(Self {

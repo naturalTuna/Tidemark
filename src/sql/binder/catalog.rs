@@ -133,12 +133,12 @@ pub(super) fn schema_of(name: &str) -> &'static str {
 }
 
 /// A NULL of type text.
-fn no_text() -> BExpr {
+pub(super) fn no_text() -> BExpr {
     BExpr::known(Expr::Const(Value::Null), DataType::Text)
 }
 
 /// The value of a string literal.
-fn literal_text(b: &BExpr) -> Option<&str> {
+pub(super) fn literal_text(b: &BExpr) -> Option<&str> {
     match (&b.expr, &b.ty) {
         (Expr::Const(Value::Text(s)), Ty::Unknown | Ty::Known(DataType::Text)) => Some(s),
         _ => None,
@@ -148,7 +148,7 @@ fn literal_text(b: &BExpr) -> Option<&str> {
 impl Binder<'_> {
     /// The text a function needs when the query is bound: of a literal, or
     /// of a parameter, whose value the plan then holds.
-    fn constant_text(&mut self, function: &str, b: &BExpr) -> Result<Option<String>> {
+    pub(super) fn constant_text(&mut self, function: &str, b: &BExpr) -> Result<Option<String>> {
         let v = match (&b.expr, self.params) {
             (Expr::Const(v), _) => Some(v),
             (Expr::Param(i), Some((_, values))) => {
@@ -244,9 +244,10 @@ impl Binder<'_> {
     pub(super) fn bind_cast(&mut self, b: BExpr, to: &ast::DataType) -> Result<BExpr> {
         let reg = match CastTo::of(to)? {
             CastTo::Type(t) => {
-                if let (Expr::Param(i), Ty::Unknown) = (&b.expr, &b.ty)
-                    && to.to_string().eq_ignore_ascii_case("oid[]")
-                {
+                let oids =
+                    matches!(t, DataType::Array(_)) && to.to_string().eq_ignore_ascii_case("oid[]");
+                self.oid_arrays |= oids;
+                if let (Expr::Param(i), Ty::Unknown, true) = (&b.expr, &b.ty, oids) {
                     // asyncpg asks about types with `$1::oid[]`, and would
                     // ask about any other array type first, without end.
                     self.param_oids.push((*i, params::OID_ARRAY));
@@ -255,7 +256,15 @@ impl Binder<'_> {
             }
             CastTo::Reg(r) => r,
         };
-        let expr = match (literal_text(&b), &b.ty) {
+        let given = match (&b.expr, &b.ty) {
+            (Expr::Param(_), Ty::Unknown | Ty::Known(DataType::Text | DataType::Varchar(_)))
+                if self.params.is_some() =>
+            {
+                self.constant_text("regclass", &b)?
+            }
+            _ => literal_text(&b).map(str::to_owned),
+        };
+        let expr = match (given.as_deref(), &b.ty) {
             (Some(name), _) => match self.reg_oid(reg, name)? {
                 Some(oid) => Expr::Const(Value::Int8(oid)),
                 None => {
@@ -682,7 +691,12 @@ impl Binder<'_> {
                 };
                 BExpr::known(from.of(int8(arg)?), ty)
             }
-            _ => return array_function(name, args),
+            _ => {
+                return match self.acting_function(name, args)? {
+                    Ok(b) => Ok(Ok(b)),
+                    Err(args) => array_function(name, args),
+                };
+            }
         };
         Ok(Ok(found))
     }

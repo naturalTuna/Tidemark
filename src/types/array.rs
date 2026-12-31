@@ -31,6 +31,9 @@ const OIDS: [(u32, u32); 14] = [
 const INT2_VECTOR: u32 = 22;
 const OID_VECTOR: u32 = 30;
 
+const OID: u32 = 26;
+const OID_ARRAY: u32 = 1028;
+
 /// The element type of an array type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Elem {
@@ -44,6 +47,9 @@ impl Elem {
     pub const INT4: Elem = Elem::plain(23);
     pub const INT8: Elem = Elem::plain(20);
     pub const TEXT: Elem = Elem::plain(25);
+    /// oid[], as which a result with oids goes to a client; an oid is a
+    /// bigint here.
+    pub const OID: Elem = Elem::plain(OID);
     /// int2vector
     pub const INT2_VECTOR: Elem = Elem {
         vector: true,
@@ -77,7 +83,15 @@ impl Elem {
 
     /// The elements' type.
     pub fn ty(self) -> DataType {
+        if self.oid == OID {
+            return DataType::Int8;
+        }
         DataType::from_oid(self.oid, self.typmod).unwrap_or(DataType::Text)
+    }
+
+    /// Whether they are sent as oids.
+    pub fn is_oid(self) -> bool {
+        self == Elem::OID || self == Elem::OID_VECTOR
     }
 
     pub fn is_vector(self) -> bool {
@@ -100,6 +114,9 @@ impl Elem {
                 21 => INT2_VECTOR,
                 _ => OID_VECTOR,
             };
+        }
+        if self.oid == OID {
+            return OID_ARRAY;
         }
         let found = OIDS.iter().find(|(_, e)| *e == self.oid);
         found.map_or(0, |(a, _)| *a)

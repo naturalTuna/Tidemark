@@ -284,6 +284,10 @@ impl Transaction {
         self.policy = policy;
     }
 
+    pub fn policy(&self) -> WaitPolicy {
+        self.policy
+    }
+
     /// Lets `interrupt` end this transaction's lock waits.
     pub fn set_interrupt(&mut self, interrupt: Interrupt) {
         self.interrupt = Some(interrupt);
@@ -396,6 +400,13 @@ impl Transaction {
             Some(s) => s.clone(),
             None => self.statement_snapshot(),
         }
+    }
+
+    /// Keeps the rows of the current snapshot from vacuum until the
+    /// transaction ends, for a cursor.
+    pub fn pin_snapshot(&mut self) {
+        self.snapshot();
+        self.tm.pin_snapshot(self.id);
     }
 
     /// Waits until transaction `xid` ends (row update conflicts).

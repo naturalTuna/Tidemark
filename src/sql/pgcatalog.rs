@@ -39,7 +39,7 @@ const DATABASE: u32 = 5;
 
 /// The views of this module. Those of [`super::infoschema`] have their
 /// schema in their name, as they are found only with it.
-pub const NAMES: [&str; 32] = [
+pub const NAMES: [&str; 33] = [
     "pg_am",
     "pg_attrdef",
     "pg_attribute",
@@ -57,6 +57,7 @@ pub const NAMES: [&str; 32] = [
     "pg_publication",
     "pg_publication_namespace",
     "pg_publication_rel",
+    "pg_range",
     "pg_rewrite",
     "pg_roles",
     "pg_sequence",
@@ -858,6 +859,10 @@ pub fn view(name: &str, o: &Objects, cat: &Catalog) -> Result<Option<ViewRows>> 
         "pg_auth_members" => {
             none("oid:o roleid:o member:o grantor:o admin_option:b inherit_option:b set_option:b")
         }
+        "pg_range" => none(
+            "rngtypid:o rngsubtype:o rngmultitypid:o rngcollation:o rngsubopc:o rngcanonical:o \
+             rngsubdiff:o",
+        ),
         "pg_description" => none("objoid:o classoid:o objsubid:4 description:t"),
         "pg_shdescription" => none("objoid:o classoid:o description:t"),
         "pg_extension" => none(

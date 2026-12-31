@@ -16,6 +16,10 @@
 //!   INCOMPLETE_SPLIT. Searches are unaffected (right-links), and an insert
 //!   that locks such a page, or passes it while looking for a parent,
 //!   inserts the missing downlink first (PostgreSQL's `_bt_finish_split`).
+//! * Entries of one key become lists of TIDs ([`super::list`]) when an index
+//!   is built and when a leaf is full, which often spares it the split
+//!   (PostgreSQL's deduplication). An insert puts its entry next to the
+//!   lists, or into the one whose TIDs lie around it.
 //! * Scans copy one leaf at a time and remember its right-link, so a later
 //!   split of that leaf only moves entries that were already copied.
 //!
@@ -32,10 +36,11 @@ use std::sync::atomic::AtomicU32;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::key::{TID_LEN, decode_tid, encode_tid};
+use super::key::{TID_LEN, encode_tid};
+use super::list::{Item, Leaf, Packer, pack, with_tid};
 use super::page::{
-    CHILD_LEN, MAX_ITEM_SIZE, Meta, Node, Opaque, P_NONE, USABLE, build_meta, build_page, flags,
-    internal_item, item_cost,
+    CHILD_LEN, MAX_ITEM_SIZE, Meta, Node, Opaque, P_NONE, Place, Raw, USABLE, build_meta,
+    build_page, edit, flags, internal_item, item_cost,
 };
 use super::{BTreeError, Result};
 use crate::access::tuple::Tid;
@@ -72,9 +77,10 @@ pub mod info {
     /// Main data: has-left flag. Blocks: [left sibling (`next u32`)], the
     /// leaf (DELETED), the right sibling (`prev u32`).
     pub const UNLINK: u8 = 7;
-    /// Block 0: for each item `slot u16 | length u16 | item`, in the order
-    /// they were inserted.
-    pub const INSERT_MANY: u8 = 9;
+    /// Block 0: several changes ([`super::super::page::edit`]).
+    pub const EDIT: u8 = 9;
+    /// A full leaf whose entries were joined into lists (image).
+    pub const PACK: u8 = 10;
     /// Pages of an index built from sorted entries (images).
     pub const BUILD: u8 = 8;
 
@@ -216,7 +222,7 @@ impl BTree {
                 level: 0,
                 flags: flags::LEAF | flags::ROOT,
             };
-            build_page(&mut r, op, None, &[] as &[&[u8]])?;
+            build_page(&mut r, op, None, &[])?;
             r.mark_dirty();
             let mut m = mpin.write();
             build_meta(
@@ -286,17 +292,46 @@ impl BTree {
                     pin = self.fetch(next)?;
                     continue;
                 }
-                let pos = {
-                    let node = Node::open(&page[..])?;
-                    let pos = node.lower_bound(&entry)?;
-                    if pos < node.slot_count() && node.key_at(pos)? == entry.as_slice() {
-                        return Err(BTreeError::Duplicate);
-                    }
-                    pos
-                };
-                return self.insert_item(&pin, page, blk, pos, entry, &mut stack, None);
+                return self.insert_entry(&pin, page, blk, entry, tid, &mut stack);
             }
         }
+    }
+
+    /// Inserts `entry`, the one of `tid`, on the write-locked leaf `blk`,
+    /// whose range has it.
+    fn insert_entry(
+        &self,
+        pin: &PinGuard<'_>,
+        mut page: PageMut<'_>,
+        blk: u32,
+        entry: Vec<u8>,
+        tid: Tid,
+        stack: &mut Vec<u32>,
+    ) -> Result<()> {
+        let mut node = Node::open(&mut page[..])?;
+        match node.place(&entry)? {
+            Place::Here => Err(BTreeError::Duplicate),
+            Place::At(pos) => self.insert_item(pin, page, blk, pos, entry, stack, None),
+            Place::In(pos) => {
+                let items = with_tid(node.leaf(pos)?, tid)?;
+                if !node.replace_at(pos, &items)? {
+                    return self.overflow(page, blk, pos, true, &items, stack, None);
+                }
+                let mut data = Vec::new();
+                edit::put(&mut data, pos, edit::TID, &entry[entry.len() - TID_LEN..]);
+                self.log_edits(page, blk, data);
+                Ok(())
+            }
+        }
+    }
+
+    fn log_edits(&self, mut page: PageMut<'_>, blk: u32, data: Vec<u8>) {
+        page.mark_dirty();
+        let mut b = BlockRef::new(self.rel, BlockNumber(blk));
+        b.data = data;
+        let mut rec = Record::new(RmgrId::Btree, info::EDIT);
+        rec.blocks.push(b);
+        self.log(rec, &mut [&mut page[..]]);
     }
 
     /// Inserts `entries` (`key || tid`), which are in ascending order: those
@@ -323,33 +358,73 @@ impl BTree {
             let mut node = Node::open(&mut page[..])?;
             let high = node.high_key()?.map(<[u8]>::to_vec);
             let mut data = Vec::new();
+            // What the page has no room for: a slot, whether to replace the
+            // item there, and by what.
             let mut full = None;
             let mut duplicate = false;
             let mut n = 0;
-            for e in left {
+            while let Some(e) = left.get(n) {
                 if high.as_ref().is_some_and(|h| e >= h) {
                     break;
                 }
-                let pos = node.lower_bound(e)?;
-                duplicate = pos < node.slot_count() && node.key_at(pos)? == e.as_slice();
-                if duplicate {
-                    break;
+                let new = Leaf::of(e, false)?;
+                match node.place(e)? {
+                    Place::Here => {
+                        duplicate = true;
+                        break;
+                    }
+                    Place::In(pos) => {
+                        let items = with_tid(node.leaf(pos)?, new.first()?)?;
+                        if !node.replace_at(pos, &items)? {
+                            full = Some((pos, true, items));
+                            break;
+                        }
+                        edit::put(&mut data, pos, edit::TID, &e[e.len() - TID_LEN..]);
+                        n += 1;
+                    }
+                    Place::At(pos) => {
+                        // With those that follow of the same key, up to the
+                        // next item.
+                        let next = match pos < node.slot_count() {
+                            true => Some(node.key_at(pos)?),
+                            false => high.as_deref(),
+                        };
+                        let mut packer = Packer::default();
+                        packer.push(new.key(), new.first()?);
+                        let mut count = 1;
+                        let mut item = None;
+                        while let Some(e) = left.get(n + count)
+                            && e.len() == new.entry.len()
+                            && next.is_none_or(|x| e.as_slice() < x)
+                        {
+                            let e = Leaf::of(e, false)?;
+                            if e.key() != new.key() {
+                                break;
+                            }
+                            item = packer.push(e.key(), e.first()?);
+                            if item.is_some() {
+                                break;
+                            }
+                            count += 1;
+                        }
+                        let Some((item, list)) = item.or_else(|| packer.finish()) else {
+                            return Err(BTreeError::Corrupt("entry without an item"));
+                        };
+                        if !node.insert_raw(pos, (&item, list))? {
+                            full = Some((pos, false, vec![(e.clone(), false)]));
+                            break;
+                        }
+                        let flags = if list { edit::LIST } else { 0 };
+                        edit::put(&mut data, pos, flags, &item);
+                        n += count;
+                    }
                 }
-                if !node.insert_at(pos, e)? {
-                    full = Some(pos);
-                    break;
-                }
-                data.extend_from_slice(&pos.to_le_bytes());
-                // No longer than an item of a page.
-                data.extend_from_slice(&(e.len() as u16).to_le_bytes());
-                data.extend_from_slice(e);
-                n += 1;
             }
             if n > 0 {
                 page.mark_dirty();
                 let mut b = BlockRef::new(self.rel, BlockNumber(blk));
                 b.data = data;
-                let mut rec = Record::new(RmgrId::Btree, info::INSERT_MANY);
+                let mut rec = Record::new(RmgrId::Btree, info::EDIT);
                 rec.blocks.push(b);
                 self.log(rec, &mut [&mut page[..]]);
             }
@@ -357,9 +432,9 @@ impl BTree {
             if duplicate {
                 return Err(BTreeError::Duplicate);
             }
-            if let (Some(pos), Some(e)) = (full, left.first()) {
+            if let Some((pos, replace, items)) = full {
                 // The next ones find their place anew.
-                self.insert_item(&pin, page, blk, pos, e.clone(), &mut stack, None)?;
+                self.overflow(page, blk, pos, replace, &items, &mut stack, None)?;
                 left = &left[1..];
             }
         }
@@ -428,6 +503,7 @@ impl BTree {
         stack: &[u32],
         check: &dyn Fn(Tid) -> Result<UniqueCheck>,
     ) -> Result<Chain> {
+        let tid = Leaf::of(entry, false)?.first()?;
         let (ignored, high, next, more) = {
             let node = Node::open(&page[..])?;
             let op = node.opaque();
@@ -435,22 +511,21 @@ impl BTree {
             let mut ended = false;
             if !ignored {
                 for s in node.lower_bound(key)?..node.slot_count() {
-                    let e = node.key_at(s)?;
-                    let cut = e
-                        .len()
-                        .checked_sub(TID_LEN)
-                        .ok_or(BTreeError::Corrupt("leaf entry shorter than tid"))?;
-                    if &e[..cut] != key {
+                    let leaf = node.leaf(s)?;
+                    if leaf.key() != key {
                         ended = true;
                         break;
                     }
-                    if e == entry {
-                        return Err(BTreeError::Duplicate);
-                    }
-                    match check(decode_tid(&e[cut..])?)? {
-                        UniqueCheck::Live => return Ok(Chain::Done(InsertOutcome::Duplicate)),
-                        UniqueCheck::Wait(x) => return Ok(Chain::Done(InsertOutcome::Wait(x))),
-                        UniqueCheck::Ignore => {}
+                    for t in leaf.tids()? {
+                        let t = t?;
+                        if t == tid {
+                            return Err(BTreeError::Duplicate);
+                        }
+                        match check(t)? {
+                            UniqueCheck::Live => return Ok(Chain::Done(InsertOutcome::Duplicate)),
+                            UniqueCheck::Wait(x) => return Ok(Chain::Done(InsertOutcome::Wait(x))),
+                            UniqueCheck::Ignore => {}
+                        }
                     }
                 }
             }
@@ -477,9 +552,7 @@ impl BTree {
         if !belongs {
             return Ok(Chain::NotYet);
         }
-        let pos = Node::open(&page[..])?.lower_bound(entry)?;
-        let mut stack = stack.to_vec();
-        self.insert_item(pin, page, blk, pos, entry.to_vec(), &mut stack, None)?;
+        self.insert_entry(pin, page, blk, entry.to_vec(), tid, &mut stack.to_vec())?;
         Ok(Chain::Done(InsertOutcome::Inserted))
     }
 
@@ -498,18 +571,19 @@ impl BTree {
                 pin = self.fetch(next)?;
                 continue;
             }
-            let pos = node.lower_bound(&entry)?;
-            if pos < node.slot_count() && node.key_at(pos)? == entry.as_slice() {
-                node.remove_at(pos)?;
-                page.mark_dirty();
-                let mut b = BlockRef::new(self.rel, BlockNumber(blk));
-                b.data = pos.to_le_bytes().to_vec();
-                let mut rec = Record::new(RmgrId::Btree, info::DELETE);
-                rec.blocks.push(b);
-                self.log(rec, &mut [&mut page[..]]);
-                return Ok(true);
-            }
-            return Ok(false);
+            let data = match node.place(&entry)? {
+                Place::Here => {
+                    let pos = node.lower_bound(&entry)?;
+                    let first = pos < node.slot_count() && node.key_at(pos)? == entry;
+                    let slot = if first { pos } else { pos - 1 };
+                    let mut data = Vec::new();
+                    remove_tids(&mut node, slot, &|t| t == tid, &mut data)?;
+                    data
+                }
+                _ => return Ok(false),
+            };
+            self.log_edits(page, blk, data);
+            return Ok(true);
         }
     }
 
@@ -548,32 +622,15 @@ impl BTree {
         if !op.is_leaf() || op.flags & (flags::DELETED | flags::HALF_DEAD) != 0 {
             return Ok(0);
         }
-        let mut slots = Vec::new();
-        for s in node.first_data()..node.slot_count() {
-            let entry = node.key_at(s)?;
-            let cut = entry
-                .len()
-                .checked_sub(TID_LEN)
-                .ok_or(BTreeError::Corrupt("leaf entry shorter than tid"))?;
-            if dead(decode_tid(&entry[cut..])?) {
-                slots.push(s);
-            }
+        let (mut data, mut removed) = (Vec::new(), 0);
+        // Highest first, so that the slots to come keep their numbers.
+        for s in (node.first_data()..node.slot_count()).rev() {
+            removed += remove_tids(&mut node, s, dead, &mut data)?;
         }
-        // Highest first, so earlier slots keep their numbers.
-        slots.reverse();
-        for &s in &slots {
-            node.remove_at(s)?;
+        if removed > 0 {
+            self.log_edits(page, blk, data);
         }
-        if slots.is_empty() {
-            return Ok(0);
-        }
-        page.mark_dirty();
-        let mut b = BlockRef::new(self.rel, BlockNumber(blk));
-        b.data = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let mut rec = Record::new(RmgrId::Btree, info::BULK_DELETE);
-        rec.blocks.push(b);
-        self.log(rec, &mut [&mut page[..]]);
-        Ok(slots.len())
+        Ok(removed)
     }
 
     /// Deletes empty leaf pages (after vacuum's bulk delete) in two phases,
@@ -914,9 +971,57 @@ impl BTree {
             return Ok(());
         }
 
+        self.overflow(page, blk, pos, false, &[(item, false)], stack, child)
+    }
+
+    /// Puts `new` before the item in slot `pos` of the full page `blk`, or
+    /// with `replace` in its place. A leaf whose entries leave enough room
+    /// once they are joined into lists stays one page; others are split.
+    #[allow(clippy::too_many_arguments)]
+    fn overflow(
+        &self,
+        mut page: PageMut<'_>,
+        blk: u32,
+        pos: u16,
+        replace: bool,
+        new: &[Item],
+        stack: &mut Vec<u32>,
+        child: Option<(u32, &mut [u8])>,
+    ) -> Result<()> {
+        // The items are taken from a copy while the page is built anew.
+        let before = page.to_vec();
+        let node = Node::open(&before[..])?;
+        let (op, high, mut items) = (node.opaque(), node.high_key()?, node.data_items()?);
+        let at = usize::from(pos - node.first_data());
+        let end = at + usize::from(replace);
+        let at_end = end == items.len();
+        items.splice(at..end, new.iter().map(|(i, list)| (&i[..], *list)));
+
+        let packed = if op.is_leaf() { packed(&items)? } else { None };
+        if let Some(packed) = &packed {
+            items = packed.iter().map(|(i, list)| (&i[..], *list)).collect();
+            let cost = cost(&items) + high.map_or(0, |h| item_cost(h.len()));
+            // With less room than this, the next inserts would soon do it
+            // all over again.
+            if cost <= USABLE - USABLE / 8 {
+                build_page(&mut page, op, high, &items)?;
+                page.mark_dirty();
+                let mut rec = Record::new(RmgrId::Btree, info::PACK);
+                rec.blocks.push(image_block(self.rel, blk, &page));
+                self.log(rec, &mut [&mut page[..]]);
+                return Ok(());
+            }
+        }
+
         let (rblk, rpin) = self.pool.extend(self.rel)?;
         let mut rpage = rpin.write();
-        let (sep, op) = self.split(blk, &mut page, rblk.0, &mut rpage, pos, item, child)?;
+        let (sep, op) = self.split(
+            (blk, &mut page),
+            (rblk.0, &mut rpage),
+            (op, high, items),
+            at_end,
+            child,
+        )?;
         #[cfg(test)]
         if self.stop_after_split.load(Ordering::SeqCst)
             || (op.level > 0 && self.stop_above_leaves.load(Ordering::SeqCst))
@@ -1005,37 +1110,28 @@ impl BTree {
         self.insert_downlink(blk, page, &sep, rblk, level, &mut stack, None)
     }
 
-    /// Splits the full page `lblk` (adding `item` at `pos`) into itself and
-    /// the new page `rblk`, and logs the split. Returns the separator (the
-    /// right page's lower bound and the left page's new high key) and the
-    /// left page's opaque.
-    #[allow(clippy::too_many_arguments)]
+    /// Splits the page `lblk` with the given contents into itself and the
+    /// new page `rblk`, and logs the split. Returns the separator (the right
+    /// page's lower bound and the left page's new high key) and the left
+    /// page's opaque. `at_end`: the page is full because of an item added
+    /// behind the others.
     fn split(
         &self,
-        lblk: u32,
-        lpage: &mut PageMut<'_>,
-        rblk: u32,
-        rpage: &mut PageMut<'_>,
-        pos: u16,
-        item: Vec<u8>,
+        (lblk, lpage): (u32, &mut PageMut<'_>),
+        (rblk, rpage): (u32, &mut PageMut<'_>),
+        (op, high, mut items): (Opaque, Option<&[u8]>, Vec<Raw<'_>>),
+        at_end: bool,
         child: Option<(u32, &mut [u8])>,
     ) -> Result<(Vec<u8>, Opaque)> {
-        // The items are taken from a copy while the page is built anew.
-        let before = lpage.to_vec();
-        let n = Node::open(&before[..])?;
-        let (op, high, mut items) = (n.opaque(), n.high_key()?, n.data_items()?);
-        let idx = usize::from(pos - n.first_data());
-        let at_end = idx == items.len();
-        items.insert(idx, &item);
         let k = choose_split(&items, op, at_end, high.map(<[u8]>::len))?;
 
         let mut right = items.split_off(k);
         let sep = if op.is_leaf() {
-            right[0].to_vec()
+            Leaf::of(right[0].0, right[0].1)?.entry.to_vec()
         } else {
             // The first right item's key moves up; it becomes minus infinity.
-            let (sep, child) = right[0].split_at(right[0].len() - CHILD_LEN);
-            right[0] = child;
+            let (sep, child) = right[0].0.split_at(right[0].0.len() - CHILD_LEN);
+            right[0].0 = child;
             sep.to_vec()
         };
 
@@ -1124,7 +1220,12 @@ impl BTree {
             flags: flags::ROOT,
         };
         let items = [internal_item(&[], lblk), internal_item(sep, rblk)];
-        build_page(&mut np, op, None, &items)?;
+        build_page(
+            &mut np,
+            op,
+            None,
+            &items.each_ref().map(|i| (&i[..], false)),
+        )?;
         np.mark_dirty();
 
         clear_flags(lpage, flags::ROOT | flags::INCOMPLETE_SPLIT)?;
@@ -1252,22 +1353,7 @@ pub fn redo(rec: &Record, idx: usize, page: &mut [u8]) -> Result<()> {
             Ok(())
         }
         (info::INSERT, 1) => clear_flags(page, flags::INCOMPLETE_SPLIT),
-        (info::INSERT_MANY, 0) => {
-            let mut node = Node::open(page)?;
-            let mut d = d.as_slice();
-            while let Some((head, rest)) = d.split_first_chunk::<4>() {
-                let slot = u16::from_le_bytes([head[0], head[1]]);
-                let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
-                let (item, rest) = rest
-                    .split_at_checked(len)
-                    .ok_or(BTreeError::Corrupt("redo data too short"))?;
-                if !node.insert_at(slot, item)? {
-                    return Err(BTreeError::Corrupt("redo insert does not fit"));
-                }
-                d = rest;
-            }
-            Ok(())
-        }
+        (info::EDIT, 0) => Node::open(page)?.redo_edits(d),
         (info::DELETE, 0) => Node::open(page)?.remove_at(slot()?),
         (info::BULK_DELETE, 0) => {
             let mut node = Node::open(page)?;
@@ -1335,13 +1421,76 @@ pub fn entry_key_into(key: &[u8], tid: Tid, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Removes the entries whose TID satisfies `dead` from the leaf item in
+/// `slot`, adding the change to `data` for the WAL. Returns how many there
+/// were.
+fn remove_tids(
+    node: &mut Node<&mut [u8]>,
+    slot: u16,
+    dead: &dyn Fn(Tid) -> bool,
+    data: &mut Vec<u8>,
+) -> Result<usize> {
+    let leaf = node.leaf(slot)?;
+    let (mut live, mut count) = (Vec::new(), 0);
+    for t in leaf.tids()? {
+        let t = t?;
+        count += 1;
+        if !dead(t) {
+            live.push(t);
+        }
+    }
+    if live.len() == count {
+        return Ok(0);
+    }
+    // Never longer than before: the gap over a TID takes no more than the
+    // two around it.
+    let items = pack(leaf.key(), &live);
+    let (item, list) = match items.as_slice() {
+        [] => (&[][..], false),
+        [(item, list)] => (&item[..], *list),
+        _ => return Err(BTreeError::Corrupt("tid list grew without some")),
+    };
+    let flags = edit::REPLACE | if list { edit::LIST } else { 0 };
+    edit::put(data, slot, flags, item);
+    if !node.replace_at(slot, &items)? {
+        return Err(BTreeError::Corrupt("tid list grew without some"));
+    }
+    Ok(count - live.len())
+}
+
+/// What `items` take on a page.
+fn cost(items: &[Raw<'_>]) -> usize {
+    items.iter().map(|i| item_cost(i.0.len())).sum()
+}
+
+/// The entries of the leaf `items` joined into lists; `None` if that would
+/// not make them shorter.
+fn packed(items: &[Raw<'_>]) -> Result<Option<Vec<Item>>> {
+    let leaves = (items.iter())
+        .map(|&(i, list)| Leaf::of(i, list))
+        .collect::<Result<Vec<_>>>()?;
+    if !leaves.windows(2).any(|w| w[0].key() == w[1].key()) {
+        return Ok(None);
+    }
+    let mut packer = Packer::default();
+    let mut out: Vec<Item> = Vec::new();
+    for l in &leaves {
+        for t in l.tids()? {
+            out.extend(packer.push(l.key(), t?));
+        }
+    }
+    out.extend(packer.finish());
+    let after: usize = out.iter().map(|i| item_cost(i.0.len())).sum();
+    Ok((after < cost(items)).then_some(out))
+}
+
 /// Picks `k` so that `items[..k]` stay left and `items[k..]` move right.
 ///
 /// A rightmost leaf receiving an append is split 90:10 (sequential
 /// inserts leave full pages behind); otherwise the split balances bytes.
 /// Every candidate must fit with its high key on both sides.
 fn choose_split(
-    items: &[&[u8]],
+    items: &[Raw<'_>],
     op: Opaque,
     at_end: bool,
     old_high: Option<usize>,
@@ -1352,14 +1501,15 @@ fn choose_split(
     }
     let mut prefix = vec![0usize; n + 1];
     for (i, it) in items.iter().enumerate() {
-        prefix[i + 1] = prefix[i] + item_cost(it.len());
+        prefix[i + 1] = prefix[i] + item_cost(it.0.len());
     }
     let total = prefix[n];
     let sep_len = |k: usize| {
+        // At most: that of a list is its first entry.
         if op.is_leaf() {
-            items[k].len()
+            items[k].0.len()
         } else {
-            items[k].len() - CHILD_LEN
+            items[k].0.len() - CHILD_LEN
         }
     };
     let left = |k: usize| prefix[k] + item_cost(sep_len(k));
@@ -1367,7 +1517,7 @@ fn choose_split(
         let mut r = total - prefix[k] + old_high.map_or(0, item_cost);
         if !op.is_leaf() {
             // The first right item is truncated to a bare child pointer.
-            r = r - item_cost(items[k].len()) + item_cost(CHILD_LEN);
+            r = r - item_cost(items[k].0.len()) + item_cost(CHILD_LEN);
         }
         r
     };
@@ -1387,6 +1537,10 @@ fn choose_split(
 
 /// The entries of one leaf that a scan returns: `(key, tid)`.
 pub type Entries = Vec<(Vec<u8>, Tid)>;
+
+/// Takes the TIDs of one item that a scan returns, in its order, and their
+/// key.
+type Found<'f> = &'f mut dyn FnMut(&[u8], &[Tid]);
 
 #[derive(Debug)]
 enum ScanState {
@@ -1465,9 +1619,27 @@ impl ScanCursor {
     /// The qualifying entries of the next leaf of `tree` (maybe none);
     /// `None` at the end. After an error there is nothing more.
     pub fn next_leaf(&mut self, tree: &BTree) -> Result<Option<Entries>> {
+        let mut out = Vec::new();
+        let keys = self.keys;
+        let more = self.advance(tree, &mut |key, tids| {
+            out.extend(tids.iter().map(|&t| {
+                let key = if keys { key.to_vec() } else { Vec::new() };
+                (key, t)
+            }));
+        })?;
+        Ok(more.then_some(out))
+    }
+
+    /// As [`ScanCursor::next_leaf`], adding only the TIDs to `out`; false at
+    /// the end.
+    pub fn next_tids(&mut self, tree: &BTree, out: &mut Vec<Tid>) -> Result<bool> {
+        self.advance(tree, &mut |_, tids| out.extend_from_slice(tids))
+    }
+
+    fn advance(&mut self, tree: &BTree, found: Found<'_>) -> Result<bool> {
         match std::mem::replace(&mut self.state, ScanState::Done) {
-            ScanState::Done => Ok(None),
-            ScanState::Before(target) => self.leaf_before(tree, Some(target)).map(Some),
+            ScanState::Done => return Ok(false),
+            ScanState::Before(target) => self.leaf_before(tree, Some(target), found)?,
             ScanState::Start if self.backward => {
                 let target = match &self.upper {
                     Bound::Unbounded => None,
@@ -1479,7 +1651,7 @@ impl ScanCursor {
                         Some(t)
                     }
                 };
-                self.leaf_before(tree, target).map(Some)
+                self.leaf_before(tree, target, found)?;
             }
             ScanState::Start => {
                 let target = match &self.lower {
@@ -1487,19 +1659,15 @@ impl ScanCursor {
                     Bound::Unbounded => Vec::new(),
                 };
                 let pin = tree.descend(&target)?.0;
-                self.leaf_at(tree, pin, Some(&target)).map(Some)
+                self.leaf_at(tree, pin, Some(&target), found)?;
             }
             ScanState::From(target) => {
                 let pin = tree.descend(&target)?.0;
-                self.leaf_at(tree, pin, Some(&target)).map(Some)
+                self.leaf_at(tree, pin, Some(&target), found)?;
             }
-            ScanState::Next(blk) => self.leaf_at(tree, tree.fetch(blk)?, None).map(Some),
+            ScanState::Next(blk) => self.leaf_at(tree, tree.fetch(blk)?, None, found)?,
         }
-    }
-
-    fn entry(&self, key: &[u8], tid: &[u8]) -> Result<(Vec<u8>, Tid)> {
-        let key = if self.keys { key.to_vec() } else { Vec::new() };
-        Ok((key, decode_tid(tid)?))
+        Ok(true)
     }
 
     /// Forward: the entries of the pinned leaf, from `target` on.
@@ -1508,7 +1676,8 @@ impl ScanCursor {
         tree: &'t BTree,
         mut pin: PinGuard<'t>,
         target: Option<&[u8]>,
-    ) -> Result<Entries> {
+        found: Found<'_>,
+    ) -> Result<()> {
         loop {
             let page = pin.read();
             let node = Node::open(&page[..])?;
@@ -1519,13 +1688,15 @@ impl ScanCursor {
                     pin = tree.fetch(next)?;
                     continue;
                 }
-                Some(t) => node.lower_bound(t)?,
+                // The item before may be a list that goes on behind it.
+                Some(t) => (node.lower_bound(t)?.saturating_sub(1)).max(node.first_data()),
                 None => node.first_data(),
             };
-            let mut out = Vec::new();
+            let mut tids = Vec::new();
             let mut finished = false;
             for s in start..node.slot_count() {
-                let (key, tid) = split_entry(node.key_at(s)?)?;
+                let leaf = node.leaf(s)?;
+                let key = leaf.key();
                 if !above_lower(&self.lower, key) {
                     continue;
                 }
@@ -1533,13 +1704,15 @@ impl ScanCursor {
                     finished = true;
                     break;
                 }
-                out.push(self.entry(key, tid)?);
+                tids.clear();
+                leaf.tids_within(target, None, &mut tids)?;
+                found(key, &tids);
             }
             let next = node.opaque().next;
             if !finished && next != P_NONE {
                 self.state = ScanState::Next(next);
             }
-            return Ok(out);
+            return Ok(());
         }
     }
 
@@ -1551,7 +1724,12 @@ impl ScanCursor {
     /// leaf it ends at. The next leaf is found from there. A leaf deleted
     /// meanwhile gave its range to its right sibling, which a new descent
     /// finds in its place.
-    fn leaf_before(&mut self, tree: &BTree, target: Option<Vec<u8>>) -> Result<Entries> {
+    fn leaf_before(
+        &mut self,
+        tree: &BTree,
+        target: Option<Vec<u8>>,
+        found: Found<'_>,
+    ) -> Result<()> {
         let below = |k: &[u8]| target.as_deref().is_none_or(|t| k < t);
         let mut fence: Vec<u8> = Vec::new();
         let (_, mut pin) = tree.root_page()?;
@@ -1576,18 +1754,15 @@ impl ScanCursor {
                     };
                     let first = node.first_data();
                     if op.is_leaf() {
-                        let mut out = Vec::new();
+                        let mut tids = Vec::new();
                         let mut finished = fence.is_empty()
                             || match &self.lower {
                                 Bound::Included(k) | Bound::Excluded(k) => fence <= *k,
                                 Bound::Unbounded => false,
                             };
                         for s in (first..end).rev() {
-                            let entry = node.key_at(s)?;
-                            if entry < fence.as_slice() {
-                                break;
-                            }
-                            let (key, tid) = split_entry(entry)?;
+                            let leaf = node.leaf(s)?;
+                            let key = leaf.key();
                             if !below_upper(&self.upper, key) {
                                 continue;
                             }
@@ -1595,12 +1770,18 @@ impl ScanCursor {
                                 finished = true;
                                 break;
                             }
-                            out.push(self.entry(key, tid)?);
+                            tids.clear();
+                            leaf.tids_within(Some(&fence), target.as_deref(), &mut tids)?;
+                            tids.reverse();
+                            found(key, &tids);
+                            if leaf.entry < fence.as_slice() {
+                                break;
+                            }
                         }
                         if !finished {
                             self.state = ScanState::Before(fence);
                         }
-                        return Ok(out);
+                        return Ok(());
                     }
                     let slot = end.saturating_sub(1).max(first);
                     let key = node.key_at(slot)?;
@@ -1613,15 +1794,6 @@ impl ScanCursor {
             pin = tree.fetch(to)?;
         }
     }
-}
-
-/// A leaf entry's key and TID bytes.
-fn split_entry(entry: &[u8]) -> Result<(&[u8], &[u8])> {
-    entry
-        .len()
-        .checked_sub(TID_LEN)
-        .and_then(|cut| entry.split_at_checked(cut))
-        .ok_or(BTreeError::Corrupt("leaf entry shorter than tid"))
 }
 
 /// Iterator over index entries within bounds: `(key, tid)`.
@@ -1766,7 +1938,14 @@ mod tests {
                         last = Some(k.clone());
                     }
                     if level == 0 {
-                        leaf_entries.push(k);
+                        let leaf = node.leaf(s).unwrap();
+                        for t in leaf.tids().unwrap() {
+                            let e = entry_key(leaf.key(), t.unwrap()).unwrap();
+                            assert!(high.as_ref().is_none_or(|h| e < *h));
+                            // The next item is behind all of them.
+                            last = Some(e.clone());
+                            leaf_entries.push(e);
+                        }
                     } else {
                         let child = node.child_at(s).unwrap();
                         children.push(child);
@@ -2821,6 +3000,179 @@ mod tests {
             (0i64..200).prop_map(|i| Bound::Included(key(i, 0))),
             (0i64..200).prop_map(|i| Bound::Excluded(key(i, 0))),
         ]
+    }
+
+    /// What is done to a tree whose keys have many TIDs.
+    #[derive(Debug, Clone)]
+    enum Many {
+        One(i64, u32),
+        Unique(i64, u32),
+        /// TIDs of a key: the first, how far apart, how many.
+        Sorted(i64, u32, u32, u32),
+        Delete(prop::sample::Index),
+        /// Vacuum of the TIDs with this rest of a division by the second.
+        Vacuum(u32, u32),
+    }
+
+    fn many() -> impl Strategy<Value = Many> {
+        let (k, t) = (0i64..6, 0u32..40_000);
+        prop_oneof![
+            10 => (k.clone(), t.clone()).prop_map(|(k, t)| Many::One(k, t)),
+            2 => (k.clone(), t.clone()).prop_map(|(k, t)| Many::Unique(k, t)),
+            6 => (k, t, 1u32..60, 1u32..400).prop_map(|(k, t, d, n)| Many::Sorted(k, t, d, n)),
+            3 => any::<prop::sample::Index>().prop_map(Many::Delete),
+            1 => (0u32..5, 2u32..5).prop_map(|(r, d)| Many::Vacuum(r, d)),
+        ]
+    }
+
+    /// A key of its own length for each `k`: short ones, and one too long
+    /// for lists.
+    fn many_key(k: i64) -> Vec<u8> {
+        key(k, [0, 3, 40, 500, 1200, 9][k as usize])
+    }
+
+    fn number(t: Tid) -> u32 {
+        t.blk.0 * 100 + u32::from(t.slot.0)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn keys_of_many_tids_match_the_model(
+            built_with in prop::collection::btree_set((0i64..6, 0u32..40_000), 0..1500),
+            ops in prop::collection::vec(many(), 1..40),
+            froms in prop::collection::vec((0i64..6, 0u32..40_000), 4),
+        ) {
+            let (mem, pool) = pool_wal();
+            let entry = |k: i64, t: u32| entry_key(&many_key(k), tid(t)).unwrap();
+            let mut model: BTreeSet<_> = built_with.iter().map(|&(k, t)| entry(k, t)).collect();
+            let tree = built(&pool, &model);
+            prop_assert_eq!(check_invariants(&tree), Vec::from_iter(model.clone()));
+            for op in ops {
+                match op {
+                    Many::One(k, t) => {
+                        let r = tree.insert(&many_key(k), tid(t));
+                        if model.insert(entry(k, t)) {
+                            prop_assert!(r.is_ok(), "{:?}", r);
+                        } else {
+                            prop_assert!(matches!(r, Err(BTreeError::Duplicate)));
+                        }
+                    }
+                    Many::Unique(k, t) => {
+                        let seen = std::cell::RefCell::new(Vec::new());
+                        let r = tree.insert_unique(&many_key(k), tid(t), &|t| {
+                            seen.borrow_mut().push(entry_key(&many_key(k), t)?);
+                            Ok(UniqueCheck::Ignore)
+                        });
+                        if model.contains(&entry(k, t)) {
+                            prop_assert!(matches!(r, Err(BTreeError::Duplicate)));
+                            continue;
+                        }
+                        prop_assert_eq!(r.unwrap(), InsertOutcome::Inserted);
+                        let mut seen = seen.into_inner();
+                        seen.sort();
+                        let all = model.iter().filter(|e| e[..e.len() - TID_LEN] == many_key(k));
+                        prop_assert_eq!(seen, Vec::from_iter(all.cloned()));
+                        model.insert(entry(k, t));
+                    }
+                    Many::Sorted(k, t, d, n) => {
+                        let new: BTreeSet<_> = (0..n).map(|i| entry(k, t + i * d)).collect();
+                        let new: Vec<_> = new.difference(&model).cloned().collect();
+                        tree.insert_sorted(&new).unwrap();
+                        model.extend(new);
+                    }
+                    Many::Delete(i) => {
+                        if !model.is_empty() {
+                            let e = i.get(&Vec::from_iter(&model)).to_vec();
+                            let leaf = Leaf::of(&e, false).unwrap();
+                            let t = leaf.first().unwrap();
+                            prop_assert!(tree.delete(leaf.key(), t).unwrap());
+                            prop_assert!(!tree.delete(leaf.key(), t).unwrap());
+                            model.remove(&e);
+                        }
+                    }
+                    Many::Vacuum(r, d) => {
+                        let dead = |t: Tid| number(t) % d == r;
+                        let before = model.len();
+                        model.retain(|e| !dead(Leaf::of(e, false).unwrap().first().unwrap()));
+                        prop_assert_eq!(tree.bulk_delete(&dead).unwrap(), before - model.len());
+                    }
+                }
+            }
+            prop_assert_eq!(check_invariants(&tree), Vec::from_iter(model.clone()));
+            tree.delete_empty_pages().unwrap();
+            replays(&mem, &tree);
+
+            let rows: Vec<_> = (model.iter())
+                .map(|e| Leaf::of(e, false).unwrap())
+                .map(|l| (l.key().to_vec(), l.first().unwrap()))
+                .collect();
+            prop_assert_eq!(&all(&tree), &rows);
+            for (k, t) in froms {
+                let k = many_key(k);
+                let of_key = || rows.iter().filter(|r| r.0 == k).map(|r| r.1);
+                let mut got = Vec::new();
+                let mut c = ScanCursor::of_key(k.clone(), tid(t));
+                while c.next_tids(&tree, &mut got).unwrap() {}
+                prop_assert_eq!(got, Vec::from_iter(of_key().filter(|r| *r >= tid(t))));
+                let same = || Bound::Included(k.clone());
+                let got = backward(&tree, same(), same()).unwrap();
+                prop_assert_eq!(Vec::from_iter(got.iter().map(|r| r.1)), Vec::from_iter(of_key()));
+                // Backward from the middle of a key's TIDs.
+                let below = entry_key(&k, tid(t)).unwrap();
+                let mut c = ScanCursor::new(Bound::Unbounded, Bound::Unbounded, true, true);
+                c.state = ScanState::Before(below.clone());
+                let mut got = Vec::new();
+                while let Some(e) = c.next_leaf(&tree).unwrap() {
+                    got.extend(e);
+                }
+                got.reverse();
+                let want = rows.iter().filter(|r| entry_key(&r.0, r.1).unwrap() < below);
+                prop_assert_eq!(got, Vec::from_iter(want.cloned()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_leaves_other_keys_of_its_row() {
+        let (mem, _pool, tree) = setup_wal();
+        let mut entries = Vec::new();
+        for k in 0..3 {
+            entries.extend((0..50).map(|t| entry_key(&key(k, 0), tid(t)).unwrap()));
+        }
+        tree.insert_sorted(&entries).unwrap();
+        for t in [20, 0, 49] {
+            assert!(tree.delete(&key(1, 0), tid(t)).unwrap());
+            entries.retain(|e| *e != entry_key(&key(1, 0), tid(t)).unwrap());
+        }
+        assert_eq!(check_invariants(&tree), entries);
+        replays(&mem, &tree);
+    }
+
+    #[test]
+    fn lists_keep_an_index_small() {
+        // Ten keys, their rows one after the other as a table fills.
+        let (mem, pool, tree) = setup_wal();
+        for i in 0..20_000u32 {
+            tree.insert(&key(i64::from(i % 10), 0), tid(i)).unwrap();
+        }
+        assert_eq!(check_invariants(&tree).len(), 20_000);
+        replays(&mem, &tree);
+        let pages = pool.nblocks(REL).unwrap();
+        assert!(pages < 25, "{pages} pages; 24 bytes an entry would take 70");
+
+        // Distinct keys have no lists, and pages older binaries can read.
+        let (_mem, pool, tree) = setup_wal();
+        for i in 0..2000u32 {
+            tree.insert(&key(i.into(), 0), tid(i)).unwrap();
+        }
+        for blk in 1..pool.nblocks(REL).unwrap() {
+            let page = tree.fetch(blk).unwrap().read().to_vec();
+            let kind = crate::storage::page::PageHeader::decode(&page)
+                .unwrap()
+                .kind;
+            assert_eq!(kind, crate::storage::page::PageKind::BTree);
+        }
     }
 
     proptest! {

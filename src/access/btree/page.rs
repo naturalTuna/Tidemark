@@ -10,10 +10,16 @@
 //! `separator || child block (u32 LE)`; the first data item of an internal
 //! page has an empty separator (minus infinity), as in PostgreSQL.
 //! High keys are bare keys. All keys compare with `memcmp`.
+//!
+//! A leaf item can be a list of the TIDs of one key ([`super::list`]); its
+//! line pointer says so. Its sort key is its first entry, and the entries of
+//! an item all lie before those of the next one.
 
 use crate::storage::page::{PAGE_HEADER_SIZE, PAGE_SIZE, PageKind};
 use crate::storage::slotted::{ITEM_ALIGN, LINE_POINTER_SIZE, SlotId, SlottedPage};
 
+use super::key::{TID_LEN, decode_tid};
+use super::list::{Item, Leaf, with_tid};
 use super::{BTreeError, Result};
 
 /// Size of the B+Tree special area.
@@ -88,6 +94,40 @@ impl Opaque {
     }
 }
 
+/// An item on a page, and whether it is a list.
+pub type Raw<'a> = (&'a [u8], bool);
+
+/// Where an entry goes on its leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// It is there already.
+    Here,
+    /// As an item of its own before this slot.
+    At(u16),
+    /// Among the TIDs of the list in this slot.
+    In(u16),
+}
+
+/// Changes to the items of a page, as they are in the WAL: for each `slot
+/// u16 | flags and length u16 | bytes`, in the order they were made.
+pub mod edit {
+    /// The bytes are a list, not an entry.
+    pub const LIST: u16 = 0x8000;
+    /// The item takes the place of the one in the slot, or, without bytes,
+    /// just removes it. (Otherwise it is inserted before it.)
+    pub const REPLACE: u16 = 0x4000;
+    /// The bytes are a TID to add to the list in the slot.
+    pub const TID: u16 = 0x2000;
+    pub const LEN: u16 = 0x0FFF;
+
+    pub fn put(out: &mut Vec<u8>, slot: u16, flags: u16, bytes: &[u8]) {
+        out.extend_from_slice(&slot.to_le_bytes());
+        // No longer than an item of a page.
+        out.extend_from_slice(&(flags | bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+}
+
 /// Builds an internal item.
 pub fn internal_item(sep: &[u8], child: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(sep.len() + CHILD_LEN);
@@ -136,9 +176,19 @@ impl<B: AsRef<[u8]>> Node<B> {
     }
 
     pub fn item(&self, slot: u16) -> Result<&[u8]> {
+        Ok(self.raw(slot)?.0)
+    }
+
+    fn raw(&self, slot: u16) -> Result<Raw<'_>> {
         self.page
-            .get_item(SlotId(slot))
+            .get_index_item(SlotId(slot))
             .ok_or(BTreeError::Corrupt("missing item"))
+    }
+
+    /// The entry or entries of a leaf's data item.
+    pub fn leaf(&self, slot: u16) -> Result<Leaf<'_>> {
+        let (item, list) = self.raw(slot)?;
+        Leaf::of(item, list)
     }
 
     /// Upper bound of keys on this page; `None` means +infinity.
@@ -152,8 +202,10 @@ impl<B: AsRef<[u8]>> Node<B> {
 
     /// Sort key of a data item.
     pub fn key_at(&self, slot: u16) -> Result<&[u8]> {
-        let item = self.item(slot)?;
-        if self.op.is_leaf() {
+        let (item, list) = self.raw(slot)?;
+        if list {
+            Ok(Leaf::of(item, list)?.entry)
+        } else if self.op.is_leaf() {
             Ok(item)
         } else {
             item.get(..item.len().wrapping_sub(CHILD_LEN))
@@ -200,6 +252,32 @@ impl<B: AsRef<[u8]>> Node<B> {
         Ok(lo)
     }
 
+    /// Where `entry` goes on this leaf, whose range has it.
+    pub fn place(&self, entry: &[u8]) -> Result<Place> {
+        let pos = self.lower_bound(entry)?;
+        if pos < self.slot_count() && self.key_at(pos)? == entry {
+            return Ok(Place::Here);
+        }
+        if pos > self.first_data() && self.raw(pos - 1)?.1 {
+            let list = self.leaf(pos - 1)?;
+            let (key, tid) = entry.split_at(entry.len().saturating_sub(TID_LEN));
+            if list.key() == key {
+                let tid = decode_tid(tid)?;
+                for t in list.tids()? {
+                    let t = t?;
+                    if t >= tid {
+                        return Ok(if t == tid {
+                            Place::Here
+                        } else {
+                            Place::In(pos - 1)
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Place::At(pos))
+    }
+
     /// Internal page: child of the last data item whose key is `<= target`.
     pub fn choose_child(&self, target: &[u8]) -> Result<u32> {
         let (mut lo, mut hi) = (self.first_data(), self.slot_count());
@@ -232,9 +310,9 @@ impl<B: AsRef<[u8]>> Node<B> {
     }
 
     /// All data items in order.
-    pub fn data_items(&self) -> Result<Vec<&[u8]>> {
+    pub fn data_items(&self) -> Result<Vec<Raw<'_>>> {
         (self.first_data()..self.slot_count())
-            .map(|s| self.item(s))
+            .map(|s| self.raw(s))
             .collect()
     }
 
@@ -248,6 +326,57 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Node<B> {
     /// Inserts an item at `slot`. `false` if it does not fit.
     pub fn insert_at(&mut self, slot: u16, item: &[u8]) -> Result<bool> {
         Ok(self.page.insert_item_at(SlotId(slot), item)?)
+    }
+
+    /// As [`Node::insert_at`], for what may be a list.
+    pub fn insert_raw(&mut self, slot: u16, (item, list): Raw<'_>) -> Result<bool> {
+        let fits = self.page.insert_index_item(SlotId(slot), item, list)?;
+        if list && fits {
+            self.page.set_kind(PageKind::BTreeLists);
+        }
+        Ok(fits)
+    }
+
+    /// Puts `items` in place of the one in `slot`. `false`, changing
+    /// nothing, if they do not fit.
+    pub fn replace_at(&mut self, slot: u16, items: &[Item]) -> Result<bool> {
+        let cost: usize = items.iter().map(|i| item_cost(i.0.len())).sum();
+        if cost > self.free_space() + item_cost(self.item(slot)?.len()) {
+            return Ok(false);
+        }
+        self.remove_at(slot)?;
+        for (at, (item, list)) in (slot..).zip(items) {
+            if !self.insert_raw(at, (item, *list))? {
+                return Err(BTreeError::Corrupt("page without the room it had"));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Makes the changes of a WAL record (see [`edit`]).
+    pub fn redo_edits(&mut self, mut d: &[u8]) -> Result<()> {
+        while let Some((head, rest)) = d.split_first_chunk::<4>() {
+            let slot = u16::from_le_bytes([head[0], head[1]]);
+            let head = u16::from_le_bytes([head[2], head[3]]);
+            let (bytes, rest) = rest
+                .split_at_checked(usize::from(head & edit::LEN))
+                .ok_or(BTreeError::Corrupt("redo data too short"))?;
+            let item = (bytes, head & edit::LIST != 0);
+            let fits = if head & edit::TID != 0 {
+                let items = with_tid(self.leaf(slot)?, decode_tid(bytes)?)?;
+                self.replace_at(slot, &items)?
+            } else {
+                if head & edit::REPLACE != 0 {
+                    self.remove_at(slot)?;
+                }
+                bytes.is_empty() || self.insert_raw(slot, item)?
+            };
+            if !fits {
+                return Err(BTreeError::Corrupt("redo insert does not fit"));
+            }
+            d = rest;
+        }
+        Ok(())
     }
 
     pub fn remove_at(&mut self, slot: u16) -> Result<()> {
@@ -266,19 +395,21 @@ pub fn build_page(
     buf: &mut [u8],
     op: Opaque,
     high: Option<&[u8]>,
-    items: &[impl AsRef<[u8]>],
+    items: &[Raw<'_>],
 ) -> Result<()> {
-    let mut page = SlottedPage::init(&mut *buf, PageKind::BTree, SPECIAL_SIZE)?;
+    let kind = if items.iter().any(|i| i.1) {
+        PageKind::BTreeLists
+    } else {
+        PageKind::BTree
+    };
+    let mut page = SlottedPage::init(&mut *buf, kind, SPECIAL_SIZE)?;
     op.encode(page.special_mut());
     if op.is_rightmost() != high.is_none() {
         return Err(BTreeError::Corrupt("high key presence does not match next"));
     }
-    for (slot, item) in high
-        .into_iter()
-        .chain(items.iter().map(AsRef::as_ref))
-        .enumerate()
-    {
-        if !page.insert_item_at(SlotId(slot as u16), item)? {
+    let high = high.map(|h| (h, false));
+    for (slot, (item, list)) in high.iter().chain(items).enumerate() {
+        if !page.insert_index_item(SlotId(slot as u16), item, *list)? {
             return Err(BTreeError::Corrupt("page overflow while building"));
         }
     }

@@ -358,6 +358,8 @@ mod tests {
             .unwrap();
             let tid = heap.insert(&t).unwrap();
             tree.insert(&key(i), tid).unwrap();
+            // Keys of many rows, which are kept in lists.
+            tree.insert(&key(-1 - i % 3), tid).unwrap();
         }
         e.wal().flush_all();
     }

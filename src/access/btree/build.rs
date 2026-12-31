@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use super::list::{Item, Leaf, Packer};
 use super::page::{
     CHILD_LEN, Meta, Opaque, P_NONE, USABLE, build_meta, build_page, flags, internal_item,
     item_cost,
@@ -35,7 +36,7 @@ const PER_RECORD: usize = 8;
 struct Level {
     blk: u32,
     prev: u32,
-    items: Vec<Vec<u8>>,
+    items: Vec<Item>,
     /// What `items` take on the page.
     cost: usize,
 }
@@ -68,12 +69,21 @@ impl BTree {
             next: META_BLOCK + 1,
             done: Vec::new(),
         };
-        let mut entry = Vec::new();
+        let (mut entry, mut before) = (Vec::new(), Vec::new());
+        let mut packer = Packer::default();
         while next(&mut entry)? {
-            if (b.levels.first().and_then(|l| l.items.last())).is_some_and(|last| *last >= entry) {
+            if before >= entry {
                 return Err(BTreeError::Corrupt("entries out of order").into());
             }
-            b.add(0, std::mem::take(&mut entry))?;
+            let leaf = Leaf::of(&entry, false)?;
+            if let Some(item) = packer.push(leaf.key(), leaf.first()?) {
+                b.add(0, item)?;
+            }
+            std::mem::swap(&mut entry, &mut before);
+            entry.clear();
+        }
+        if let Some(item) = packer.finish() {
+            b.add(0, item)?;
         }
         if let Some(root) = b.finish()? {
             tree.set_root_hint(root);
@@ -89,7 +99,7 @@ impl Builder<'_> {
     }
 
     /// Adds `item` behind the others of `level`.
-    fn add(&mut self, level: usize, item: Vec<u8>) -> Result<()> {
+    fn add(&mut self, level: usize, item: Item) -> Result<()> {
         if level == self.levels.len() {
             let blk = self.allocate();
             self.levels.push(Level {
@@ -99,7 +109,7 @@ impl Builder<'_> {
                 cost: 0,
             });
         }
-        let cost = item_cost(item.len());
+        let cost = item_cost(item.0.len());
         let l = &mut self.levels[level];
         if l.items.is_empty() || l.cost + cost <= FULL {
             l.cost += cost;
@@ -109,34 +119,40 @@ impl Builder<'_> {
 
         // The page is full. The key of the first item of the next page
         // becomes its high key, for which there may be no room yet.
-        let key_len = |item: &[u8]| item.len() - if level == 0 { 0 } else { CHILD_LEN };
+        let key_len = |(item, list): &Item| {
+            Ok::<_, BTreeError>(if level == 0 {
+                Leaf::of(item, *list)?.entry.len()
+            } else {
+                item.len() - CHILD_LEN
+            })
+        };
         let mut moved = vec![item];
-        while l.cost + item_cost(key_len(&moved[moved.len() - 1])) > USABLE {
+        while l.cost + item_cost(key_len(&moved[moved.len() - 1])?) > USABLE {
             let last = (l.items.pop()).ok_or(BTreeError::Corrupt("page without room"))?;
-            l.cost -= item_cost(last.len());
+            l.cost -= item_cost(last.0.len());
             moved.push(last);
         }
         moved.reverse();
-        let sep = moved[0][..key_len(&moved[0])].to_vec();
+        let sep = moved[0].0[..key_len(&moved[0])?].to_vec();
         if level > 0 {
             // Minus infinity, as after a split.
-            moved[0].drain(..sep.len());
+            moved[0].0.drain(..sep.len());
         }
         let blk = self.allocate();
         let l = &mut self.levels[level];
         let full = Level {
             blk,
             prev: l.blk,
-            cost: moved.iter().map(|i| item_cost(i.len())).sum(),
+            cost: moved.iter().map(|i| item_cost(i.0.len())).sum(),
             items: moved,
         };
         let full = std::mem::replace(l, full);
         let left = full.blk;
         self.page(level, full, Some((blk, &sep)), 0)?;
         if level + 1 == self.levels.len() {
-            self.add(level + 1, internal_item(&[], left))?;
+            self.add(level + 1, (internal_item(&[], left), false))?;
         }
-        self.add(level + 1, internal_item(&sep, blk))
+        self.add(level + 1, (internal_item(&sep, blk), false))
     }
 
     /// Finishes a page; `right`: the block to its right, and its high key.
@@ -154,7 +170,8 @@ impl Builder<'_> {
             flags: root | if level == 0 { flags::LEAF } else { 0 },
         };
         let mut page = vec![0; PAGE_SIZE];
-        build_page(&mut page, op, right.map(|r| r.1), &l.items)?;
+        let items: Vec<_> = l.items.iter().map(|(i, list)| (&i[..], *list)).collect();
+        build_page(&mut page, op, right.map(|r| r.1), &items)?;
         self.done.push((l.blk, page));
         if self.done.len() >= BATCH {
             self.write()?;

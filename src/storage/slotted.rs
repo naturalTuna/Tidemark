@@ -16,6 +16,10 @@
 //!
 //! Item lifecycle: `Normal` -> `mark_dead` -> `Dead` (storage kept until
 //! `compact`) -> `mark_unused` -> `Unused` (slot reusable by `add_item`).
+//!
+//! An item of an index page can carry a mark (`Marked`), whose meaning is up
+//! to the index. It is stored as a `Redirect` with a length, which no
+//! redirect has.
 
 use super::page::{
     self, Lsn, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageKind, SPECIAL_ALIGN, off,
@@ -63,6 +67,8 @@ pub enum ItemState {
     Redirect,
     /// Item is gone but the slot may still be referenced (e.g. by an index).
     Dead,
+    /// As `Normal`, with a mark. Index pages only.
+    Marked,
 }
 
 /// Decoded line pointer.
@@ -81,16 +87,18 @@ impl ItemId {
     };
 
     fn decode(raw: u32) -> Option<Self> {
+        let len = raw >> LP_LEN_SHIFT;
         let state = match (raw >> LP_STATE_SHIFT) & 0b11 {
             STATE_UNUSED => ItemState::Unused,
             STATE_NORMAL => ItemState::Normal,
+            STATE_REDIRECT if len > 0 => ItemState::Marked,
             STATE_REDIRECT => ItemState::Redirect,
             STATE_DEAD => ItemState::Dead,
             _ => return None,
         };
         Some(Self {
             off: (raw & LP_OFF_MASK) as u16,
-            len: (raw >> LP_LEN_SHIFT) as u16,
+            len: len as u16,
             state,
         })
     }
@@ -99,7 +107,7 @@ impl ItemId {
         let state = match self.state {
             ItemState::Unused => STATE_UNUSED,
             ItemState::Normal => STATE_NORMAL,
-            ItemState::Redirect => STATE_REDIRECT,
+            ItemState::Redirect | ItemState::Marked => STATE_REDIRECT,
             ItemState::Dead => STATE_DEAD,
         };
         (u32::from(self.off) & LP_OFF_MASK)
@@ -153,6 +161,13 @@ impl<B: AsRef<[u8]>> SlottedPage<B> {
             let id = ItemId::decode(self.raw_lp(i))
                 .ok_or(StorageError::CorruptPage("invalid line pointer state"))?;
             check_item_id(id, upper, special)?;
+            if id.state == ItemState::Marked
+                && self.bytes()[off::KIND] != PageKind::BTreeLists as u8
+            {
+                return Err(StorageError::CorruptPage(
+                    "redirect line pointer has storage",
+                ));
+            }
         }
         Ok(())
     }
@@ -213,6 +228,19 @@ impl<B: AsRef<[u8]>> SlottedPage<B> {
         }
         let (o, l) = (usize::from(id.off), usize::from(id.len));
         Some(&self.bytes()[o..o + l])
+    }
+
+    /// Item bytes of `slot` and whether it is `Marked`, if it is that or
+    /// `Normal`.
+    pub fn get_index_item(&self, slot: SlotId) -> Option<(&[u8], bool)> {
+        let id = self.item_id(slot)?;
+        let marked = match id.state {
+            ItemState::Normal => false,
+            ItemState::Marked => true,
+            _ => return None,
+        };
+        let (o, l) = (usize::from(id.off), usize::from(id.len));
+        Some((&self.bytes()[o..o + l], marked))
     }
 
     /// The slot a `Redirect` line pointer points at.
@@ -368,11 +396,13 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> SlottedPage<B> {
     /// storage, trailing unused line pointers are truncated, and the free
     /// space between `lower` and `upper` is zeroed.
     pub fn compact(&mut self) {
-        let mut items: Vec<(u16, usize, usize)> = Vec::new();
+        let mut items: Vec<(u16, usize, usize, ItemState)> = Vec::new();
         for s in 0..self.slot_count() {
             if let Some(id) = self.item_id(SlotId(s)) {
                 match id.state {
-                    ItemState::Normal => items.push((s, usize::from(id.off), usize::from(id.len))),
+                    ItemState::Normal | ItemState::Marked => {
+                        items.push((s, usize::from(id.off), usize::from(id.len), id.state));
+                    }
                     ItemState::Dead if id.has_storage() => self.set_lp(
                         s,
                         ItemId {
@@ -388,9 +418,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> SlottedPage<B> {
 
         // Highest offset first: each item moves toward higher addresses and
         // all not-yet-moved items lie strictly below its old start.
-        items.sort_unstable_by_key(|&(_, off, _)| std::cmp::Reverse(off));
+        items.sort_unstable_by_key(|&(_, off, ..)| std::cmp::Reverse(off));
         let mut pos = self.special_offset();
-        for (slot, old, len) in items {
+        for (slot, old, len, state) in items {
             let aligned = len.next_multiple_of(ITEM_ALIGN);
             pos -= aligned;
             let bytes = self.bytes_mut();
@@ -401,7 +431,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> SlottedPage<B> {
                 ItemId {
                     off: pos as u16,
                     len: len as u16,
-                    state: ItemState::Normal,
+                    state,
                 },
             );
         }
@@ -425,6 +455,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> SlottedPage<B> {
     /// [`SlottedPage::add_item`], this renumbers later slots, so it must not
     /// be used on heap pages (TIDs there must stay stable).
     pub fn insert_item_at(&mut self, pos: SlotId, data: &[u8]) -> Result<bool> {
+        self.insert_index_item(pos, data, false)
+    }
+
+    /// As [`SlottedPage::insert_item_at`]; `marked` items are `Marked`.
+    pub fn insert_index_item(&mut self, pos: SlotId, data: &[u8], marked: bool) -> Result<bool> {
         let len = data.len();
         if len == 0 || len > MAX_ITEM_SIZE {
             return Err(StorageError::InvalidItemSize { len });
@@ -449,7 +484,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> SlottedPage<B> {
             ItemId {
                 off: new_upper as u16,
                 len: len as u16,
-                state: ItemState::Normal,
+                state: if marked {
+                    ItemState::Marked
+                } else {
+                    ItemState::Normal
+                },
             },
         );
         self.set_lower(lower + LINE_POINTER_SIZE);
@@ -491,6 +530,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> SlottedPage<B> {
         bytes[lower - LINE_POINTER_SIZE..lower].fill(0);
         self.set_lower(lower - LINE_POINTER_SIZE);
         Ok(())
+    }
+
+    /// Makes `kind` the page's kind.
+    pub fn set_kind(&mut self, kind: PageKind) {
+        self.bytes_mut()[off::KIND] = kind as u8;
     }
 
     fn expect_state(&self, slot: SlotId, expected: ItemState) -> Result<ItemId> {
@@ -537,11 +581,6 @@ fn check_item_id(id: ItemId, upper: u16, special: u16) -> Result<()> {
         ItemState::Dead if id.len == 0 && id.off != 0 => {
             return Err(StorageError::CorruptPage(
                 "dead line pointer with offset only",
-            ));
-        }
-        ItemState::Redirect if id.len != 0 => {
-            return Err(StorageError::CorruptPage(
-                "redirect line pointer has storage",
             ));
         }
         _ => {}

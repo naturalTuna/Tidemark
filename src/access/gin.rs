@@ -331,7 +331,7 @@ struct List {
     /// `None` before the first call.
     cursor: Option<ScanCursor>,
     /// Those of the leaf read last, from `pos` on.
-    entries: Vec<(Vec<u8>, Tid)>,
+    tids: Vec<Tid>,
     pos: usize,
     done: bool,
 }
@@ -341,7 +341,7 @@ impl List {
         Self {
             key,
             cursor: None,
-            entries: Vec::new(),
+            tids: Vec::new(),
             pos: 0,
             done: false,
         }
@@ -357,11 +357,11 @@ impl List {
         // the place; from there on, every entry is behind it.
         let (mut before, mut searched) = (false, false);
         loop {
-            let rest = &self.entries[self.pos..];
-            if rest.first().is_some_and(|(_, t)| *t < at) {
-                self.pos += rest.partition_point(|(_, t)| *t < at);
+            let rest = &self.tids[self.pos..];
+            if rest.first().is_some_and(|t| *t < at) {
+                self.pos += rest.partition_point(|t| *t < at);
             }
-            if let Some((_, t)) = self.entries.get(self.pos) {
+            if let Some(t) = self.tids.get(self.pos) {
                 return Ok(Some(*t));
             }
             if self.done {
@@ -376,16 +376,9 @@ impl List {
                 }
             };
             self.pos = 0;
-            match cursor.next_leaf(tree)? {
-                Some(entries) => {
-                    before = !entries.is_empty();
-                    self.entries = entries;
-                }
-                None => {
-                    self.entries.clear();
-                    self.done = true;
-                }
-            }
+            self.tids.clear();
+            self.done = !cursor.next_tids(tree, &mut self.tids)?;
+            before = !self.tids.is_empty();
         }
     }
 }

@@ -86,6 +86,9 @@ pub enum PageKind {
     BTree = 2,
     /// Commit log page: transaction status bits after the header.
     Clog = 3,
+    /// A B+Tree leaf that has lists of TIDs. A kind of its own so that
+    /// binaries from before there were any refuse the page.
+    BTreeLists = 4,
 }
 
 impl PageKind {
@@ -94,6 +97,7 @@ impl PageKind {
             1 => Some(Self::Heap),
             2 => Some(Self::BTree),
             3 => Some(Self::Clog),
+            4 => Some(Self::BTreeLists),
             _ => None,
         }
     }

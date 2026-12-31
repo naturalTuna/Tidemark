@@ -11,6 +11,26 @@ To decide:
 - **Large scans and the buffer pool.** A scan larger than the pool replaces
   its contents; PostgreSQL uses a small ring of buffers for these.
 
+Settled with the recommendation while implementing resume point 47, to be
+moved into `DESIGN.md`:
+
+- **jsonb values are their stored bytes**, checked once when read; the tree
+  exists only while a value is built or changed (as PostgreSQL's
+  JsonbContainer and JsonbValue).
+- **Indexes are built from sorted entries**, bottom-up, leaves 90% full.
+  Sorting takes 64 MB (a constant; PostgreSQL has maintenance_work_mem) and
+  goes on in a temporary file, which counts against `temp_file_limit`. The
+  pages are logged as full images. This replaces "생성: 엔트리를 64MB씩 정렬해
+  넣는다" in [GIN 인덱스].
+- **The entries of inverted indexes wait until the end of the statement**
+  (or 16 MB of them), then go in leaf by leaf with one WAL record each.
+  PostgreSQL's pending list keeps them across statements and makes searches
+  read it; here nothing is left behind. Other indexes are not put off:
+  foreign keys look at them in the middle of a statement.
+- **Relations are extended with fallocate**, not by writing zeros, on file
+  systems that support it (PostgreSQL 16 does so from 8 pages on).
+- **Hash joins and sorts keep only the columns read above them.**
+
 What was here before moved into `DESIGN.md`: steps 26-30 as
 r34 (2026-12-15), pruning, HOT, tm_wait_events, EXPLAIN, subqueries and CTEs
 as r35 (2026-12-16), COPY and TLS as r36 (2026-12-17), rewind as r38

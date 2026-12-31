@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-31 (jsonb·배열 GIN 인덱스; 한 페이지보다 큰 값(TOAST); 질의 메모리 상한과 디스크 정렬·해시, json·jsonb; 세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-31 (느린 질의 줄이기: 저장된 바이트로 읽는 jsonb, 정렬해서 짓는 인덱스, GIN 묶음 삽입, 쓰기 없는 파일 확장, 조인·정렬의 필요한 컬럼만; jsonb·배열 GIN 인덱스; 한 페이지보다 큰 값(TOAST); 질의 메모리 상한과 디스크 정렬·해시, json·jsonb; 세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -471,13 +471,26 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    전체 테스트 916개 통과(ignored 5개 중 psql 4개는 따로 실행해 통과), clippy, fmt 통과.
    다음 추천: (1) B+Tree 중복 키 압축과 정렬된 엔트리의 묶음 생성(GIN의 크기·생성 시간, 일반 인덱스의 CREATE INDEX에도 이득), (2) 인덱스 없는 jsonb 조건의 행당 비용(PG의 약 9~10배), (3) 아래 후보의 3번부터.
 
+47. (완료, 2026-12-31) 느린 질의 줄이기. 데이터 디렉터리 형식은 그대로지만, 새 WAL 레코드(B+Tree BUILD, INSERT_MANY)가 있는 WAL은 이전 바이너리가 재생하지 못한다. 대기 사본과 reader를 먼저 바꾼다.
+   - jsonb를 트리로 풀지 않고 저장된 바이트 그대로 읽고 비교한다(`src/types/jsonb.rs`). 트리는 만들고 고칠 때만 쓴다.
+   - CREATE INDEX는 엔트리를 정렬해(64MB, 넘으면 임시 파일) B+Tree를 아래에서 위로 짓는다. 일반·UNIQUE·GIN 모두(`src/access/btree/{sort,build}.rs`).
+   - INSERT·COPY·UPDATE 한 문장의 GIN 엔트리는 모아서(16MB마다, 문장 끝에) 정렬해 leaf마다 한 번에 넣는다.
+   - 파일 확장이 0을 쓰지 않는다(`StorageBackend::extend`, `fallocate`; 지원하지 않으면 0을 쓴다). 모든 테이블과 인덱스의 확장에 해당한다.
+   - 해시 조인과 정렬은 읽는 컬럼의 값만 한 벡터에 둔다. 20만 행 조인이 기본 work_mem(32MB)에 들어간다(27.5MB).
+   함께 고친 버그: 분할과 부모 갱신 사이에 크래시가 난 leaf의 오른쪽으로 가는 삽입은 그 분할을 마무리하지 않고 지나갔고, 오른쪽 페이지가 다시 분할될 때 `downlink to split page not found`로 계속 실패했다. 이제 지나가는 삽입이 마무리한다(PG의 `_bt_moveright`와 같음). 옛 코드에서 실패하는 테스트를 넣었다.
+   성능: `docs/BENCHMARK.md`의 "느린 질의 줄이기". 인덱스 없는 jsonb 조건 3.6~4.7배, GIN 생성 5~7.5배, GIN 대량 삽입 3~4배, 재기동 직후 CREATE INDEX 약 8배, 해시 조인 약 1.8배, 정렬 약 1.7배 빨라졌다.
+   남은 한계: GIN 크기는 그대로(PG의 1.9~7배), 모든 행에 있는 키의 GIN 조회 약 5배, GIN 대량 삽입 2~3배 느림. 일반 인덱스의 엔트리는 모으지 않는다(외래 키가 문장 중간에 본다).
+   검증: GIN 삽입과 CREATE INDEX가 도는 서버를 kill -9로 죽이고 다시 띄워, 인덱스로 찾은 답과 스캔한 답이 같음을 5회 확인. 디스크를 쓰는 시험 모드의 SQL 테스트 전체, 실제 psql 테스트 4개.
+   전체 테스트 926개 통과(단위 831, 통합 95; ignored 5개 중 psql 4개는 따로 실행해 통과), clippy, fmt 통과. `statement_timeout_and_pg_sleep`은 릴리스 빌드와 겹친 실행에서 2회 실패했고(1.1초 문장이 2초 제한을 넘김), 겹치지 않은 실행에서는 모두 통과했다: 부하로 본다.
+   다음 추천: B+Tree 중복 키 압축(GIN 크기와 흔한 키 조회, 일반 인덱스에도 이득; 디스크 형식이 바뀌어 설계 결정이 먼저 필요하다), 그다음 아래 후보의 4번.
+
 ## 다음 작업 후보 (기록만, 2026-12-31 사용자 지시)
 
 44번을 마친 시점의 추천 순서(1번은 45번에서 해소)와 조치 방향. 방향은 제안이며 설계는 시작할 때 정한다. 한계 전체는 44번의 "남은 한계".
 
 1. (해소, 재개 지점 45번) TOAST: 행이 한 페이지(약 8KB)를 넘지 못한다. json에서 먼저 부딪힌다. 방향: 큰 값의 압축과 별도 테이블 분할 저장. 디스크 형식이 바뀔 수 있어 설계 결정이 먼저 필요하다.
 2. (해소, 재개 지점 46번) jsonb GIN 인덱스: `@>`, `?` 조회가 지금은 전체 스캔이다. 배열의 `@>`, `&&`에도 쓸 수 있다.
-3. 조인·정렬의 행에 필요한 컬럼만 두기: 지금은 안 쓰는 컬럼 자리까지 행당 약 300바이트라, 20만 행 해시 조인이 32MB를 넘어 디스크를 쓴다(약 1.1~1.3배).
+3. (해소, 재개 지점 47번) 조인·정렬의 행에 필요한 컬럼만 두기: 지금은 안 쓰는 컬럼 자리까지 행당 약 300바이트라, 20만 행 해시 조인이 32MB를 넘어 디스크를 쓴다(약 1.1~1.3배).
 4. 서버 전체의 메모리 상한: 지금은 문장마다의 상한뿐이라 동시 문장 수만큼 곱해진다. 방향: 모든 문장의 합을 세고, 넘으면 일찍 디스크로 보내거나 53200.
 5. 예산에 들지 않는 메모리: 인덱스 스캔의 TID, VACUUM의 죽은 TID(나눠서 처리).
 6. json의 빠진 기능: jsonpath, json_to_record·populate_record, 첨자 대입, `IS JSON`, WITH ORDINALITY, 윈도 함수로 쓴 json 집계. 서브쿼리의 LATERAL.

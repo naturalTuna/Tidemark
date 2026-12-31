@@ -487,7 +487,9 @@ pub struct IndexScan {
     ranges: std::vec::IntoIter<KeyRange>,
     cursor: Option<ScanCursor>,
     /// The entries of the leaf read last, and the next one to look at.
-    entries: Vec<(Vec<u8>, Tid)>,
+    entries: Vec<Tid>,
+    /// Their keys, if `keyed`.
+    keys: Vec<Vec<u8>>,
     pos: usize,
     /// The visible rows of the entries before `pos` that were fetched
     /// together, the next one to look at, and the place in `entries` of
@@ -607,6 +609,7 @@ impl IndexScan {
             ranges: ranges.into_iter(),
             cursor: None,
             entries: Vec::new(),
+            keys: Vec::new(),
             pos: 0,
             rows: PageRows::default(),
             row: 0,
@@ -628,7 +631,7 @@ impl IndexScan {
             let env = &self.env;
             while self.entries.len() < *want {
                 match search.next(&self.tree, &mut || env.check())? {
-                    Some(tid) => self.entries.push((Vec::new(), tid)),
+                    Some(tid) => self.entries.push(tid),
                     None => break,
                 }
             }
@@ -637,11 +640,18 @@ impl IndexScan {
         }
         while self.entries.is_empty() {
             self.env.check()?;
-            if let Some(c) = &mut self.cursor
-                && let Some(entries) = c.next_leaf(&self.tree)?
-            {
-                self.entries = entries;
-                continue;
+            if let Some(c) = &mut self.cursor {
+                let more = if self.keyed.is_some() {
+                    let found = c.next_leaf(&self.tree)?;
+                    let more = found.is_some();
+                    (self.keys, self.entries) = found.into_iter().flatten().unzip();
+                    more
+                } else {
+                    c.next_tids(&self.tree, &mut self.entries)?
+                };
+                if more {
+                    continue;
+                }
             }
             let Some((lower, upper)) = self.ranges.next() else {
                 self.cursor = None;
@@ -667,18 +677,16 @@ impl IndexScan {
         let env = &self.env;
         env.check()?;
         let start = self.pos;
-        let blk = self.entries[start].1.blk;
+        let blk = self.entries[start].blk;
         let count = (self.entries[start..].iter())
             .take(self.batch)
-            .take_while(|(_, tid)| tid.blk == blk)
+            .take_while(|tid| tid.blk == blk)
             .count();
         self.pos += count;
         self.batch = (self.batch * 2).min(MOST);
         self.row = 0;
         self.origin.clear();
-        let slots = self.entries[start..self.pos]
-            .iter()
-            .map(|(_, tid)| tid.slot);
+        let slots = self.entries[start..self.pos].iter().map(|tid| tid.slot);
         self.heap.fetch_visible_into(
             blk,
             slots,
@@ -699,7 +707,7 @@ impl IndexScan {
     ) -> Result<Option<Tid>> {
         loop {
             while let Some((tid, t)) = self.rows.get(self.row) {
-                let key = &self.entries[self.origin[self.row]].0;
+                let entry = self.origin[self.row];
                 self.row += 1;
                 // Entries under several keys may lead to one version of a
                 // HOT chain (an index built over the chain; see
@@ -711,7 +719,7 @@ impl IndexScan {
                 let at_its_place = |row: &[Value]| match &self.keyed {
                     Some((table, index)) => {
                         Catalog::index_key_into(table, index, row, &mut self.key)?;
-                        Ok(self.key == *key)
+                        Ok(self.key == self.keys[entry])
                     }
                     None => Ok(true),
                 };

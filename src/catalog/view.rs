@@ -66,6 +66,7 @@ impl Catalog {
             oid,
             name: name.to_owned(),
             kind: RelKind::View,
+            toast: None,
             rel: RelFileId(0),
             columns: columns.to_vec(),
             owner,

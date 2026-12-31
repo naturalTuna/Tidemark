@@ -35,7 +35,8 @@ use super::spill::{
 use super::window::Window;
 use crate::access::btree::{BTree, ScanCursor};
 use crate::access::heap::{HeapFile, PageRows};
-use crate::access::tuple::{Columns, Tid, TupleDesc, deform_columns};
+use crate::access::toast::Toast;
+use crate::access::tuple::{Columns, Tid, TupleDesc, TupleHeader, deform_columns};
 use crate::access::visibility::Me;
 use crate::buffer::{BufferPool, ReadAhead};
 use crate::catalog::{Catalog, IndexInfo, RelationInfo};
@@ -263,6 +264,11 @@ fn group_key_value(v: &Value, out: &mut Vec<u8>) {
                 out.push(16);
                 crate::access::btree::key::json_key(j, out);
             }
+            // Not read, so not grouped by either.
+            Value::Stored(s) => {
+                out.push(17);
+                out.extend_from_slice(s.as_bytes());
+            }
             Value::Array(a) => {
                 out.push(14);
                 out.extend_from_slice(&(a.items.len() as u32).to_le_bytes());
@@ -305,12 +311,25 @@ struct RowReader {
     filter: Option<Expr>,
     deciding: Columns,
     others: Columns,
+    toast: Toast,
+    mem: Memory,
+    /// Leave the values that are compressed or not in the row unread, for
+    /// an UPDATE to pass on; only the filter sees them.
+    raw: bool,
 }
 
 impl RowReader {
     /// `checked`: the columns the caller of [`RowReader::read`] looks at
     /// itself to decide.
-    fn new(desc: TupleDesc, filter: Option<Expr>, need: Need, checked: Need) -> Self {
+    fn new(
+        table: &RelationInfo,
+        env: &ExecEnv,
+        filter: Option<Expr>,
+        need: Need,
+        checked: Need,
+        raw: bool,
+    ) -> Self {
+        let desc = table.desc();
         let deciding = checked.and(&filter).0;
         let others = need.0.iter().zip(&deciding).map(|(&n, &d)| n && !d);
         Self {
@@ -318,7 +337,24 @@ impl RowReader {
             deciding: Columns::new(&desc, deciding),
             desc,
             filter,
+            toast: Toast::new(table.toast, &env.pool),
+            mem: env.mem.clone(),
+            raw,
         }
+    }
+
+    /// Reads the values in the columns `cols` of `row` that are compressed
+    /// or elsewhere.
+    fn read_stored(&self, row: &mut Row, cols: &Columns) -> Result<()> {
+        for (i, v) in row.iter().enumerate() {
+            if let Value::Stored(s) = v
+                && cols.has(i)
+                && let Some(p) = s.as_pointer()
+            {
+                self.mem.read_large(p.raw_len as usize)?;
+            }
+        }
+        Ok(self.toast.read_columns(&self.desc, row, |i| cols.has(i))?)
     }
 
     /// Decodes `tuple` into `row` if `check`, the filter and then `accept`
@@ -335,11 +371,20 @@ impl RowReader {
             row.clear();
             row.resize(width, Value::Null);
         }
+        let stored = TupleHeader::decode(tuple)?.has_stored();
         deform_columns(&self.desc, tuple, &self.deciding, row)?;
+        if stored {
+            self.read_stored(row, &self.deciding)?;
+        }
         if !check(row)? || !passes(&self.filter, row)? || !accept(row)? {
             return Ok(false);
         }
         deform_columns(&self.desc, tuple, &self.others, row)?;
+        if stored && self.raw {
+            deform_columns(&self.desc, tuple, &self.deciding, row)?;
+        } else if stored {
+            self.read_stored(row, &self.others)?;
+        }
         Ok(true)
     }
 }
@@ -512,7 +557,13 @@ impl SeenTids {
 
 impl IndexScan {
     /// Opens `plan`, a [`Plan::IndexScan`].
-    fn open(plan: &Plan, env: &Arc<ExecEnv>, need: Need, mut checked: Need) -> Result<Self> {
+    fn open(
+        plan: &Plan,
+        env: &Arc<ExecEnv>,
+        need: Need,
+        mut checked: Need,
+        raw: bool,
+    ) -> Result<Self> {
         let Plan::IndexScan {
             table,
             index,
@@ -539,7 +590,7 @@ impl IndexScan {
         Ok(Self {
             heap: HeapFile::open(table.rel, env.pool.clone())?,
             env: env.clone(),
-            reader: RowReader::new(table.desc(), filter.clone(), need, checked),
+            reader: RowReader::new(table, env, filter.clone(), need, checked, raw),
             tree: index.open_tree(&env.pool),
             ranges: ranges.into_iter(),
             cursor: None,
@@ -693,20 +744,32 @@ impl TableScan {
     }
 }
 
-/// Opens a scan node of the plan (`Scan` or `IndexScan`), decoding every
-/// column.
+/// Opens a scan node of the plan (`Scan` or `IndexScan`) for an UPDATE or
+/// DELETE: it decodes every column, but leaves large values unread
+/// ([`Value::Stored`]).
 pub fn table_scan(plan: &Plan, env: &Arc<ExecEnv>) -> Result<TableScan> {
     let width = plan.width();
-    open_scan(plan, env, Need::all(width), Need::none(width))
+    open_scan(plan, env, Need::all(width), Need::none(width), true)
+}
+
+/// For each of `width` columns whether `exprs` read it.
+pub fn columns_of<'a>(width: usize, exprs: impl IntoIterator<Item = &'a Expr>) -> Vec<bool> {
+    Need::of(width, exprs).0
 }
 
 /// Opens a scan node of the plan of whose rows the columns `need` are read,
 /// `checked` already by the `accept` of [`Operator::next_if`].
-fn open_scan(plan: &Plan, env: &Arc<ExecEnv>, need: Need, checked: Need) -> Result<TableScan> {
+fn open_scan(
+    plan: &Plan,
+    env: &Arc<ExecEnv>,
+    need: Need,
+    checked: Need,
+    raw: bool,
+) -> Result<TableScan> {
     match plan {
         Plan::Scan { table, filter } => {
             let heap = HeapFile::open(table.rel, env.pool.clone())?;
-            let reader = RowReader::new(table.desc(), filter.clone(), need, checked);
+            let reader = RowReader::new(table, env, filter.clone(), need, checked, raw);
             Ok(TableScan::Seq(Box::new(SeqScan::new(
                 heap,
                 reader,
@@ -714,7 +777,7 @@ fn open_scan(plan: &Plan, env: &Arc<ExecEnv>, need: Need, checked: Need) -> Resu
             )?)))
         }
         Plan::IndexScan { .. } => Ok(TableScan::Index(Box::new(IndexScan::open(
-            plan, env, need, checked,
+            plan, env, need, checked, raw,
         )?))),
         _ => Err(SqlError::internal("not a table scan")),
     }
@@ -2308,7 +2371,11 @@ impl Lead {
             Value::Bpchar(s) => bytes(crate::types::unpadded(s).as_bytes()),
             Value::Bytea(b) => bytes(b),
             Value::Uuid(u) => bytes(u),
-            Value::Numeric(_) | Value::Array(_) | Value::Json(_) | Value::Jsonb(_) => (0, false),
+            Value::Numeric(_)
+            | Value::Array(_)
+            | Value::Json(_)
+            | Value::Jsonb(_)
+            | Value::Stored(_) => (0, false),
         };
         let bits = if key.desc { !bits } else { bits };
         (Self { class: 1, bits }, exact)
@@ -2762,6 +2829,8 @@ pub struct NodeStats {
     /// The most memory it held at a time, and what it wrote to disk, in
     /// bytes.
     pub memory: u64,
+    /// Values read from a chunk table.
+    pub large_values: u64,
     pub disk: u64,
 }
 
@@ -2822,6 +2891,7 @@ impl Instrument {
         let run = self.nodes.get(&std::ptr::from_ref(plan).addr())?;
         let mut stats = *run.stats.lock();
         let (memory, disk) = run.used.get();
+        stats.large_values += run.used.large_values();
         stats.memory = stats.memory.max(memory);
         stats.disk += disk;
         Some(stats)
@@ -2898,10 +2968,19 @@ fn build_checked(
     let start = Instant::now();
     let memory = (env.mem).at(ins.as_deref_mut().map(|i| i.run(plan).used.clone()));
     let op: Box<dyn Operator> = match plan {
-        Plan::Scan { .. } | Plan::IndexScan { .. } => match open_scan(plan, env, need, checked)? {
-            TableScan::Seq(s) => s,
-            TableScan::Index(s) => s,
-        },
+        Plan::Scan { .. } | Plan::IndexScan { .. } => {
+            // For EXPLAIN ANALYZE to say what it read.
+            let counted = ins.is_some().then(|| {
+                Arc::new(ExecEnv {
+                    mem: memory,
+                    ..(**env).clone()
+                })
+            });
+            match open_scan(plan, counted.as_ref().unwrap_or(env), need, checked, false)? {
+                TableScan::Seq(s) => s,
+                TableScan::Index(s) => s,
+            }
+        }
         Plan::Values { rows, .. } => Box::new(Values {
             rows: rows.clone().into_iter(),
         }),
@@ -3048,7 +3127,11 @@ fn build_checked(
             remaining: *limit,
             skip: *offset,
         }),
-        Plan::TidScan { input } => Box::new(TidScan(table_scan(input, env)?)),
+        Plan::TidScan { input } => {
+            let width = input.width();
+            let (need, checked) = (Need::all(width), Need::none(width));
+            Box::new(TidScan(open_scan(input, env, need, checked, false)?))
+        }
         Plan::LockRows { input, .. } => {
             let input = build_with(input, env, ins.as_deref_mut())?;
             Box::new(LockRows::new(plan, input, env)?)

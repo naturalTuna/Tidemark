@@ -1515,7 +1515,8 @@ fn put_int(x: i64, out: &mut BytesMut) {
 /// PostgreSQL's binary send format of a value of type `ty`.
 fn binary(ty: DataType, v: &Value) -> Option<Vec<u8>> {
     Some(match v {
-        Value::Null => return None,
+        // Scans have read what is sent.
+        Value::Null | Value::Stored(_) => return None,
         Value::Int2(x) => x.to_be_bytes().to_vec(),
         Value::Int4(x) | Value::Date(x) => x.to_be_bytes().to_vec(),
         Value::Int8(x) | Value::Timestamp(x) | Value::TimestampTz(x) => x.to_be_bytes().to_vec(),

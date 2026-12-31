@@ -144,6 +144,7 @@ mod tests {
             oid: 1,
             name: name.into(),
             kind: super::super::RelKind::Table,
+            toast: None,
             rel: crate::storage::backend::RelFileId(1),
             columns: Vec::new(),
             owner: 10,

@@ -345,6 +345,10 @@ impl Database {
         let Some(table) = &self.catalog.lookup_oid(&mut t, table.oid)? else {
             return Ok(None);
         };
+        // A table from before there were chunk tables gets its own now.
+        if table.lacks_toast() {
+            self.catalog.create_toast(&mut t, table)?;
+        }
         let stats = if table.oid < FIRST_OID {
             self.catalog.vacuum_system_table(&mut t, table.rel)?
         } else {
@@ -363,6 +367,15 @@ impl Database {
             },
         );
         Ok(Some(stats))
+    }
+
+    /// Vacuums the chunk table `oid` (after its table, whose dead rows point
+    /// at the dead chunks). Autovacuum treats it as a table of its own.
+    fn vacuum_toast(&self, oid: u32, interrupt: Option<&Interrupt>) -> Result<()> {
+        if let Some(info) = self.lookup_table(oid)? {
+            self.vacuum_table(&info, false, interrupt)?;
+        }
+        Ok(())
     }
 
     pub fn lock_manager(&self) -> &Arc<LockManager> {
@@ -2169,6 +2182,9 @@ impl Session {
                 continue;
             }
             self.db.vacuum_table(&info, false, Some(&self.interrupt))?;
+            if let Some(t) = &info.toast {
+                self.db.vacuum_toast(t.oid, Some(&self.interrupt))?;
+            }
         }
         Ok(r)
     }
@@ -3436,7 +3452,7 @@ impl Session {
                         }
                         Some(c) => {
                             if let Some(r) = self.upsert(txn, &mut w, &tw, c, row, first_cid)? {
-                                out.add(&r)?;
+                                out.add_of(&tw, &r)?;
                             }
                         }
                     }
@@ -3527,8 +3543,11 @@ impl Session {
             if own && h.cmin >= first_cid {
                 return Err(again());
             }
+            // Its large values stay unread where nothing looks at them.
             let old = deform_tuple(&tw.table.desc(), &tuple)?;
-            let both: exec::Row = old.iter().chain(row).cloned().collect();
+            let exprs = u.assignments.iter().map(|(_, e)| e).chain(&u.filter);
+            let seen = tw.seen(&old, &exec::columns_of(old.len(), exprs))?;
+            let both: exec::Row = seen.iter().chain(row).cloned().collect();
             if let Some(f) = &u.filter
                 && !f.holds(&both)?
             {
@@ -3639,6 +3658,12 @@ impl Session {
         let tw = w.table(txn, table, Some(rules.clone()))?;
         let desc = table.desc();
         let mut out = Written::new(returning, &env.mem);
+        // The columns whose large values have to be read: for the new values,
+        // for RETURNING, and to look at a newer version of a row.
+        let width = desc.attrs.len();
+        let set = assignments.unwrap_or_default().iter().map(|(_, e)| e);
+        let assigned = exec::columns_of(width, set);
+        let filtered = exec::columns_of(width, &filter);
         loop {
             let start = started.map(|_| Instant::now());
             let next = rows.next_with_tid()?;
@@ -3656,8 +3681,9 @@ impl Session {
                 let new_row = match assignments {
                     Some(set) => {
                         let mut new_row = row.clone();
+                        let seen = tw.seen(&row, &assigned)?;
                         for (col, e) in set {
-                            new_row[*col] = e.eval(&row)?;
+                            new_row[*col] = e.eval(&seen)?;
                         }
                         Some(new_row)
                     }
@@ -3669,7 +3695,7 @@ impl Session {
                 };
                 match result {
                     TmResult::Ok(_) => {
-                        out.add(new_row.as_ref().unwrap_or(&row))?;
+                        out.add_of(&tw, new_row.as_ref().unwrap_or(&row))?;
                         break;
                     }
                     TmResult::Updated { ctid, .. } => {
@@ -3682,7 +3708,7 @@ impl Session {
                         };
                         let r = deform_tuple(&desc, &t)?;
                         let passes = match &filter {
-                            Some(f) => f.holds(&r)?,
+                            Some(f) => f.holds(&tw.seen(&r, &filtered)?)?,
                             None => true,
                         };
                         if !passes {
@@ -3736,6 +3762,14 @@ impl<'a> Written<'a> {
                 .push(exprs.iter().map(|e| e.eval(row)).collect::<Result<_>>()?)?;
         }
         Ok(())
+    }
+
+    /// Adds a row of `tw`'s table whose large values may be unread.
+    fn add_of(&mut self, tw: &TableWriter, row: &[Value]) -> Result<()> {
+        match self.returning {
+            Some(exprs) => self.add(&tw.seen(row, &exec::columns_of(row.len(), exprs))?),
+            None => self.add(row),
+        }
     }
 
     fn outcome(self) -> Outcome {

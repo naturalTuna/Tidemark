@@ -13,6 +13,7 @@ use super::exec::{ExecEnv, Operator, Row, passes};
 use super::expr::Expr;
 use super::plan::{Plan, RowWait, tid_of};
 use crate::access::heap::{HeapFile, TmResult};
+use crate::access::toast::Toast;
 use crate::access::tuple::{Tid, TupleDesc, TupleHeader, deform_tuple};
 use crate::catalog::{Catalog, IndexInfo, RelationInfo};
 use crate::storage::backend::RelFileId;
@@ -25,6 +26,7 @@ pub(super) struct LockRows {
     locker: RowLocker,
     heap: HeapFile,
     desc: TupleDesc,
+    toast: Toast,
     table: Arc<RelationInfo>,
     indexes: Vec<IndexInfo>,
     filter: Option<Expr>,
@@ -70,6 +72,7 @@ impl LockRows {
             locker,
             heap: HeapFile::open(table.rel, env.pool.clone())?,
             desc: table.desc(),
+            toast: Toast::new(table.toast, &env.pool),
             table: table.clone(),
             indexes: indexes.clone(),
             filter: filter.clone(),
@@ -140,7 +143,9 @@ impl LockRows {
             let Some(t) = self.heap.fetch(tid)? else {
                 return Ok(Locked::Skip);
             };
-            let row = deform_tuple(&self.desc, &t)?;
+            let mut row = deform_tuple(&self.desc, &t)?;
+            let keys = |i| self.indexes.iter().any(|x| x.reads(i));
+            self.toast.read_columns(&self.desc, &mut row, keys)?;
             let own = Some(TupleHeader::decode(&t)?.xmin) == env.me.xid;
             let keys = if own {
                 Vec::new() // others wait for us to end already
@@ -154,6 +159,7 @@ impl LockRows {
             let state = self.heap.row_state(tid, &env.me, tm)?;
             if state.is_none() {
                 return Ok(if newer {
+                    self.toast.read_columns(&self.desc, &mut row, |_| true)?;
                     Locked::Newer(row)
                 } else {
                     Locked::Same

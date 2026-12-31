@@ -908,6 +908,17 @@ fn bool_value(b: Option<bool>) -> Value {
     b.map_or(Value::Null, Value::Bool)
 }
 
+/// Column `i` of `row`. A value nobody has read from where it is stored is a
+/// scan's mistake: better an error than a wrong answer.
+#[inline]
+fn column(row: &[Value], i: usize) -> Result<&Value> {
+    match row.get(i) {
+        Some(Value::Stored(_)) => Err(crate::types::TypeError::Unread.into()),
+        Some(v) => Ok(v),
+        None => Err(SqlError::internal("column index out of range")),
+    }
+}
+
 impl Expr {
     pub fn col(i: usize) -> Self {
         Expr::Column(i)
@@ -918,10 +929,7 @@ impl Expr {
     pub fn eval_ref<'a>(&'a self, row: &'a [Value]) -> Result<Cow<'a, Value>> {
         match self {
             Expr::Const(v) => Ok(Cow::Borrowed(v)),
-            Expr::Column(i) => row
-                .get(*i)
-                .map(Cow::Borrowed)
-                .ok_or_else(|| SqlError::internal("column index out of range")),
+            Expr::Column(i) => column(row, *i).map(Cow::Borrowed),
             // A cast that changes nothing (a VARCHAR column used as text).
             Expr::Cast {
                 arg,
@@ -1079,10 +1087,7 @@ impl Expr {
                 }
                 _ => return Err(SqlError::internal("subquery not run")),
             },
-            Expr::Column(i) => row
-                .get(*i)
-                .cloned()
-                .ok_or_else(|| SqlError::internal("column index out of range"))?,
+            Expr::Column(i) => column(row, *i)?.clone(),
             Expr::Neg(a) => match a.eval(row)? {
                 Value::Null => Value::Null,
                 Value::Int2(x) => Value::Int2(x.checked_neg().ok_or_else(|| overflow("smallint"))?),

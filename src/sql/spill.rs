@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use super::error::{Result, SqlError, code};
 use super::exec::Row;
 use super::keys;
-use crate::types::{Array, Json, Numeric, TypeError, Value};
+use crate::types::{Array, Json, Numeric, Stored, TypeError, Value};
 
 /// The unit of the temporary file.
 const BLOCK: usize = 32 << 10;
@@ -71,9 +71,16 @@ pub struct NodeUse {
     used: AtomicUsize,
     peak: AtomicUsize,
     disk: AtomicU64,
+    /// Values read that were not in their rows.
+    large: AtomicU64,
 }
 
 impl NodeUse {
+    /// How many large values it read from a chunk table.
+    pub fn large_values(&self) -> u64 {
+        self.large.load(Ordering::Relaxed)
+    }
+
     /// The most memory it held at a time, and what it wrote to disk.
     pub fn get(&self) -> (u64, u64) {
         (
@@ -132,6 +139,28 @@ impl Memory {
             blocks: Vec::new(),
             tail: Vec::new(),
         }
+    }
+
+    /// Called before a value of `bytes` that is not in its row is read:
+    /// fails if it alone is more than the statement may have.
+    pub fn read_large(&self, bytes: usize) -> Result<()> {
+        if bytes > self.statement.limits.statement {
+            return Err(self.too_much());
+        }
+        if let Some(n) = &self.node {
+            n.large.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn too_much(&self) -> SqlError {
+        SqlError::new(
+            code::OUT_OF_MEMORY,
+            format!(
+                "statement needs more memory than statement_mem_limit ({}kB)",
+                self.statement.limits.statement >> 10
+            ),
+        )
     }
 
     fn work_mem(&self) -> usize {
@@ -206,13 +235,7 @@ impl Account {
             n.peak.fetch_max(used, Ordering::Relaxed);
         }
         if total > s.limits.statement {
-            return Err(SqlError::new(
-                code::OUT_OF_MEMORY,
-                format!(
-                    "statement needs more memory than statement_mem_limit ({}kB)",
-                    s.limits.statement >> 10
-                ),
-            ));
+            return Err(self.memory.too_much());
         }
         Ok(())
     }
@@ -272,6 +295,7 @@ fn heap_size(v: &Value) -> usize {
         Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => s.capacity() + ALLOCATION,
         Value::Jsonb(j) => size_of::<Json>() + ALLOCATION + j.heap_size(),
         Value::Bytea(b) => b.capacity() + ALLOCATION,
+        Value::Stored(s) => s.as_bytes().len() + ALLOCATION,
         Value::Numeric(n) => n.encoded_len() + ALLOCATION,
         Value::Array(a) => {
             size_of::<Array>() + ALLOCATION + a.items.iter().map(value_size).sum::<usize>()
@@ -632,6 +656,10 @@ impl RowStore {
     }
 
     pub fn push(&mut self, row: Row) -> Result<()> {
+        // A mistake of the operator below: rather an error than a NULL.
+        if row.iter().any(|v| matches!(v, Value::Stored(_))) {
+            return Err(TypeError::Unread.into());
+        }
         if self.tape.is_none() {
             if !self.account.full() {
                 self.account.grow(row_size(&row))?;
@@ -862,6 +890,7 @@ fn encode(v: &Value, out: &mut Vec<u8>) {
         Value::Bpchar(s) => bytes(11, s.as_bytes(), out),
         Value::Bytea(b) => bytes(12, b, out),
         Value::Json(s) => bytes(15, s.as_bytes(), out),
+        Value::Stored(s) => bytes(17, s.as_bytes(), out),
         Value::Jsonb(j) => {
             out.push(16);
             out.extend_from_slice(&(j.encoded_len() as u32).to_le_bytes());
@@ -923,6 +952,7 @@ fn decode(buf: &mut &[u8]) -> Result<Value> {
             Value::Numeric(n)
         }
         15 => Value::Json(text(buf)?),
+        17 => Value::Stored(Stored::decode(&bytes(buf)?)?),
         16 => {
             let len = u32::from_le_bytes(take_array(buf)?);
             Value::Jsonb(Box::new(Json::decode(take(buf, len as usize)?)?))

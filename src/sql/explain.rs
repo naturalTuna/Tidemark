@@ -142,6 +142,10 @@ fn actual(s: &NodeStats) -> String {
 fn space(s: &NodeStats) -> Option<String> {
     const LITTLE: u64 = 16 << 10;
     let kb = |bytes: u64| bytes.div_ceil(1 << 10);
+    if s.large_values > 0 {
+        // Only scans read them, and they keep no rows.
+        return Some(format!("Large values: {}", s.large_values));
+    }
     match (s.memory, s.disk) {
         (m, 0) if m < LITTLE => None,
         (m, 0) => Some(format!("Memory: {}kB", kb(m))),

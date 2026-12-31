@@ -3,6 +3,7 @@
 pub mod btree;
 pub mod heap;
 pub mod sequence;
+pub mod toast;
 pub mod tuple;
 pub mod undo;
 pub mod visibility;

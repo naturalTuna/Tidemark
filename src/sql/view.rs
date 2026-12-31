@@ -130,6 +130,7 @@ pub fn create(s: &Session, txn: &mut Transaction, v: &CreateView) -> Result<Quer
             require_same_columns(&old.columns, &columns)?;
             cat.replace_view(txn, &old, &columns, &def)?;
             RelationInfo {
+                toast: None,
                 columns,
                 view: Some(std::sync::Arc::new(def)),
                 ..(*old).clone()

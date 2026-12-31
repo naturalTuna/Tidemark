@@ -2,16 +2,19 @@
 //! constraints, index entries (unique indexes enforced), and foreign keys
 //! in both directions, including referential actions on child rows.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::binder::{Binder, Rules, parse_expr};
 use super::error::{Result, SqlError, code};
+use super::exec::columns_of;
 use super::expr::{CastMode, cast};
 use super::ri::{self, FkIn};
 use crate::access::btree::BTree;
 use crate::access::heap::{self, HeapFile, TmResult};
+use crate::access::toast::{Shrunk, Toast};
 use crate::access::tuple::{Tid, deform_tuple, form_tuple};
 use crate::buffer::BufferPool;
 use crate::catalog::{Catalog, CatalogError, FkAction, IndexInfo, RelationInfo};
@@ -25,6 +28,85 @@ pub struct TableWriter {
     pub rules: Rules,
     heap: HeapFile,
     indexes: Vec<(IndexInfo, BTree)>,
+    toast: Toast,
+    /// The columns whose values stay in the row: those of indexes and
+    /// foreign keys, which are read while pages are latched.
+    pinned: Vec<bool>,
+    /// The columns that indexes, constraints and foreign keys look at.
+    checked: Vec<bool>,
+}
+
+impl TableWriter {
+    fn open(
+        cat: &Catalog,
+        txn: &mut Transaction,
+        table: &RelationInfo,
+        rules: Rules,
+    ) -> Result<Self> {
+        let indexes = cat.table_indexes(txn, table)?;
+        let width = table.columns.len();
+        let mut pinned: Vec<bool> = (0..width)
+            .map(|i| {
+                indexes
+                    .iter()
+                    .any(|(x, _)| x.columns.contains(&(i as u16 + 1)))
+            })
+            .collect();
+        let keys = (rules.fk_out.iter().flat_map(|fk| &fk.cols))
+            .chain(rules.fk_in.iter().flat_map(|fk| &fk.cols));
+        for &c in keys {
+            pinned[c] = true;
+        }
+        let mut checked = columns_of(width, rules.checks.iter().map(|(_, e)| e));
+        for (i, c) in checked.iter_mut().enumerate() {
+            *c |= pinned[i] || indexes.iter().any(|(x, _)| x.reads(i));
+        }
+        Ok(Self {
+            heap: HeapFile::open(table.rel, cat.pool().clone())?,
+            toast: cat.open_toast(table),
+            indexes,
+            table: table.clone(),
+            rules,
+            pinned,
+            checked,
+        })
+    }
+
+    /// `row` with the large values read in the columns `wanted`.
+    pub fn seen<'a>(&self, row: &'a [Value], wanted: &[bool]) -> Result<Cow<'a, [Value]>> {
+        let wanted = |i| wanted.get(i) == Some(&true);
+        Ok(self.toast.seen(&self.table.desc(), row, wanted)?)
+    }
+
+    /// The tuple for `row`, whose largest values are compressed or moved out
+    /// first if it is long.
+    fn form(&self, txn: &mut Transaction, row: &[Value]) -> Result<Formed> {
+        let desc = self.table.desc();
+        let xid = txn.write_xid()?;
+        let short = self.toast.shrink(txn, &desc, row, |i| self.pinned[i])?;
+        let tuple = {
+            let row = short.as_ref().map_or(row, |s| &s.row);
+            form_tuple(&desc, row, xid, txn.command_id())?
+        };
+        Ok(Formed { tuple, short })
+    }
+}
+
+/// A row about to be stored.
+struct Formed {
+    tuple: Vec<u8>,
+    /// The row as it is stored, if it had to be made shorter.
+    short: Option<Shrunk>,
+}
+
+impl Formed {
+    /// Takes back the values moved out for a row that was not stored.
+    fn take_back(&self, txn: &mut Transaction, tw: &TableWriter) -> Result<()> {
+        if let Some(s) = &self.short {
+            tw.toast.take_back(txn, &s.written)?;
+        }
+        Ok(())
+    }
 }
 
 /// Writes rows of one statement (tables opened on first use).
@@ -57,12 +139,7 @@ impl<'a> Writer<'a> {
             Some(r) => r,
             None => Binder::new(self.cat, txn).table_rules(table)?,
         };
-        let t = Rc::new(TableWriter {
-            heap: HeapFile::open(table.rel, self.pool.clone())?,
-            indexes: self.cat.table_indexes(txn, table)?,
-            table: table.clone(),
-            rules,
-        });
+        let t = Rc::new(TableWriter::open(self.cat, txn, table, rules)?);
         self.tables.insert(table.oid, t.clone());
         Ok(t)
     }
@@ -88,9 +165,8 @@ impl<'a> Writer<'a> {
         row: &[Value],
     ) -> Result<Tid> {
         check_row(&tw.table, &tw.rules, row)?;
-        let xid = txn.write_xid()?;
-        let t = form_tuple(&tw.table.desc(), row, xid, txn.command_id())?;
-        let tid = tw.heap.insert_for(&t, txn)?;
+        let t = tw.form(txn, row)?;
+        let tid = tw.heap.insert_for(&t.tuple, txn)?;
         txn.count_insert(tw.table.oid);
         self.add_index_entries(txn, tw, row, tid)?;
         for fk in &tw.rules.fk_out {
@@ -117,7 +193,6 @@ impl<'a> Writer<'a> {
         row: &[Value],
     ) -> Result<Option<(Tid, Vec<u8>)>> {
         check_row(&tw.table, &tw.rules, row)?;
-        let desc = tw.table.desc();
         'again: loop {
             txn.check_interrupt()?;
             for (idx, tree) in &tw.indexes {
@@ -129,9 +204,8 @@ impl<'a> Writer<'a> {
                     return Ok(Some(found));
                 }
             }
-            let xid = txn.write_xid()?;
-            let t = form_tuple(&desc, row, xid, txn.command_id())?;
-            let tid = tw.heap.insert_for(&t, txn)?;
+            let t = tw.form(txn, row)?;
+            let tid = tw.heap.insert_for(&t.tuple, txn)?;
             for (idx, tree) in &tw.indexes {
                 match self
                     .cat
@@ -140,6 +214,7 @@ impl<'a> Writer<'a> {
                     Ok(()) => {}
                     Err(CatalogError::UniqueViolation(_)) if arbiters.contains(&idx.oid) => {
                         tw.heap.undo_insert(tid, txn)?;
+                        t.take_back(txn, tw)?;
                         continue 'again;
                     }
                     Err(e) => return Err(e.into()),
@@ -155,6 +230,8 @@ impl<'a> Writer<'a> {
 
     /// Replaces the version at `tid` (whose values are `old`) by `new`,
     /// waiting for concurrent writers; see [`HeapFile::update_waiting`].
+    /// Large values may be unread in both. Those of `old` have to be, for
+    /// what `new` does not share with it is deleted.
     pub fn update(
         &mut self,
         txn: &mut Transaction,
@@ -163,9 +240,11 @@ impl<'a> Writer<'a> {
         old: &[Value],
         new: &[Value],
     ) -> Result<TmResult> {
+        let (old_row, new_row) = (old, new);
+        let (old, new) = (tw.seen(old, &tw.checked)?, tw.seen(new, &tw.checked)?);
+        let (old, new) = (&*old, &*new);
         check_row(&tw.table, &tw.rules, new)?;
-        let xid = txn.write_xid()?;
-        let t = form_tuple(&tw.table.desc(), new, xid, txn.command_id())?;
+        let t = tw.form(txn, new_row)?;
         // HOT when no index key changes (PostgreSQL compares the indexed
         // columns' binary values; the encoded keys do the same here).
         let mut hot = true;
@@ -182,11 +261,14 @@ impl<'a> Writer<'a> {
             }
         }
         let r = change_row(txn, tw, old, &mut |txn, holds_key| {
-            tw.heap.update_unlocked(tid, &t, txn, hot, holds_key)
+            tw.heap.update_unlocked(tid, &t.tuple, txn, hot, holds_key)
         })?;
         let TmResult::Ok(new_tid) = r else {
+            t.take_back(txn, tw)?;
             return Ok(r);
         };
+        let stored = t.short.as_ref().map_or(new_row, |s| &s.row);
+        tw.toast.delete_unused(txn, old_row, Some(stored))?;
         txn.count_update(tw.table.oid);
         if hot && new_tid.blk == tid.blk {
             txn.count_hot_update(tw.table.oid);
@@ -206,7 +288,8 @@ impl<'a> Writer<'a> {
         Ok(r)
     }
 
-    /// Deletes the version at `tid` (whose values are `old`).
+    /// Deletes the version at `tid` (whose values are `old`, the large ones
+    /// unread).
     pub fn delete(
         &mut self,
         txn: &mut Transaction,
@@ -214,10 +297,13 @@ impl<'a> Writer<'a> {
         tid: Tid,
         old: &[Value],
     ) -> Result<TmResult> {
+        let old_row = old;
+        let old = &*tw.seen(old, &tw.checked)?;
         let r = change_row(txn, tw, old, &mut |txn, holds_key| {
             tw.heap.delete_unlocked(tid, txn, holds_key)
         })?;
         if let TmResult::Ok(_) = r {
+            tw.toast.delete_unused(txn, old_row, None)?;
             txn.count_delete(tw.table.oid);
             for fk in &tw.rules.fk_in {
                 self.parent_changed(txn, tw, fk, old, None)?;
@@ -306,7 +392,7 @@ impl<'a> Writer<'a> {
                         new_row[cc] = v.clone();
                     }
                     // SET DEFAULT back to the removed key still references it.
-                    if ri::references(fk, &new_row, parent_old) {
+                    if ri::references(fk, &ctw.seen(&new_row, &ctw.checked)?, parent_old) {
                         let parent = self.cat.lookup_oid(txn, fk.index.table)?;
                         let name = parent.map_or_else(String::new, |p| p.name);
                         return Err(ri::still_referenced_name(&name, fk));
@@ -323,7 +409,7 @@ impl<'a> Writer<'a> {
                         return Ok(());
                     };
                     let r = deform_tuple(&ctw.table.desc(), &t)?;
-                    if !ri::references(fk, &r, parent_old) {
+                    if !ri::references(fk, &ctw.seen(&r, &ctw.checked)?, parent_old) {
                         return Ok(());
                     }
                     (tid, row) = (latest, r);

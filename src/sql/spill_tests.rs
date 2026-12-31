@@ -200,7 +200,7 @@ fn results_larger_than_work_mem() {
     assert_eq!((lines, r.tag.as_str()), (3000, "COPY 3000"));
 }
 
-fn db_with(limits: Limits) -> std::sync::Arc<Database> {
+pub(super) fn db_with(limits: Limits) -> std::sync::Arc<Database> {
     let db = db();
     let s = db.default_settings();
     db.set_defaults(SessionDefaults {

@@ -36,6 +36,17 @@ impl Catalog {
         (v.snap, v.me)
     }
 
+    /// Makes the chunk table of the table `oid` if its columns have come to
+    /// need one.
+    fn ensure_toast(&self, txn: &mut Transaction, oid: u32) -> Result<()> {
+        if let Some(t) = self.latest_relation(txn, oid)?
+            && t.lacks_toast()
+        {
+            self.create_toast(txn, &t)?;
+        }
+        Ok(())
+    }
+
     /// Calls `f` on every live row of a table's file `rel`, which nobody
     /// else is changing.
     pub fn for_each_live<E: From<CatalogError>>(
@@ -47,6 +58,7 @@ impl Catalog {
         let v = self.latest(txn);
         let desc = table.desc();
         let heap = HeapFile::open(table.rel, self.pool.clone()).map_err(CatalogError::from)?;
+        let toast = self.open_toast(table);
         let rows = heap
             .scan_mvcc(v.snap, v.me, self.tm.as_ref())
             .map_err(CatalogError::from)?;
@@ -54,7 +66,10 @@ impl Catalog {
             if n % 1024 == 0 {
                 txn.check_interrupt().map_err(CatalogError::from)?;
             }
-            let row = deform_tuple(&desc, &r.map_err(CatalogError::from)?.1)
+            let mut row = deform_tuple(&desc, &r.map_err(CatalogError::from)?.1)
+                .map_err(CatalogError::from)?;
+            toast
+                .read_columns(&desc, &mut row, |_| true)
                 .map_err(CatalogError::from)?;
             f(txn, row)?;
         }
@@ -132,7 +147,7 @@ impl Catalog {
                 let new = attribute_row(table.oid, i + 1, column);
                 self.replace_row(txn, SYS_ATTRIBUTE, tid, &new, &table.name)?;
                 txn.next_command();
-                return Ok(());
+                return self.ensure_toast(txn, table.oid);
             }
         }
         Err(CatalogError::Corrupt("column without sys_attribute row"))
@@ -156,7 +171,7 @@ impl Catalog {
             row[4] = Value::Int4(n as i32);
         })?;
         txn.next_command();
-        Ok(())
+        self.ensure_toast(txn, table.oid)
     }
 
     /// Writes the rows of a table to a new file, changed by `f`, and builds
@@ -177,11 +192,15 @@ impl Catalog {
         let desc = new.desc();
         let heap = HeapFile::open(new.rel, self.pool.clone()).map_err(CatalogError::from)?;
         let indexes = self.table_indexes(txn, &new)?;
+        let toast = self.open_toast(&new);
+        let pinned = |i| indexes.iter().any(|(x, _)| x.reads(i));
         self.for_each_live::<E>(txn, old, &mut |txn, row| {
             let row = f(row)?;
             let mut write = || -> Result<()> {
                 let xid = txn.write_xid()?;
-                let t = form_tuple(&desc, &row, xid, txn.command_id())?;
+                let short = toast.shrink(txn, &desc, &row, pinned)?;
+                let stored = short.as_ref().map_or(&row, |s| &s.row);
+                let t = form_tuple(&desc, stored, xid, txn.command_id())?;
                 let tid = heap.insert_for(&t, txn)?;
                 txn.count_insert(new.oid);
                 for (idx, tree) in &indexes {

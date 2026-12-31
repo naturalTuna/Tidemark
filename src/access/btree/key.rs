@@ -174,6 +174,7 @@ pub fn encode_part(ty: DataType, order: KeyOrder, v: &Value, out: &mut Vec<u8>) 
         Value::Numeric(n) => numeric_key(n, out),
         Value::Json(_) => return Err(KeyError::Corrupt("json has no order")),
         Value::Jsonb(j) => json_key(j, out),
+        Value::Stored(_) => return Err(TypeError::Unread.into()),
         Value::Array(a) => {
             let DataType::Array(elem) = ty else {
                 return Err(KeyError::Corrupt("array of another type"));

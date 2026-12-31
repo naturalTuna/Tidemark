@@ -51,6 +51,8 @@ pub const RELKIND_TABLE: &str = "r";
 pub const RELKIND_INDEX: &str = "i";
 pub const RELKIND_SEQUENCE: &str = "S";
 pub const RELKIND_VIEW: &str = "v";
+/// Where the large values of a table are.
+pub const RELKIND_TOAST: &str = "t";
 
 /// `contype` values.
 pub const CONTYPE_PRIMARY: &str = "p";

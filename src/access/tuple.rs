@@ -30,7 +30,8 @@ pub const TUPLE_HEADER_SIZE: usize = 35;
 /// MaxHeapAttributeNumber); keeps `hoff` within a byte.
 pub const MAX_ATTRS: usize = 1600;
 
-/// Largest tuple that fits on a heap page (no TOAST yet).
+/// Largest tuple that fits on a heap page. Larger values are compressed or
+/// moved out of the row first (`access::toast`).
 pub const MAX_TUPLE_SIZE: usize = MAX_ITEM_SIZE;
 
 const _: () = assert!(TUPLE_HEADER_SIZE + MAX_ATTRS.div_ceil(8) <= u8::MAX as usize);
@@ -54,6 +55,10 @@ pub mod infomask {
     /// A heap-only tuple: no index entry points at it; it is reached from
     /// the root of its HOT chain (PostgreSQL's HEAP_ONLY_TUPLE).
     pub const HEAP_ONLY: u16 = 0x0040;
+    /// Some value is compressed or not in the row ([`Value::Stored`]).
+    ///
+    /// [`Value::Stored`]: crate::types::Value::Stored
+    pub const HAS_STORED: u16 = 0x0080;
 
     /// All hint bits (optional information; may be set opportunistically).
     pub const HINT_MASK: u16 = XMIN_COMMITTED | XMIN_INVALID | XMAX_COMMITTED | XMAX_INVALID;
@@ -164,6 +169,10 @@ impl TupleHeader {
         self.infomask & infomask::HAS_NULL != 0
     }
 
+    pub fn has_stored(&self) -> bool {
+        self.infomask & infomask::HAS_STORED != 0
+    }
+
     pub fn is_heap_only(&self) -> bool {
         self.infomask & infomask::HEAP_ONLY != 0
     }
@@ -176,6 +185,22 @@ impl TupleHeader {
             && self.infomask & (infomask::XMAX_INVALID | infomask::XMIN_INVALID) == 0
             && self.xmax.is_valid()
     }
+}
+
+/// The length [`form_tuple`] would give a tuple of `values`, which need not
+/// have been checked.
+pub fn tuple_len(desc: &TupleDesc, values: &[Value]) -> usize {
+    let has_null = values.iter().any(Value::is_null);
+    let bitmap = if has_null {
+        values.len().div_ceil(8)
+    } else {
+        0
+    };
+    let data: usize = (desc.attrs.iter().zip(values))
+        .filter(|(_, v)| !v.is_null())
+        .map(|(ty, v)| ty.encoded_len(v))
+        .sum();
+    TUPLE_HEADER_SIZE + bitmap + data
 }
 
 /// Builds a tuple from `values` with the given inserter. `xmax` is invalid
@@ -220,6 +245,9 @@ pub fn form_tuple(
     if has_null {
         mask |= infomask::HAS_NULL;
     }
+    if values.iter().any(|v| matches!(v, Value::Stored(_))) {
+        mask |= infomask::HAS_STORED;
+    }
     t[off::INFOMASK..off::INFOMASK + 2].copy_from_slice(&mask.to_le_bytes());
     t[off::NATTS..off::NATTS + 2].copy_from_slice(&(natts as u16).to_le_bytes());
     t[off::HOFF] = hoff as u8;
@@ -239,7 +267,8 @@ pub fn form_tuple(
     Ok(t)
 }
 
-/// Decodes all attribute values of `tuple` according to `desc`.
+/// Decodes all attribute values of `tuple` according to `desc`. Those that
+/// are compressed or not in the row come out as [`Value::Stored`].
 pub fn deform_tuple(desc: &TupleDesc, tuple: &[u8]) -> Result<Vec<Value>> {
     let h = TupleHeader::decode(tuple)?;
     let natts = usize::from(h.natts);
@@ -291,6 +320,10 @@ impl Columns {
 
     pub fn is_empty(&self) -> bool {
         self.end == 0
+    }
+
+    pub fn has(&self, i: usize) -> bool {
+        self.wanted.get(i) == Some(&true)
     }
 }
 

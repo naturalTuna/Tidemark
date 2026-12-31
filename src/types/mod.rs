@@ -7,6 +7,7 @@
 pub mod array;
 pub mod json;
 pub mod numeric;
+pub mod stored;
 pub mod varlena;
 pub mod zone;
 
@@ -15,6 +16,7 @@ use std::fmt;
 pub use array::{Array, Elem};
 pub use json::Json;
 pub use numeric::{Numeric, NumericError};
+pub use stored::Stored;
 
 /// Errors from value validation and (de)serialization.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -43,8 +45,9 @@ pub enum TypeError {
     #[error("truncated value")]
     Truncated,
 
-    #[error("external (TOAST) values are not supported yet")]
-    ExternalNotSupported,
+    /// A compressed value or a pointer where the value itself is needed.
+    #[error("stored value used without reading it")]
+    Unread,
 
     #[error("corrupt value: {0}")]
     Corrupt(&'static str),
@@ -145,6 +148,10 @@ pub enum Value {
     Json(String),
     Jsonb(Box<Json>),
     Array(Box<Array>),
+    /// Of a column of variable length: compressed, or not in the row at all,
+    /// and not read yet. Scans read what a statement looks at, so no
+    /// expression meets one.
+    Stored(Stored),
 }
 
 /// A CHAR value without its trailing spaces, which do not count.
@@ -176,6 +183,7 @@ impl Value {
             Value::Json(_) => "json",
             Value::Jsonb(_) => "jsonb",
             Value::Array(_) => "array",
+            Value::Stored(_) => "stored",
         }
     }
 }
@@ -329,6 +337,8 @@ impl DataType {
                 Ok(())
             }
             (DataType::Array(e), Value::Array(a)) => a.validate(*e),
+            // Checked before it was compressed or moved out.
+            (_, Value::Stored(_)) if self.fixed_len().is_none() => Ok(()),
             _ => Err(TypeError::TypeMismatch {
                 expected: *self,
                 found: v.kind(),
@@ -349,6 +359,7 @@ impl DataType {
                 DataType::Array(e) => varlena::encoded_len(a.encoded_len(*e)),
                 _ => 0,
             },
+            (None, Value::Stored(s)) => s.as_bytes().len(),
             (None, _) => 0,
         }
     }
@@ -393,6 +404,7 @@ impl DataType {
                 a.encode(*e, &mut payload)?;
                 varlena::encode(&payload, out)?;
             }
+            Value::Stored(s) => out.extend_from_slice(s.as_bytes()),
         }
         Ok(())
     }
@@ -403,6 +415,11 @@ impl DataType {
         match self.fixed_len() {
             Some(n) if n <= buf.len() => Ok(n),
             Some(_) => Err(TypeError::Truncated),
+            None if buf.first().is_some_and(|&b| stored::is_stored(b)) => {
+                let len = stored::encoded_len(buf)?;
+                buf.get(..len).ok_or(TypeError::Truncated)?;
+                Ok(len)
+            }
             None => Ok(varlena::decode(buf)?.1),
         }
     }
@@ -411,7 +428,9 @@ impl DataType {
     /// Returns the number of bytes consumed.
     pub fn decode_into(&self, buf: &[u8], out: &mut Value) -> Result<usize> {
         match (self, &mut *out) {
-            (DataType::Text | DataType::Varchar(_), Value::Text(s)) => {
+            (DataType::Text | DataType::Varchar(_), Value::Text(s))
+                if buf.first().is_some_and(|&b| !stored::is_stored(b)) =>
+            {
                 let (data, used) = varlena::decode(buf)?;
                 let text = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
                 s.clear();
@@ -435,7 +454,8 @@ impl DataType {
         }
     }
 
-    /// Decodes one non-null value at the start of `buf`.
+    /// Decodes one non-null value at the start of `buf`; one that is
+    /// compressed or not in the row stays unread ([`Value::Stored`]).
     /// Returns the value and the number of bytes consumed.
     pub fn decode(&self, buf: &[u8]) -> Result<(Value, usize)> {
         if let Some(n) = self.fixed_len() {
@@ -471,24 +491,42 @@ impl DataType {
             };
             return Ok((v, n));
         }
-        let (data, used) = varlena::decode(buf)?;
-        match self {
-            DataType::Numeric(_) => return Ok((Value::Numeric(Numeric::decode(data)?), used)),
-            DataType::Bytea => return Ok((Value::Bytea(data.to_vec()), used)),
-            DataType::Jsonb => return Ok((Value::Jsonb(Box::new(Json::decode(data)?)), used)),
-            DataType::Array(e) => {
-                let a = Array::decode(*e, data)?;
-                return Ok((Value::Array(Box::new(a)), used));
-            }
-            _ => {}
+        if buf.first().is_some_and(|&b| stored::is_stored(b)) {
+            let s = Stored::decode(buf)?;
+            let used = s.as_bytes().len();
+            return Ok((Value::Stored(s), used));
         }
-        let s = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
-        let v = match self {
-            DataType::Char(_) => Value::Bpchar(s.to_owned()),
-            DataType::Json => Value::Json(s.to_owned()),
-            _ => Value::Text(s.to_owned()),
-        };
-        Ok((v, used))
+        let (data, used) = varlena::decode(buf)?;
+        Ok((self.from_payload(data)?, used))
+    }
+
+    /// The value of this type of variable length whose data (what a varlena
+    /// carries) is `data`.
+    pub fn from_payload(&self, data: &[u8]) -> Result<Value> {
+        let text = || std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8);
+        Ok(match self {
+            DataType::Numeric(_) => Value::Numeric(Numeric::decode(data)?),
+            DataType::Bytea => Value::Bytea(data.to_vec()),
+            DataType::Jsonb => Value::Jsonb(Box::new(Json::decode(data)?)),
+            DataType::Array(e) => Value::Array(Box::new(Array::decode(*e, data)?)),
+            DataType::Char(_) => Value::Bpchar(text()?.to_owned()),
+            DataType::Json => Value::Json(text()?.to_owned()),
+            DataType::Text | DataType::Varchar(_) => Value::Text(text()?.to_owned()),
+            _ => return Err(TypeError::Corrupt("stored value of fixed length")),
+        })
+    }
+
+    /// What a varlena of the value would carry; `None` for a type of fixed
+    /// length, NULL, and a value that is stored in another way already.
+    pub fn payload(&self, v: &Value) -> Result<Option<Vec<u8>>> {
+        if self.fixed_len().is_some() || matches!(v, Value::Null | Value::Stored(_)) {
+            return Ok(None);
+        }
+        let mut b = Vec::with_capacity(self.encoded_len(v));
+        self.encode(v, &mut b)?;
+        let len = varlena::decode(&b)?.0.len();
+        b.drain(..b.len() - len);
+        Ok(Some(b))
     }
 }
 

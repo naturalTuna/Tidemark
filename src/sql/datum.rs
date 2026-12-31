@@ -11,7 +11,8 @@ use crate::types::{Array, DataType, DateDays, Numeric, TimestampMicros, Value};
 /// The text form of a value as PostgreSQL sends it; `None` for NULL.
 pub fn format_value(v: &Value) -> Option<String> {
     Some(match v {
-        Value::Null => return None,
+        // Scans have read what is shown.
+        Value::Null | Value::Stored(_) => return None,
         Value::Int2(x) => x.to_string(),
         Value::Int4(x) => x.to_string(),
         Value::Int8(x) => x.to_string(),

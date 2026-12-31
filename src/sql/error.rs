@@ -5,6 +5,7 @@ use crate::access::btree::BTreeError;
 use crate::access::btree::key::KeyError;
 use crate::access::heap::HeapError;
 use crate::access::sequence::SequenceError;
+use crate::access::toast::ToastError;
 use crate::access::tuple::TupleError;
 use crate::buffer::BufferError;
 use crate::catalog::CatalogError;
@@ -86,6 +87,7 @@ pub mod code {
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
     pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const INTERNAL_ERROR: &str = "XX000";
+    pub const DATA_CORRUPTED: &str = "XX001";
     pub const CANT_CHANGE_RUNTIME_PARAM: &str = "55P02";
     pub const PROTOCOL_VIOLATION: &str = "08P01";
     pub const CONNECTION_FAILURE: &str = "08006";
@@ -271,6 +273,22 @@ impl From<TypeError> for SqlError {
     }
 }
 
+impl From<ToastError> for SqlError {
+    fn from(e: ToastError) -> Self {
+        match e {
+            ToastError::Heap(h) => h.into(),
+            ToastError::BTree(b) => b.into(),
+            ToastError::Tuple(t) => t.into(),
+            ToastError::Type(t) => t.into(),
+            ToastError::Transaction(t) => t.into(),
+            ToastError::Interrupted(i) => i.into(),
+            ToastError::MissingChunk { .. } | ToastError::NoStore(_) => {
+                Self::new(code::DATA_CORRUPTED, e.to_string())
+            }
+        }
+    }
+}
+
 impl From<TupleError> for SqlError {
     fn from(e: TupleError) -> Self {
         match e {
@@ -328,6 +346,7 @@ impl From<CatalogError> for SqlError {
                 Err(_) => Self::internal(msg),
             },
             CatalogError::Tuple(t) => t.into(),
+            CatalogError::Toast(t) => t.into(),
             CatalogError::Key(k) => k.into(),
             CatalogError::Sequence(SequenceError::Buffer(BufferError::Dropped { .. })) => {
                 Self::recovery_conflict()

@@ -14,6 +14,7 @@ mod predicate;
 mod privilege;
 pub mod schema;
 mod sequence;
+mod toast;
 mod view;
 
 pub use cache::CacheStats;
@@ -60,6 +61,9 @@ pub enum CatalogError {
 
     #[error(transparent)]
     Tuple(#[from] TupleError),
+
+    #[error(transparent)]
+    Toast(#[from] crate::access::toast::ToastError),
 
     #[error(transparent)]
     Sequence(#[from] crate::access::sequence::SequenceError),
@@ -163,6 +167,8 @@ pub enum RelKind {
     Index,
     Sequence,
     View,
+    /// The chunk table of a table (`access::toast`).
+    Toast,
 }
 
 impl RelKind {
@@ -173,6 +179,7 @@ impl RelKind {
             RelKind::Index => "index",
             RelKind::Sequence => "sequence",
             RelKind::View => "view",
+            RelKind::Toast => "chunk table",
         }
     }
 }
@@ -313,6 +320,8 @@ pub struct RelationInfo {
     pub owner: u32,
     /// What a view stands for.
     pub view: Option<Arc<ViewDef>>,
+    /// Where a table keeps the values too large for its rows.
+    pub toast: Option<crate::access::toast::ToastInfo>,
 }
 
 impl RelationInfo {
@@ -984,7 +993,7 @@ impl Catalog {
         txn.drop_on_abort(rel);
         txn.lock_relation(rel, LockMode::AccessExclusive)?;
         txn.next_command();
-        let info = RelationInfo {
+        let mut info = RelationInfo {
             oid,
             name: name.to_owned(),
             kind: RelKind::Table,
@@ -992,7 +1001,11 @@ impl Catalog {
             columns: columns.to_vec(),
             owner,
             view: None,
+            toast: None,
         };
+        if info.lacks_toast() {
+            info.toast = self.create_toast(txn, &info)?;
+        }
         for c in constraints {
             self.add_constraint(txn, &info, c)?;
         }
@@ -1280,6 +1293,7 @@ impl Catalog {
         for s in self.owned_sequences(txn, info.oid)? {
             self.drop_owned_sequence(txn, &s)?;
         }
+        self.drop_toast(txn, &info)?;
         for idx in self.indexes_of(txn, info.oid)? {
             self.drop_index_rows(txn, idx.oid)?;
             txn.drop_on_commit(idx.rel);
@@ -1324,6 +1338,12 @@ impl Catalog {
                 .iter()
                 .map(|i| (i.oid, i.rel, true)),
         );
+        if let Some(t) = &table.toast {
+            // Autovacuum may be at it.
+            txn.lock_relation(RelFileId(t.oid), LockMode::AccessExclusive)?;
+            files.push((t.oid, t.rel, false));
+            files.push((t.index_oid, t.index, true));
+        }
         for (oid, old, index) in files {
             let rel = RelFileId(self.engine()?.allocate_oid()?);
             let v = self.latest(txn);
@@ -1482,7 +1502,7 @@ impl Catalog {
                 {
                     continue;
                 }
-                let row = deform_tuple(&desc, &tuple)?;
+                let row = self.row_for_index(t, &desc, &info, &tuple)?;
                 if done.insert((root, Self::index_key(t, &info, &row)?)) {
                     self.insert_entry(txn, t, &info, &tree, &heap, &row, root)
                         .map_err(|e| match e {
@@ -1644,8 +1664,7 @@ impl Catalog {
             // several (see `create_index`).
             let desc = table.desc();
             let matches = |t: &[u8]| {
-                deform_tuple(&desc, t)
-                    .map_err(CatalogError::from)
+                self.row_for_index(table, &desc, idx, t)
                     .and_then(|r| Ok(idx.covers(&r)? && Self::index_key(table, idx, &r)? == key))
                     .unwrap_or(true)
             };
@@ -1686,8 +1705,7 @@ impl Catalog {
         let key = Self::index_key(table, idx, row)?;
         let desc = table.desc();
         let matches = |t: &[u8]| {
-            deform_tuple(&desc, t)
-                .map_err(CatalogError::from)
+            self.row_for_index(table, &desc, idx, t)
                 .and_then(|r| Ok(idx.covers(&r)? && Self::index_key(table, idx, &r)? == key))
                 .unwrap_or(true)
         };
@@ -1922,6 +1940,7 @@ impl Catalog {
             RELKIND_INDEX => RelKind::Index,
             RELKIND_SEQUENCE => RelKind::Sequence,
             RELKIND_VIEW => RelKind::View,
+            RELKIND_TOAST => RelKind::Toast,
             _ => return Err(CatalogError::Corrupt("unknown relkind")),
         };
         let mut columns = Vec::new();
@@ -1948,8 +1967,16 @@ impl Catalog {
                 });
             }
         }
+        let toast = match kind {
+            RelKind::Table => self.load_toast(v, oid, &columns)?,
+            _ => None,
+        };
+        if kind == RelKind::Toast {
+            columns = toast::toast_columns();
+        }
         Ok(RelationInfo {
             oid,
+            toast,
             name: text(row, 1)?,
             kind,
             rel: RelFileId(int(row, 3)? as u32),

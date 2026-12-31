@@ -6,7 +6,7 @@
 //! ```text
 //! 0LLLLLLL                       short: 1-byte header, data length 0..=127
 //! 10LLLLLL LLLLLLLL LLLLLLLL ... long: 4-byte big-endian header, 30-bit length
-//! 11xxxxxx                       reserved: external (TOAST) pointer
+//! 11xxxxxx                       compressed, or a pointer: see `stored`
 //! ```
 //!
 //! Like PostgreSQL's short varlena, small values pay only one header byte.
@@ -22,7 +22,7 @@ pub const MAX_VARLENA_LEN: usize = (1 << 30) - 1;
 pub const MAX_SHORT_LEN: usize = 0x7F;
 
 const LONG_TAG: u8 = 0b10;
-const EXTERNAL_TAG: u8 = 0b11;
+const STORED_TAG: u8 = 0b11;
 
 /// Encoded size (header + data) for `len` data bytes.
 pub fn encoded_len(len: usize) -> usize {
@@ -59,7 +59,7 @@ pub fn decode(buf: &[u8]) -> Result<(&[u8], usize)> {
             let header = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
             (4, (header & 0x3FFF_FFFF) as usize)
         }
-        EXTERNAL_TAG => return Err(TypeError::ExternalNotSupported),
+        STORED_TAG => return Err(TypeError::Unread),
         _ => return Err(TypeError::Corrupt("varlena tag")),
     };
     let data = buf.get(hdr..hdr + len).ok_or(TypeError::Truncated)?;
@@ -87,11 +87,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_external_and_truncated() {
-        assert!(matches!(
-            decode(&[0xC0, 0, 0, 0]),
-            Err(TypeError::ExternalNotSupported)
-        ));
+    fn rejects_stored_and_truncated() {
+        assert!(matches!(decode(&[0xC0, 0, 0, 0]), Err(TypeError::Unread)));
         assert!(matches!(decode(&[]), Err(TypeError::Truncated)));
         assert!(matches!(decode(&[5, 1, 2]), Err(TypeError::Truncated)));
         assert!(matches!(decode(&[0x80, 0]), Err(TypeError::Truncated)));

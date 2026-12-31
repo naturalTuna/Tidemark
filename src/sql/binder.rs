@@ -2752,6 +2752,7 @@ impl<'a> Binder<'a> {
                     RelKind::Index => "an index",
                     RelKind::Sequence => "a sequence",
                     RelKind::View => "a view",
+                    RelKind::Toast => "a chunk table",
                 };
                 return Err(err(
                     code::WRONG_OBJECT_TYPE,

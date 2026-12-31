@@ -86,6 +86,8 @@ mod tests;
 #[cfg(test)]
 mod to_char_tests;
 #[cfg(test)]
+mod toast_tests;
+#[cfg(test)]
 mod type_tests;
 #[cfg(test)]
 mod view_tests;

@@ -51,6 +51,9 @@ pub enum TransactionError {
     #[error("transaction is already finished")]
     Finished,
 
+    #[error("too many large values in one transaction")]
+    TooManyValues,
+
     #[error("savepoint \"{0}\" does not exist")]
     NoSavepoint(String),
 }
@@ -204,6 +207,8 @@ pub struct Transaction {
     drop_always: Vec<RelFileId>,
     /// How many times the catalogs were marked changed.
     catalog_marks: u64,
+    /// How many values it has moved out of their rows (`access::toast`).
+    values: u32,
     /// Shared with the plans that lock rows.
     row_mark: Arc<RowLockMark>,
 }
@@ -243,6 +248,7 @@ impl Transaction {
             undo: Vec::new(),
             drop_always: Vec::new(),
             catalog_marks: 0,
+            values: 0,
             row_mark,
         }
     }
@@ -370,6 +376,15 @@ impl Transaction {
         )?;
         self.xid = Some(x);
         Ok(x)
+    }
+
+    /// A number for a value moved out of its row. With the xid it names the
+    /// value for good: numbers are not given back by a rollback to a
+    /// savepoint.
+    pub fn next_value(&mut self) -> Result<u32> {
+        let n = self.values;
+        self.values = n.checked_add(1).ok_or(TransactionError::TooManyValues)?;
+        Ok(n)
     }
 
     pub fn command_id(&self) -> CommandId {

@@ -89,7 +89,7 @@ impl Database {
     }
 
     /// Table `oid` as the latest committed catalogs describe it.
-    fn lookup_table(&self, oid: u32) -> Result<Option<crate::catalog::RelationInfo>> {
+    pub(super) fn lookup_table(&self, oid: u32) -> Result<Option<crate::catalog::RelationInfo>> {
         let tm = self.catalog().txn_manager().clone();
         let mut t = Transaction::begin(
             tm,

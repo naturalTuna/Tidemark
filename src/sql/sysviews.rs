@@ -506,6 +506,7 @@ fn tm_tables(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
         ("column_count", Int4),
         ("size_bytes", Int8),
         ("owner", Text),
+        ("large_values_bytes", Int8),
     ];
     let names = RoleNames::read(cat, txn)?;
     let rows = cat
@@ -519,6 +520,7 @@ fn tm_tables(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
                 Value::Int4(i32::try_from(t.columns.len()).unwrap_or(i32::MAX)),
                 size_bytes(cat, t.rel),
                 names.name(t.owner),
+                t.toast.map_or(Value::Null, |x| size_bytes(cat, x.rel)),
             ]
         })
         .collect();

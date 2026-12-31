@@ -731,6 +731,11 @@ impl Objects {
             let own = r.table.map_or(&[][..], |t| &t.indexes);
             own.iter().map(|i| blocks(Some(i.rel))).sum()
         };
+        // As in PostgreSQL, pg_relation_size leaves the large values out.
+        let whole = |r: &Rel<'_>| -> i64 {
+            let toast = r.table.and_then(|t| t.info.toast);
+            blocks(r.file) + toast.map_or(0, |t| blocks(Some(t.rel)) + blocks(Some(t.index)))
+        };
         let sizes = |size: &dyn Fn(&Rel<'_>) -> i64| {
             by_oid(&mut (self.relations().iter()).map(|r| (r.oid, Value::Int8(size(r)))))
         };
@@ -767,12 +772,11 @@ impl Objects {
                 })),
             ),
             "pg_relation_size" => ("pg_relation_size", sizes(&|r| blocks(r.file))),
-            "pg_table_size" => ("pg_table_size", sizes(&|r| blocks(r.file))),
+            "pg_table_size" => ("pg_table_size", sizes(&whole)),
             "pg_indexes_size" => ("pg_indexes_size", sizes(&|r| indexed(r))),
-            "pg_total_relation_size" => (
-                "pg_total_relation_size",
-                sizes(&|r| blocks(r.file) + indexed(r)),
-            ),
+            "pg_total_relation_size" => {
+                ("pg_total_relation_size", sizes(&|r| whole(r) + indexed(r)))
+            }
             _ => return None,
         };
         Some(Lookup {
@@ -852,7 +856,12 @@ impl Objects {
 
     /// The size of all relations.
     pub fn database_size(&self, cat: &Catalog) -> i64 {
-        let files = self.relations().into_iter().filter_map(|r| r.file);
+        let toast = (self.tables.iter())
+            .filter_map(|t| t.info.toast)
+            .flat_map(|t| [t.rel, t.index]);
+        let files = (self.relations().into_iter())
+            .filter_map(|r| r.file)
+            .chain(toast);
         let blocks: i64 = files
             .map(|f| i64::from(cat.pool().nblocks(f).unwrap_or(0)))
             .sum();

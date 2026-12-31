@@ -22,6 +22,7 @@ use super::expr::{CastMode, cast, compare};
 use crate::access::btree::BTree;
 use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::access::heap::HeapFile;
+use crate::access::toast::Toast;
 use crate::access::tuple::{Tid, TupleHeader, deform_tuple, infomask};
 use crate::access::visibility::{Me, satisfies_mvcc};
 use crate::buffer::{BufferPool, ReadAhead};
@@ -282,6 +283,7 @@ pub fn check_existing(
     let heap = HeapFile::open(fk.parent.rel, cat.pool().clone())?;
     let tree = fk.index.open_tree(cat.pool());
     let pdesc = fk.parent.desc();
+    let toast = cat.open_toast(&fk.parent);
     cat.for_each_live(txn, child, &mut |txn, row| {
         let vals: Vec<Value> = fk.cols.iter().map(|&c| row[c].clone()).collect();
         if vals.iter().any(Value::is_null) {
@@ -291,7 +293,8 @@ pub fn check_existing(
         let key = encode(&key_vals, &fk.key_types, &fk.index.order)?;
         for e in tree.scan(Bound::Included(key.clone()), Bound::Included(key.clone()))? {
             if let Some((_, t)) = heap.fetch_visible(e?.1, &snap, &me, txn.tm())? {
-                let row = deform_tuple(&pdesc, &t)?;
+                let mut row = deform_tuple(&pdesc, &t)?;
+                toast.read_columns(&pdesc, &mut row, |i| fk.index.reads(i))?;
                 let vals: Vec<Value> = fk
                     .index
                     .columns
@@ -336,6 +339,7 @@ pub fn check_reference(
     let si = txn.isolation() == Isolation::SnapshotIsolation;
     let tm = txn.tm();
     let pdesc = fk.parent.desc();
+    let toast = Toast::new(fk.parent.toast, pool);
     // Each version with the key: who inserted it, who deleted it, and
     // whether our snapshot sees it, judged under the page latch.
     let mut members = Vec::new();
@@ -343,7 +347,8 @@ pub fn check_reference(
         // Every version of the entry's HOT chain that has the key (an
         // index built over a chain points at its root under each key).
         heap.visit_chain(e?.1, |_, t| -> Result<bool> {
-            let row = deform_tuple(&pdesc, t)?;
+            let mut row = deform_tuple(&pdesc, t)?;
+            toast.read_columns(&pdesc, &mut row, |i| fk.index.reads(i))?;
             let vals: Vec<Value> = fk
                 .index
                 .columns
@@ -389,7 +394,7 @@ pub fn check_reference(
 }
 
 /// Parent side: locks the key `parent_row` holds for `fk` exclusively and
-/// returns the live child rows referencing it. Children inserted by
+/// returns the live child rows referencing it, their large values unread. Children inserted by
 /// transactions still running are not counted (they have not checked
 /// their reference yet; that check will fail once we commit).
 pub fn referencing_rows(
@@ -407,6 +412,7 @@ pub fn referencing_rows(
 
     let heap = HeapFile::open(fk.child.rel, pool.clone())?;
     let desc = fk.child.desc();
+    let toast = Toast::new(fk.child.toast, pool);
     'retry: loop {
         let snap = txn.snapshot();
         let mine = txn.xid();
@@ -419,8 +425,10 @@ pub fn referencing_rows(
             let mut seen = std::collections::HashSet::new();
             let mut look = |tid: Tid, t: &[u8]| -> Result<()> {
                 let row = deform_tuple(&desc, t)?;
+                // The row itself is passed on with its large values unread.
+                let keys = toast.seen(&desc, &row, |i| fk.child_cols.contains(&i))?;
                 let child_vals: Vec<Value> =
-                    fk.child_cols.iter().map(|&c| row[c].clone()).collect();
+                    fk.child_cols.iter().map(|&c| keys[c].clone()).collect();
                 let same = convert(&child_vals, &fk.key_types).is_some_and(|cv| {
                     cv.iter()
                         .zip(&key_vals)

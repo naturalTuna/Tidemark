@@ -4,6 +4,11 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r47 (2026-12-31)
+  - [수정] TimeZone을 UTC로 고정한다는 결정([세션 설정] r15, [데이터 타입] r44)을 세션별 실제 시간대로 대체: [시간대] 추가. (사용자 승인)
+  - [수정] 배열은 텍스트이고 컬럼 타입이 될 수 없다는 결정([pg_catalog와 information_schema] r46)을 저장되는 1차원 배열 타입으로 대체: [배열] 추가. json은 별도 작업. (사용자 승인)
+  - [추가] [커서], [세션에 작용하는 함수](advisory lock, set_config) (재개 지점 43번). (범위는 사용자 승인, 세부는 구현 중 추천대로 정함)
+  - [추가] [버퍼 풀]에 순차 읽기 미리 읽기, [스토리지]에 파일 공간 예약(재개 지점 41번). [프로토콜]에 매개변수 타입 추론과 오류를 바로 보내기, [세션 설정]에 읽기 전용 트랜잭션, [SQL 실행]에 select 목록의 집합 반환 함수(42번). (구현 중 추천대로 정함, 사용자 지시로 docs/notes.md에서 이동)
 - r46 (2026-12-29)
   - [추가] [행 처리] (재개 지점 39번): 필요한 컬럼만 해석, 행 버퍼 재사용, 키 해시 테이블, 인덱스 스캔 묶어 읽기. (구현 중 추천대로 정함, 사용자 승인으로 docs/notes.md에서 이동)
   - [추가] [pg_catalog와 information_schema] (재개 지점 40번): 범위는 psql의 `\d` 계열과 기본 information_schema(A안). open_questions의 "pg_catalog 호환 범위"를 이 항목으로 옮김. (범위는 사용자 승인, 세부는 구현 중 추천대로 정함)
@@ -346,7 +351,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 
 [프로토콜] (r15)
 - 프로토콜 3.0. 클라이언트가 3.x(x>0)를 요청하면 NegotiateProtocolVersion으로 3.0을 알린다. SSLRequest에는 ssl = off이면 'N', on이면 'S'와 TLS 핸드셰이크(r36, [TLS]). GSSENCRequest에는 'N'.
-- startup 후 AuthenticationOk, ParameterStatus(server_version=18.0, server_encoding/client_encoding=UTF8, DateStyle=ISO, MDY, IntervalStyle=postgres, TimeZone=UTC, integer_datetimes=on, standard_conforming_strings=on, is_superuser=on, application_name, session_authorization), BackendKeyData(pid = 세션 번호, 비밀 키), ReadyForQuery.
+- startup 후 AuthenticationOk, ParameterStatus(server_version=18.0, server_encoding/client_encoding=UTF8, DateStyle=ISO, MDY, IntervalStyle=postgres, TimeZone(세션의 값, r47), integer_datetimes=on, standard_conforming_strings=on, is_superuser=on, application_name, session_authorization), BackendKeyData(pid = 세션 번호, 비밀 키), ReadyForQuery.
   client_encoding이 UTF8(대소문자·하이픈 무시) 이외면 FATAL 22023.
 - CancelRequest는 BackendKeyData의 비밀 키(세션마다 /dev/urandom 4바이트, 상수 시간 비교)로 그 세션의 실행 중 문장을 취소하고 연결을 닫는다 (r34, [문장 취소와 statement_timeout]).
 - simple query: 문장마다 RowDescription/DataRow(텍스트)/CommandComplete, 빈 문자열은 EmptyQueryResponse, notice는 NoticeResponse, 오류는 ErrorResponse(S, V, C, M) 후 나머지 문장을 건너뛴다. ReadyForQuery의 상태는 Session::status.
@@ -369,17 +374,20 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - VACUUM과 tidemark_base_backup()은 여러 문장 메시지 안(첫 문장이어도)이나 묵시적 트랜잭션이 열린 뒤에는 25001이다 (PG 17의 파이프라인 검사와 같은 효과).
   - 트랜잭션이 필요 없는 문장(SET/SHOW/RESET, pg_switch_wal())은 묵시적 트랜잭션을 열지 않는다.
   근거: 한 메시지로 보낸 문장들의 원자성은 클라이언트가 기대하는 의미이고, 드라이버의 파이프라인(여러 Execute 뒤 Sync 하나)도 이를 전제로 한다. 커밋 결과는 CommandComplete 뒤, ReadyForQuery 전에 정해진다 (PG와 같음; 커밋 실패는 ErrorResponse).
+- 매개변수의 타입은 Describe 때 문장에서 추론한다(r47): 묻지 않는 클라이언트는 비용이 없다. 폭이 다른 정수로 쓰이면 넓은 쪽, 그 밖에 섞여 쓰이면 text다(PG는 거절한다).
+- 확장 프로토콜의 오류는 Sync를 기다리지 않고 바로 보낸다(r47).
 
 [세션 설정] (r15)
-- SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(r34: 문장마다의 제한 시간, tidemark.conf에서도 설정), idle_in_transaction_session_timeout(r41, 같음), transaction_isolation(SHOW).
+- SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(r47 [시간대]), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(r34: 문장마다의 제한 시간, tidemark.conf에서도 설정), idle_in_transaction_session_timeout(r41, 같음), transaction_isolation(SHOW).
   알 수 없는 이름은 42704. SET은 트랜잭션과 무관하게 즉시 적용된다 (PG는 롤백되면 되돌림). SET LOCAL(r44)은 트랜잭션과 함께 끝나고, ROLLBACK TO는 savepoint 뒤의 것을 되돌린다. 바뀐 application_name과 DateStyle은 ReadyForQuery 전에 알린다. SHOW ALL도 있다.
 - version()은 'PostgreSQL 18.0 (tidemark 0.1.0)', current_database(), current_user를 지원한다.
 - pg_stat_activity(pid, datname, usename, application_name, client_addr, backend_start, xact_start, state, query)와 pg_locks(locktype, relation, transactionid, mode, granted, pid)는 pg_stat_user_tables처럼 조회 시 계산하는 가상 relation이다.
+- 읽기 전용 트랜잭션(READ ONLY, default_transaction_read_only; r47): 쓰는 문장을 세션이 25006으로 거절한다(reader 노드와 같음). VACUUM은 허용한다.
 
 [데이터 타입]
 - INT2, INT4, INT8, BOOL, TEXT, VARCHAR(n), CHAR(n), FLOAT8, NUMERIC, TIMESTAMP, TIMESTAMPTZ, DATE, UUID, BYTEA (INT2, CHAR(n), TIMESTAMPTZ, DATE, UUID, BYTEA는 r44). OID, 텍스트·바이너리 형식은 PG와 같다.
 - CHAR(n)(r44)은 PG처럼 n자까지 공백을 채워 저장한다. 비교, 그룹, 해시, 인덱스 키는 뒤 공백을 무시하고 LIKE는 센다. text로 바꾸면 뒤 공백이 없어진다. `char`는 char(1), `bpchar`는 길이 제한 없음.
-- DATE는 2000-01-01부터의 일수, TIMESTAMPTZ는 TIMESTAMP와 같은 마이크로초다(r44). TimeZone은 UTC로 고정이라 TIMESTAMPTZ는 `+00`으로 출력하고, 둘 사이의 변환은 숫자를 그대로 둔다. 암묵 변환은 date → timestamp → timestamptz, 반대는 대입 변환이다(PG와 같음). infinity와 interval은 없다.
+- DATE는 2000-01-01부터의 일수, TIMESTAMPTZ는 TIMESTAMP와 같은 마이크로초다(r44). 둘 사이의 변환과 TIMESTAMPTZ의 입출력은 세션의 시간대를 따른다(r47 [시간대]). 암묵 변환은 date → timestamp → timestamptz, 반대는 대입 변환이다(PG와 같음). infinity와 interval은 없다.
 - gen_random_uuid()(r44)는 /dev/urandom의 버전 4이고 nextval처럼 휘발성이다: 이것을 부르는 CTE는 한 번만 참조할 수 있다.
 - TIMESTAMP는 2000-01-01 00:00:00 기준 마이크로초를 int64로 저장한다 (PG와 동일).
 - NULL은 PG처럼 튜플 헤더의 null bitmap으로 처리한다.
@@ -395,6 +403,21 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   - NUMERIC(p, s)는 p 1..1000, s -1000..1000(PG 15+)이고 atttypmod에 PG 인코딩 `((p << 16) | (s & 0x7ff)) + 4`로 저장한다.
 - 타입 OID는 PG 값으로 고정한다 (bool=16, int8=20, int4=23, text=25, float8=701, varchar=1043, timestamp=1114, numeric=1700, bytea=17, int2=21, bpchar=1042, date=1082, timestamptz=1184, uuid=2950).
   근거: RowDescription에 실려 드라이버가 해석하므로 PG와 같아야 한다.
+
+[시간대] (r47; PG의 timezone, Oracle의 세션 시간대와 비교)
+- 시스템의 tzdata(`/usr/share/zoneinfo`, TZif 파일)를 읽는다. 이름, 시간 단위 숫자, POSIX 문자열을 받는다. 세션·트랜잭션(SET LOCAL)·설정 파일·접속 시작 옵션으로 정하고, 기본값은 UTC다.
+  근거: pgjdbc는 접속할 때 JVM의 시간대를 보내므로 UTC 고정으로는 접속할 수 없었다. 규칙을 바이너리에 넣으면 규칙이 바뀔 때마다 새로 빌드해야 한다. PG도 배포판 빌드는 시스템 tzdata를 쓴다.
+- 저장은 그대로 UTC 마이크로초다(형식 변경 없음). TIMESTAMPTZ의 입출력, timestamp·date와의 변환, date_trunc, extract, to_char, AT TIME ZONE이 세션의 시간대를 따른다. 시계가 건너뛰거나 두 번 지나는 시각은 PG와 같은 규칙으로 읽는다.
+- 세션의 시간대는 문장마다 그 스레드의 값으로 둔다(세션은 한 스레드에서 실행된다. PG에서 프로세스 전역 변수인 것과 같다). prepared 계획은 만든 시간대에서만 재사용한다.
+- 저장되는 식(DEFAULT, CHECK, 뷰, 인덱스 조건)은 텍스트로 두므로 시간대가 없는 TIMESTAMPTZ 상수는 세션마다 뜻이 달라진다. UTC가 아닌 세션에서 만들면 0A000으로 거절하고, 읽을 때는 UTC로 읽는다. PG는 만들 때 값으로 바꿔 저장한다. 시간대에 따라 값이 바뀌는 인덱스 조건은 PG처럼 42P17이다.
+
+[배열] (r47; PG의 배열 타입, Oracle의 VARRAY와 비교)
+- 모든 원소 타입의 1차원 배열이 컬럼 타입이다. 다차원은 0A000이다. 선언의 크기(`int[3]`)는 PG처럼 무시한다.
+- 저장: varlena 안에 차원 수(1바이트), 시작 첨자, 원소 수, NULL 유무와 비트맵, 이어 붙인 원소. 원소는 튜플의 속성처럼 정렬 패딩이 없다.
+  근거: PG의 ArrayType은 다차원과 정렬 패딩을 가진다. 차원 수를 적어 두어 다차원을 나중에 넣어도 형식을 구분할 수 있다.
+- 인덱스 키: 원소마다 표시(NULL은 뒤)와 원소의 키, 끝 표시, 시작 첨자를 이어 붙여 바이트 비교가 배열 비교와 같다. PG는 btree에서 비교 함수를 부른다. GIN은 없어 `@>`, `&&`는 인덱스를 쓰지 않는다.
+- `= ANY(상수 배열)`은 IN 목록과 같은 계획, `= ANY($1)`은 실행할 때의 원소로 인덱스를 쓴다.
+- int2vector와 oidvector는 시작 첨자가 0이고 `1 2`로 적는 배열이다. oid는 여전히 bigint다.
 
 [인코딩과 정렬]
 - 인코딩은 UTF-8만 지원한다.
@@ -429,6 +452,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
     근거: 이후 스토리지 레벨 fencing(SCSI-3 PR, NVMe reservation, 스토리지 측 epoch 검증)을 끼울 자리를 처음부터 확보한다.
   - sync(fdatasync)는 fencing 토큰을 받지 않는다.
     근거: sync는 새 데이터를 만들지 않고, 이미 토큰 검사를 거친 쓰기를 내구화할 뿐이다.
+- 64KB 이상인 relation 파일은 지금 크기만큼(최대 4MB) 공간을 미리 잡는다(r47; `fallocate(KEEP_SIZE)`). 페이지 수는 여전히 파일 길이다.
+  근거: 조금씩 늘린 파일은 조각이 나서 큰 읽기 하나가 여러 요청으로 쪼개진다.
 
 [B+Tree]
 - Lehman-Yao 방식: 각 페이지에 right-link와 high key를 둔다. 하강 시 한 번에 하나의 latch만 잡는다.
@@ -461,6 +486,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 대량 flush(체크포인트, 복구 끝, relation flush)에서 dirty page가 256개 이상이면 정렬한 목록을 넷으로 나눠 스레드 네 개로 쓴다(r44). 연속한 블록의 묶음은 나누지 않고, 실패한 묶음은 dirty로 남기며, 모두 끝난 뒤 첫 오류를 돌려준다.
   근거: O_DIRECT 쓰기는 스레드마다 한 번에 하나씩 나간다(개발 VM에서 흩어진 페이지 쓰기가 2.3배 빨라짐). PG는 OS 캐시와 writeback, PG 18은 io_workers가 이 일을 한다.
 - 백그라운드 writer 스레드가 dirty page를 미리 내려 세션 스레드의 eviction 쓰기를 줄인다.
+- 순서대로 읽는 작업(순차 스캔, VACUUM, CREATE INDEX, 외래 키 검사)은 앞의 페이지를 1, 2, 4 … 64개씩 요청 하나로 읽는다(r47). 부른 스레드가 직접 읽고, 미리 읽기가 고정하는 프레임은 풀의 1/8까지다.
+  근거: 개발 VM의 장치는 요청 하나가 크기와 관계없이 약 0.9ms이고, 스레드를 하나 더 써도 1.1~1.5배뿐이었다. 스레드가 없으면 relation 잠금보다 오래 사는 읽기도 없다. PG 18은 io_workers나 io_uring을 쓴다.
 
 [체크포인트]
 - 체크포인트 스레드가 주기적으로(시간 또는 WAL 양 기준) 실행한다.
@@ -496,7 +523,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 테이블 lock 모드는 PG의 8가지(AccessShare ~ AccessExclusive)와 같은 충돌표를 쓴다.
 - 행 갱신 충돌 시 xmax 트랜잭션의 종료를 lock manager로 기다린 뒤 재시도한다 (PG의 튜플 lock 단계는 두지 않는다). 대기 순서의 공정성은 보장하지 않는다.
 - SAVEPOINT는 하위 트랜잭션 xid 없이 보상 undo로 구현한다 (r37, 아래 [Savepoint]).
-- now(), transaction_timestamp(), CURRENT_TIMESTAMP(r34, 29단계)는 모두 트랜잭션 시작 시각이고 타입은 PG처럼 timestamptz다 (r44; 그 전에는 timestamp). LOCALTIMESTAMP는 timestamp다. timestamp 컬럼을 now()와 비교해도 그 컬럼의 인덱스를 쓴다(TimeZone이 UTC 고정이라 두 타입의 키가 같다). statement_timestamp()/clock_timestamp()는 없다.
+- now(), transaction_timestamp(), CURRENT_TIMESTAMP(r34, 29단계)는 모두 트랜잭션 시작 시각이고 타입은 PG처럼 timestamptz다 (r44; 그 전에는 timestamp). LOCALTIMESTAMP는 timestamp다. timestamp 컬럼을 now()와 비교해도 그 컬럼의 인덱스를 쓴다(now()를 세션의 시간대로 바꿔 비교한다, r47). statement_timestamp()/clock_timestamp()는 없다.
 
 [Savepoint] (r37, 37단계; PG의 subtransaction(subxid + pg_subtrans), Oracle·InnoDB의 undo 기반 savepoint와 비교)
 - 하위 트랜잭션 xid를 두지 않는다. 트랜잭션은 xid 하나이고, savepoint는 "undo 목록의 위치"다 (Oracle·InnoDB 방식). 스냅샷, CLOG, 커밋 레코드, reader의 KnownXids, 가시성 규칙은 바뀌지 않는다.
@@ -515,6 +542,18 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 세션: 블록 안 오류 시 savepoint가 있으면 트랜잭션을 들고 FailedInBlock 상태가 되어 ROLLBACK TO, ROLLBACK, COMMIT(= ROLLBACK)만 받는다 (그 밖은 25P02). savepoint가 없으면 지금처럼 즉시 abort한다.
   - SAVEPOINT x: 명시적 블록 밖(묵시적 트랜잭션 포함)이면 25P01 "SAVEPOINT can only be used in transaction blocks". 같은 이름은 새 것이 가린다.
   - RELEASE [SAVEPOINT] x, ROLLBACK TO [SAVEPOINT] x: 블록 밖이면 25P01 ("RELEASE SAVEPOINT can only be used in transaction blocks", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"), 없는 이름은 3B001 savepoint "x" does not exist. ROLLBACK TO는 savepoint를 남기고 실패 상태를 해제한다. FailedInBlock에서 RELEASE는 25P02.
+
+[커서] (r47, 재개 지점 43번; PG의 portal과 비교)
+- DECLARE, FETCH, MOVE, CLOSE. 커서는 DECLARE의 스냅샷과 명령 번호로 만든 실행기를 열어 두고 읽는 만큼만 실행한다. 그 스냅샷의 xmin은 트랜잭션이 끝날 때까지 vacuum horizon에 남는다(트랜잭션마다 가장 오래된 것 하나).
+- 뒤로 가기는 SCROLL로 선언한 커서만 된다: 지나온 행을 메모리에 둔다. PG는 SCROLL이 없어도 계획이 허용하면 뒤로 간다. 여기서는 실행기에 역방향이 없고, 말없이 메모리를 쓰지 않는다.
+- 남은 행을 한 번에 읽어 메모리에 두는 경우: WITH HOLD 커서의 커밋, 같은 트랜잭션의 DDL 등 utility 문 앞(커서가 읽는 relation이 바뀔 수 있다. PG는 55006으로 거절한다), FOR UPDATE 질의, reader 노드(재생이 페이지를 바꾼다). PG의 WITH HOLD는 임시 파일로 넘치지만 여기에는 없다.
+- 트랜잭션이 끝나면 닫고, ROLLBACK TO는 그 savepoint 뒤에 만든 것을 닫는다. 프로토콜의 포털도 SQL의 MOVE·FETCH·CLOSE로 앞으로 움직이고 닫을 수 있다(asyncpg가 쓴다).
+
+[세션에 작용하는 함수] (r47, 재개 지점 43번)
+- advisory lock(pg_advisory_lock 계열 전부)은 기존 lock manager의 잠금 종류 하나다. deadlock 검출, lock_timeout, 취소가 그대로 적용된다. 수는 키 잠금과 같은 상한에 든다.
+  세션 잠금은 트랜잭션과 다른 소유자(세션마다 TxnId 하나)가 갖고, 세션이 트랜잭션을 시작할 때 둘을 한 편으로 묶는다: 서로 기다리지 않고, 둘을 거치는 deadlock도 찾는다. PG는 프로세스(PGPROC)가 소유자라 이런 구분이 필요 없다.
+  잠금은 노드의 메모리에 있다: reader·대기 사본과 공유하지 않고 승격 때 사라진다(PG의 standby도 따로다).
+- set_config()는 값을 검사하고, 문장이 끝난 뒤 세션에 적용한다. PG는 부르는 즉시 적용한다. 같은 문장의 current_setting()은 이전 값을 본다.
 
 [테이블 권한] (r42; PG의 ACL, Oracle의 객체 권한과 비교)
 - 저장: `sys_class.relowner`(역할 oid; 인덱스는 0이고 테이블 소유자를 따른다)와 시스템 테이블 `sys_privilege`(rel 9100: relid, grantee, privileges; (relid, grantee) unique 인덱스 9101). 테이블과 받은 역할마다 한 행이고 grantee 0은 PUBLIC, privileges는 PG의 ACL 글자(r a w d D x).
@@ -545,8 +584,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 내용이 있을 수 없는 카탈로그(트리거, 정책, publication, 상속, 확장, 함수 등)는 컬럼만 있는 빈 뷰다. pg_proc에 내장 함수는 없다.
 - 스키마는 public, pg_catalog, information_schema 셋으로 고정이다. `public.t`, `pg_catalog.x`를 테이블·함수·타입·연산자(`OPERATOR(pg_catalog.~)`) 이름에 받는다. pg_catalog 이름은 한정 없이도 찾고, information_schema는 한정해야 한다. pg_catalog 뷰의 이름은 예약어다(42P07).
 - oid는 타입이 아니라 bigint다. `regclass`, `regtype`, `regnamespace`는 바인더에만 있는 타입으로 값은 oid이고, 결과로 나갈 때와 문자열이 필요할 때 이름이 된다. `x::regclass`는 바인딩 때의 카탈로그로 만든 oid→이름 표를 식에 넣는다: 실행기는 카탈로그를 읽지 않는다. pg_get_indexdef 등도 같다.
-- 배열 타입은 없다. 배열은 PG 표기의 텍스트(`{1,2}`)이고 `= ANY`, `<> ALL`, `ARRAY[...]`, `ARRAY(SELECT ...)`, 첨자, `||`, array_to_string, array_length, array_upper, unnest만 이를 배열로 읽는다. 컬럼 타입으로는 쓸 수 없다. 상수 배열의 `= ANY`는 IN 목록과 같은 계획이 되어 인덱스를 쓴다. PG의 int2vector(indkey, indoption)는 `1 2`로 적고 첨자가 0부터다.
-- FROM의 함수는 generate_series(정수)와 unnest. 인자에서 다른 FROM 항목의 컬럼은 보이지 않는다(LATERAL 없음).
+- 배열은 [배열](r47)이다. PG의 int2vector(indkey, indoption)도 그 타입이다.
+- FROM의 함수는 generate_series(정수), unnest, generate_subscripts. 인자에서 다른 FROM 항목의 컬럼은 보이지 않는다(LATERAL 없음).
 - 정규식(`~`, `~*`, `!~`, `!~*`)은 자체 엔진이다: Pike NFA로 시간이 패턴 길이 × 문자열 길이에 비례한다. PG(Spencer)는 역참조와 lookaround를 지원하고 패턴에 따라 느려질 수 있다. 여기서는 둘 다 0A000이다. 새 의존성을 피했다.
 - 권한: pg_catalog는 PG처럼 모두에게 모든 객체를 보인다(암호 verifier는 없음). information_schema는 소유하거나 권한이 있는 relation만 보인다.
 - PG와 다른 출력: 기본값·CHECK·뷰 정의는 입력한 표현 그대로(PG는 해석된 식을 다시 적음), NOT NULL은 pg_constraint에 행이 없음, 카탈로그 뷰 자신은 pg_class에 없음.
@@ -606,6 +645,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 세션은 문장마다 자동 커밋하고, BEGIN 이후에는 명시적 트랜잭션이다. 트랜잭션 안에서 오류가 나면 ROLLBACK 전까지 모든 문장을 25P02로 거부한다 (PG와 동일). COMMIT은 이때 ROLLBACK으로 처리한다.
 - 문장은 참조하는 테이블을 카탈로그에서 찾은 뒤 lock을 잡고(SELECT는 AccessShare, DML은 RowExclusive), lock 후 다시 조회해 바뀌었으면 바인딩을 다시 한다.
 - RC의 UPDATE/DELETE는 대상 테이블 하나에 대해 EvalPlanQual을 한다: 최신 버전을 가져와 WHERE를 재평가하고, 통과하면 새 값을 다시 계산해 갱신한다.
+- select 목록의 집합 반환 함수(r47)는 집계와 윈도 함수 위의 ProjectSet 노드가 펼친다. 입력 행에 대한 조건은 그 아래로 내린다.
 
 [조인과 IN 목록] (r44, 재개 지점 36번)
 - INNER, LEFT, RIGHT, FULL JOIN과 USING, NATURAL, 괄호로 묶은 조인. RIGHT와 FULL은 LEFT와 같은 두 노드(hash join, nested loop)가 짝을 찾은 오른쪽 행을 기억해 실행한다. FULL JOIN은 어떤 조건이든 된다(PG는 merge·hash가 안 되는 조건을 0A000으로 거절).

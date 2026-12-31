@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-29 (순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
+마지막 갱신: 2026-12-31 (세션별 시간대, 저장되는 배열 타입, 커서, advisory lock, set_config, to_char; 순차 읽기 미리 읽기와 파일 공간 예약, 실제 드라이버 확인: psycopg·asyncpg·SQLAlchemy·JDBC; pg_catalog·information_schema: psql `\d` 계열, 정규식, 배열 보조 기능, generate_series·unnest; 행 처리 비용 줄이기: 필요한 컬럼만 해석, 키 해시 테이블, 정렬, 인덱스 스캔 묶어 읽기; 인덱스 순서 활용: 정렬 생략, 역방향 스캔, LIMIT 조기 종료, top-N 정렬, min/max, PG와 지연 분포 비교; SQL·운영 10단위: CHAR(n), ALTER COLUMN TYPE, 뷰, 인덱스 DESC, 부분 인덱스, 비밀번호 만료·접속 한도, TRUNCATE 권한, 복제 역할 열, now() timestamptz, CI; 조인·타입·시퀀스 10단위: RIGHT/FULL JOIN, USING, IN 인덱스, smallint·date·timestamptz·uuid·bytea, ALTER SEQUENCE, SET LOCAL; 윈도 함수, ALTER TABLE, 시퀀스와 SERIAL/IDENTITY; 4 vCPU 측정 결과 검토, 멈춤에 실패하던 테스트 2개 수정; 테이블 권한 GRANT/REVOKE; 질의로 세션 끊기, 대기 사본의 epoch 확인, 체크포인트 분산 쓰기; 운영 기능 5개: 세션 강제 종료, idle-in-transaction 제한, sd_notify, 설정 reload, tm_settings; 새 VM 이전, 4 vCPU 측정 재예약; 대량 flush 4 스레드, 데이터 디렉터리 잠금 tidemark.pid, 복구 끝 페이지 묶어 쓰기, promote 확인 10ms, 원인 미확인 정리: 4 vCPU 측정, 페이지 열기 검사 축소, prepared generic plan, kill9 worker 진단, 계획 clone 축소, B-tree 루트 힌트·실행 할당·잠금 해제 비용, 승격 시간 분해·버퍼 풀 mmap, WAL 양 재측정·walstats, fast promotion r40)
 
 ## 진행률
 
@@ -412,6 +412,26 @@ VM 환경: 타이머 깨우기가 수 초~수백 초 늦는다(최대 248초 측
    - Django와 GUI 도구(DBeaver 등)는 확인하지 않았다.
    전체 테스트 815개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), 실물 psql 테스트 4개, clippy, fmt 통과.
    다음 추천: (1) TimeZone과 배열 타입 결정, (2) DECLARE CURSOR·set_config·has_table_privilege·to_char·advisory lock, (3) 4 vCPU 8 클라이언트 점 조회 격차.
+
+43. (완료, 2026-12-31) 시간대, 배열, 커서와 빠진 함수. 결정은 DESIGN r47 [시간대], [배열], [커서], [세션에 작용하는 함수]. 41·42번의 메모도 r47로 옮겼다. 데이터 디렉터리 형식은 그대로다(배열 컬럼을 만든 디렉터리는 이전 바이너리로 읽을 수 없다).
+   - 시간대: 시스템 tzdata, 세션별 TimeZone, `AT TIME ZONE`, TIMESTAMPTZ 입출력·변환·date_trunc·extract.
+   - 배열: 모든 타입의 1차원 배열 컬럼, 인덱스, `ANY`/`ALL`의 모든 비교 연산자, `@> <@ && ||`, 첨자와 구간, 함수 18개쯤(array_append, array_position, array_sort 등), pg_type의 배열 행, text·binary 양쪽 프로토콜, COPY.
+   - 커서: DECLARE [SCROLL] ... [WITH HOLD], FETCH·MOVE의 모든 방향, CLOSE, pg_cursors. 프로토콜 포털의 MOVE·FETCH·CLOSE.
+   - 함수: pg_advisory_* 전부(pg_locks에 classid·objid·objsubid), set_config, has_table_privilege·has_schema_privilege·has_sequence_privilege·has_any_column_privilege, txid_current·pg_current_xact_id(와 _if_assigned), pg_get_serial_sequence(setval·nextval의 인자로도), to_char(날짜·시각·숫자).
+   - 그 밖에: `RESET TIME ZONE`, 매개변수의 `::regclass`, 빈 pg_range.
+   검증: 시험의 기대값은 PG 18.3의 답이다. to_char는 숫자 78개 형식 × 값 32개 × 타입 3개와 날짜 37개 형식 × 값 13개 × 타입 3개(약 8,500줄)를 PG와 한 줄씩 비교했다.
+   드라이버: psycopg 3·psycopg2·asyncpg의 배열(text, binary, COPY), 시간대, 서버 커서(scroll, WITH HOLD), advisory lock. JDBC는 JVM 시간대 Asia/Seoul·America/New_York으로 접속하고 배열·TIMESTAMPTZ·커서가 된다.
+   남은 한계:
+   - **json 타입이 없어** SQLAlchemy는 asyncpg로 접속하지 못하고, psycopg로도 get_columns·reflect가 안 된다.
+   - 시간대: 다른 지역의 약어(서울이 아닌 세션의 `KST`), `SET TIME ZONE INTERVAL`, `AT LOCAL` 없음. UTC가 아닌 세션에서 시간대 없는 TIMESTAMPTZ 상수를 저장되는 식에 쓸 수 없음.
+   - 배열: 다차원, 원소 대입(`SET a[1] = ...`), GIN, 윈도 함수로 쓴 array_agg 없음.
+   - 커서: SCROLL 없이 뒤로 가기, BINARY, `WHERE CURRENT OF` 없음. WITH HOLD와 SCROLL의 행은 메모리에 둔다.
+   - set_config: `app.x` 같은 사용자 정의 설정 없음.
+   - to_char의 PG와 다른 답: `9.99EEEE`에서 반올림이 자리를 올리면 `1.00e+02`(PG는 `10.00e+01`), int4의 EEEE는 numeric처럼 반올림(PG는 float8). TM은 영어. to_date, to_timestamp(text, text), interval 없음.
+   - 질의 하나의 메모리 상한이 없다: 큰 조인의 안쪽을 통째로 메모리에 올린다(시험 중 10억 행 generate_series로 서버가 9.8GB까지 커지는 것을 봄).
+   - 없음: LISTEN, JDBC의 getTypeInfo·getSQLKeywords·수정 가능한 ResultSet. Django와 GUI 도구는 확인하지 않았다.
+   전체 테스트 852개(vCPU 0,1; `TIDEMARK_TEST_TIME_SCALE=5`), clippy, fmt 통과.
+   다음 추천: (1) 질의 메모리 상한(work_mem과 디스크 정렬·해시), (2) json 타입, (3) 4 vCPU 8 클라이언트 점 조회 격차.
 
 ## 보류 목록 (기록만, 2026-12-16 사용자 지시)
 

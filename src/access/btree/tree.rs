@@ -72,6 +72,9 @@ pub mod info {
     /// Main data: has-left flag. Blocks: [left sibling (`next u32`)], the
     /// leaf (DELETED), the right sibling (`prev u32`).
     pub const UNLINK: u8 = 7;
+    /// Block 0: for each item `slot u16 | length u16 | item`, in the order
+    /// they were inserted.
+    pub const INSERT_MANY: u8 = 9;
     /// Pages of an index built from sorted entries (images).
     pub const BUILD: u8 = 8;
 
@@ -294,6 +297,73 @@ impl BTree {
                 return self.insert_item(&pin, page, blk, pos, entry, &mut stack, None);
             }
         }
+    }
+
+    /// Inserts `entries` (`key || tid`), which are in ascending order: those
+    /// that go to one leaf together, with one descent and one WAL record.
+    pub fn insert_sorted(&self, entries: &[Vec<u8>]) -> Result<()> {
+        let mut left = entries;
+        'restart: while let Some(entry) = left.first() {
+            let (mut pin, mut blk, mut stack) = self.descend_to_insert(entry)?;
+            let mut page = loop {
+                let mut page = pin.write();
+                let node = Node::open(&page[..])?;
+                let next = node.opaque().next;
+                if node.opaque().flags & flags::INCOMPLETE_SPLIT != 0 {
+                    self.finish_split(blk, &mut page, 0, stack)?;
+                    continue 'restart;
+                }
+                if !node.must_move_right(entry)? {
+                    break page;
+                }
+                drop(page);
+                blk = next;
+                pin = self.fetch(next)?;
+            };
+            let mut node = Node::open(&mut page[..])?;
+            let high = node.high_key()?.map(<[u8]>::to_vec);
+            let mut data = Vec::new();
+            let mut full = None;
+            let mut duplicate = false;
+            let mut n = 0;
+            for e in left {
+                if high.as_ref().is_some_and(|h| e >= h) {
+                    break;
+                }
+                let pos = node.lower_bound(e)?;
+                duplicate = pos < node.slot_count() && node.key_at(pos)? == e.as_slice();
+                if duplicate {
+                    break;
+                }
+                if !node.insert_at(pos, e)? {
+                    full = Some(pos);
+                    break;
+                }
+                data.extend_from_slice(&pos.to_le_bytes());
+                // No longer than an item of a page.
+                data.extend_from_slice(&(e.len() as u16).to_le_bytes());
+                data.extend_from_slice(e);
+                n += 1;
+            }
+            if n > 0 {
+                page.mark_dirty();
+                let mut b = BlockRef::new(self.rel, BlockNumber(blk));
+                b.data = data;
+                let mut rec = Record::new(RmgrId::Btree, info::INSERT_MANY);
+                rec.blocks.push(b);
+                self.log(rec, &mut [&mut page[..]]);
+            }
+            left = &left[n..];
+            if duplicate {
+                return Err(BTreeError::Duplicate);
+            }
+            if let (Some(pos), Some(e)) = (full, left.first()) {
+                // The next ones find their place anew.
+                self.insert_item(&pin, page, blk, pos, e.clone(), &mut stack, None)?;
+                left = &left[1..];
+            }
+        }
+        Ok(())
     }
 
     /// Inserts `key || tid` unless another entry with the same key points
@@ -1189,6 +1259,22 @@ pub fn redo(rec: &Record, idx: usize, page: &mut [u8]) -> Result<()> {
             Ok(())
         }
         (info::INSERT, 1) => clear_flags(page, flags::INCOMPLETE_SPLIT),
+        (info::INSERT_MANY, 0) => {
+            let mut node = Node::open(page)?;
+            let mut d = d.as_slice();
+            while let Some((head, rest)) = d.split_first_chunk::<4>() {
+                let slot = u16::from_le_bytes([head[0], head[1]]);
+                let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
+                let (item, rest) = rest
+                    .split_at_checked(len)
+                    .ok_or(BTreeError::Corrupt("redo data too short"))?;
+                if !node.insert_at(slot, item)? {
+                    return Err(BTreeError::Corrupt("redo insert does not fit"));
+                }
+                d = rest;
+            }
+            Ok(())
+        }
         (info::DELETE, 0) => Node::open(page)?.remove_at(slot()?),
         (info::BULK_DELETE, 0) => {
             let mut node = Node::open(page)?;
@@ -2212,6 +2298,83 @@ mod tests {
             assert_eq!(check_invariants(&tree), Vec::from_iter(entries));
             replays(&mem, &tree);
         }
+    }
+
+    #[test]
+    fn sorted_entries_inserted_together() {
+        let (mem, _pool, tree) = setup_wal();
+        let mut all = BTreeSet::new();
+        let mut x: u64 = 99;
+        // Few into full pages, many into one place, long and short ones.
+        for (round, n) in [1u32, 3000, 5, 400, 2000, 40].into_iter().enumerate() {
+            let mut batch = BTreeSet::new();
+            for i in 0..n {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let range = if round % 2 == 0 { 300 } else { 1_000_000 };
+                let pad = if x.is_multiple_of(50) { 1900 } else { 8 };
+                let k = key((x % range) as i64, pad);
+                batch.insert(entry_key(&k, tid(i + 10_000 * round as u32)).unwrap());
+            }
+            tree.insert_sorted(&Vec::from_iter(batch.clone())).unwrap();
+            all.extend(batch);
+            assert_eq!(check_invariants(&tree), Vec::from_iter(all.clone()));
+        }
+        assert!(tree.height().unwrap() >= 2);
+        replays(&mem, &tree);
+
+        // One that is there: those before it are in, and logged.
+        let there = all.iter().nth(100).unwrap().clone();
+        let before = entry_key(&key(-5, 0), tid(1)).unwrap();
+        let r = tree.insert_sorted(&[before.clone(), there]);
+        assert!(matches!(r, Err(BTreeError::Duplicate)));
+        all.insert(before);
+        assert_eq!(check_invariants(&tree), Vec::from_iter(all));
+        replays(&mem, &tree);
+        tree.insert_sorted(&[]).unwrap();
+    }
+
+    #[test]
+    fn sorted_inserts_finish_a_split_and_run_beside_others() {
+        let (_mem, _pool, tree) = setup_wal();
+        for i in 0..200 {
+            tree.insert(&key(i, 100), tid(i as u32)).unwrap();
+        }
+        tree.stop_after_split.store(true, Ordering::SeqCst);
+        let mut i = 1000;
+        while find_flagged(&tree).is_none() {
+            tree.insert(&key(i, 100), tid(i as u32)).unwrap();
+            i += 1;
+        }
+        tree.stop_after_split.store(false, Ordering::SeqCst);
+        let more: Vec<_> = (i..i + 300)
+            .map(|i| entry_key(&key(i, 100), tid(i as u32)).unwrap())
+            .collect();
+        tree.insert_sorted(&more).unwrap();
+        assert_eq!(find_flagged(&tree), None);
+
+        std::thread::scope(|s| {
+            for t in 0..3u32 {
+                let tree = &tree;
+                s.spawn(move || {
+                    for round in 0..20u32 {
+                        let batch: BTreeSet<_> = (0..100u32)
+                            .map(|n| {
+                                let id = 5000 + i64::from((n * 7919 + round * 31) % 3000);
+                                let tid = tid(100_000 * (t + 1) + round * 100 + n);
+                                entry_key(&key(id, 40), tid).unwrap()
+                            })
+                            .collect();
+                        tree.insert_sorted(&Vec::from_iter(batch)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            check_invariants(&tree).len(),
+            200 + (i - 1000) as usize + 300 + 6000
+        );
     }
 
     #[test]

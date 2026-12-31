@@ -3,6 +3,7 @@
 //! in both directions, including referential actions on child rows.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use super::error::{Result, SqlError, code};
 use super::exec::columns_of;
 use super::expr::{CastMode, cast};
 use super::ri::{self, FkIn};
-use crate::access::btree::BTree;
+use crate::access::btree::{BTree, entry_key_into};
 use crate::access::heap::{self, HeapFile, TmResult};
 use crate::access::toast::{Shrunk, Toast};
 use crate::access::tuple::{Tid, deform_tuple, form_tuple};
@@ -37,6 +38,20 @@ pub struct TableWriter {
     /// The columns whose values are needed only to make entries of inverted
     /// indexes: large ones are not read for an update that needs none.
     indexed: Vec<bool>,
+    /// Entries of inverted indexes not inserted yet, by the place of the
+    /// index in `indexes`; see [`Writer::finish`].
+    pending: RefCell<Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    entries: Vec<(usize, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl Pending {
+    /// Bytes from which on they are inserted.
+    const MOST: usize = 16 << 20;
 }
 
 /// Whether the index reads its column only when it gets a new entry.
@@ -77,7 +92,24 @@ impl TableWriter {
             pinned,
             checked,
             indexed,
+            pending: RefCell::default(),
         })
+    }
+
+    /// Inserts the entries that were put off, in order: each row has keys
+    /// all over such an index, many rows have some on each of its pages.
+    fn insert_pending(&self, txn: &Transaction) -> Result<()> {
+        let mut entries = std::mem::take(&mut *self.pending.borrow_mut()).entries;
+        entries.sort_unstable();
+        for of_index in entries.chunk_by_mut(|a, b| a.0 == b.0) {
+            let (_, tree) = &self.indexes[of_index[0].0];
+            for some in of_index.chunks_mut(1024) {
+                txn.check_interrupt()?;
+                let some: Vec<_> = some.iter_mut().map(|e| std::mem::take(&mut e.1)).collect();
+                tree.insert_sorted(&some)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether an update from `old` to `new`, both as stored, leaves the
@@ -176,11 +208,34 @@ impl<'a> Writer<'a> {
         row: &[Value],
         tid: Tid,
     ) -> Result<()> {
-        for (idx, tree) in &tw.indexes {
-            self.cat
-                .insert_entry(txn, &tw.table, idx, tree, &tw.heap, row, tid)?;
+        for (i, (idx, tree)) in tw.indexes.iter().enumerate() {
+            if idx.gin.is_none() {
+                self.cat
+                    .insert_entry(txn, &tw.table, idx, tree, &tw.heap, row, tid)?;
+                continue;
+            }
+            if !idx.covers(row)? {
+                continue;
+            }
+            let mut p = tw.pending.borrow_mut();
+            for key in idx.gin_keys(&tw.table, row)? {
+                let mut entry = Vec::new();
+                entry_key_into(&key, tid, &mut entry)?;
+                p.bytes += entry.capacity() + size_of::<(usize, Vec<u8>)>();
+                p.entries.push((i, entry));
+            }
+        }
+        if tw.pending.borrow().bytes >= Pending::MOST {
+            tw.insert_pending(txn)?;
         }
         Ok(())
+    }
+
+    /// Has to be called when the last row is written: the entries of
+    /// inverted indexes are inserted together. Until then only the statement
+    /// itself could miss them, and it does not look for what it wrote.
+    pub fn finish(self, txn: &Transaction) -> Result<()> {
+        self.tables.values().try_for_each(|t| t.insert_pending(txn))
     }
 
     pub fn insert(

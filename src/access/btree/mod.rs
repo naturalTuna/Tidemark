@@ -12,7 +12,9 @@ mod sort;
 mod tree;
 
 pub use sort::{EntrySorter, SortSpace, Sorted};
-pub use tree::{BTree, BTreeScan, InsertOutcome, RootHint, ScanCursor, UniqueCheck, info, redo};
+pub use tree::{
+    BTree, BTreeScan, InsertOutcome, RootHint, ScanCursor, UniqueCheck, entry_key_into, info, redo,
+};
 
 use crate::buffer::BufferError;
 use crate::storage::StorageError;

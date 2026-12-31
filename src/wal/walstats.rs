@@ -164,6 +164,7 @@ pub fn type_name(rmgr: u8, info: u8) -> String {
                 btree_info::MARK_HALFDEAD => "MARK_HALFDEAD",
                 btree_info::UNLINK => "UNLINK",
                 btree_info::BUILD => "BUILD",
+                btree_info::INSERT_MANY => "INSERT_MANY",
                 _ => "",
             },
         ),

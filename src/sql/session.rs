@@ -3236,6 +3236,7 @@ impl Session {
                 None => at_end = true,
             }
         }
+        w.finish(txn)?;
         Ok(QueryResult::tag(format!("COPY {n}")))
     }
 
@@ -3475,6 +3476,7 @@ impl Session {
                         }
                     }
                 }
+                w.finish(txn)?;
                 out.outcome()
             }
             Bound::Update {
@@ -3747,6 +3749,7 @@ impl Session {
                 }
             }
         }
+        w.finish(txn)?;
         Ok(out.outcome())
     }
 }

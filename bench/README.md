@@ -17,6 +17,7 @@ otherwise idle machine.
 | `order.sh` | single-client latency of `ORDER BY ... LIMIT`, paging, a top-N without an index, `min`/`max`; several Tidemark binaries at once (`TIDEMARKS="old=... new=..."`) |
 | `rows.sh` | single-client latency of 14 queries that go through many rows (scans, filters, grouping, joins, sorts, LIKE), against PostgreSQL with and without parallel query; `ONLY=06` runs one, `KEEP=1` leaves the server up for `perf` |
 | `large.sh` | single-client latency of reading, updating and replacing values of 4KB and 100KB, and the size of their tables, against PostgreSQL |
+| `gin.sh` | inverted indexes on jsonb (both operator classes) and arrays: build time, size, latency of searches with and without them, writes and VACUUM with them, against PostgreSQL |
 | `cold.sh` | whole-table reads right after a restart (count, sum, LIMIT 10, VACUUM, CREATE INDEX), against PostgreSQL with and without the OS page cache; several Tidemark binaries at once (`TIDEMARKS=`) |
 | `recovery.sh` | crash recovery: the same number of TPC-B transactions after a checkpoint, kill -9, time until the server takes connections; balances checked afterwards. `WALSTATS=1` saves the run's WAL by record type (`tidemark walstats`, `pg_waldump --stats=record`), `KEEP=1` keeps the directories and server logs (the "redo done" line splits Tidemark's recovery time) |
 | `overnight.sh` | unattended 4-vCPU batch (after hours, time-capped, results synced per run): point SELECT with CPU per query, a perf profile, repeated flaky-test runs; last results: item 33 of `docs/PROGRESS.md` |

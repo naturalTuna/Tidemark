@@ -1200,14 +1200,90 @@ impl Operator for NestedLoop {
     }
 }
 
-/// The hash table of a join.
-struct JoinTable {
-    /// The columns of the right input that anyone reads, and its width.
+/// Rows without the columns nobody reads, one after the other: a vector for
+/// each, with places for all columns, would take several times the memory.
+struct PackedRows {
+    /// The columns kept, and how many a row has.
     columns: Vec<usize>,
     width: usize,
-    /// The values of these columns, row after row: a vector for each row, with
-    /// places for the other columns, would take several times the memory.
     values: Vec<Value>,
+    len: usize,
+}
+
+impl PackedRows {
+    fn new(read: &Need) -> Self {
+        let columns = read.0.iter().enumerate().filter(|(_, r)| **r);
+        Self {
+            columns: columns.map(|(i, _)| i).collect(),
+            width: read.0.len(),
+            values: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Adds a row, whose values it takes, and returns the memory they need.
+    fn push(&mut self, row: &mut [Value]) -> Result<usize> {
+        let mut size = 0;
+        for &c in &self.columns {
+            let v = (row.get_mut(c)).ok_or_else(|| SqlError::internal("a row too short"))?;
+            size += value_size(v);
+            self.values.push(std::mem::replace(v, Value::Null));
+        }
+        self.len += 1;
+        Ok(size)
+    }
+
+    /// The values kept of row `i`.
+    fn get(&self, i: usize) -> &[Value] {
+        let n = self.columns.len();
+        &self.values[i * n..(i + 1) * n]
+    }
+
+    /// Where column `c` is among them.
+    fn place(&self, c: usize) -> Option<usize> {
+        self.columns.binary_search(&c).ok()
+    }
+
+    /// Appends row `i` to `out`, with NULL in the columns nobody reads.
+    fn append(&self, i: usize, out: &mut Row) {
+        if self.columns.len() == self.width {
+            out.extend_from_slice(self.get(i));
+            return;
+        }
+        let from = out.len();
+        out.resize(from + self.width, Value::Null);
+        for (&c, v) in self.columns.iter().zip(self.get(i)) {
+            out[from + c].clone_from(v);
+        }
+    }
+
+    /// Moves row `i` to `out`, in place of what it held. Returns the memory
+    /// that is no longer needed here.
+    fn take(&mut self, i: usize, out: &mut Row) -> usize {
+        out.clear();
+        out.resize(self.width, Value::Null);
+        let n = self.columns.len();
+        let mut size = 0;
+        for (&c, v) in self
+            .columns
+            .iter()
+            .zip(&mut self.values[i * n..(i + 1) * n])
+        {
+            size += value_size(v) - size_of::<Value>();
+            out[c] = std::mem::replace(v, Value::Null);
+        }
+        size
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.len = 0;
+    }
+}
+
+/// The hash table of a join.
+struct JoinTable {
+    rows: PackedRows,
     /// Which rows have matched (kept only for a join that returns the
     /// others at the end), and the next one to look at then.
     matched: Vec<bool>,
@@ -1226,11 +1302,8 @@ const NO_ROW: usize = usize::MAX;
 
 impl JoinTable {
     fn new(memory: &Memory, read: &Need) -> Self {
-        let columns = read.0.iter().enumerate().filter(|(_, r)| **r);
         Self {
-            columns: columns.map(|(i, _)| i).collect(),
-            width: read.0.len(),
-            values: Vec::new(),
+            rows: PackedRows::new(read),
             matched: Vec::new(),
             pos: 0,
             keys: KeySet::default(),
@@ -1241,31 +1314,8 @@ impl JoinTable {
         }
     }
 
-    fn len(&self) -> usize {
-        self.next.len()
-    }
-
-    /// The values kept of row `i`.
-    fn row(&self, i: usize) -> &[Value] {
-        let n = self.columns.len();
-        &self.values[i * n..(i + 1) * n]
-    }
-
-    /// Appends row `i` to `out`, with NULL in the columns nobody reads.
-    fn append(&self, i: usize, out: &mut Row) {
-        if self.columns.len() == self.width {
-            out.extend_from_slice(self.row(i));
-            return;
-        }
-        let from = out.len();
-        out.resize(from + self.width, Value::Null);
-        for (&c, v) in self.columns.iter().zip(self.row(i)) {
-            out[from + c].clone_from(v);
-        }
-    }
-
     fn clear(&mut self) {
-        self.values.clear();
+        self.rows.clear();
         self.matched.clear();
         self.pos = 0;
         self.keys = KeySet::default();
@@ -1278,8 +1328,8 @@ impl JoinTable {
     /// Adds a row, taking the values it keeps out of `row`; `key`: `None`
     /// for one that matches nothing. `kept`: the join returns unmatched rows.
     fn add(&mut self, key: Option<&[u8]>, row: &mut [Value], kept: bool) -> Result<()> {
-        let at = self.len();
-        let mut size = 2 * size_of::<usize>();
+        let at = self.rows.len;
+        let mut size = self.rows.push(row)? + 2 * size_of::<usize>();
         if let Some(key) = key {
             let (number, new) = self.keys.insert(key);
             if new {
@@ -1290,11 +1340,6 @@ impl JoinTable {
                 self.next[self.last[number]] = at;
                 self.last[number] = at;
             }
-        }
-        for &c in &self.columns {
-            let v = (row.get_mut(c)).ok_or_else(|| SqlError::internal("a row too short"))?;
-            size += value_size(v);
-            self.values.push(std::mem::replace(v, Value::Null));
         }
         self.next.push(NO_ROW);
         if kept {
@@ -1309,7 +1354,7 @@ impl JoinTable {
             self.pos += 1;
             if !m {
                 join_nulls(&[], left_width, out);
-                self.append(self.pos - 1, out);
+                self.rows.append(self.pos - 1, out);
                 return true;
             }
         }
@@ -1390,9 +1435,9 @@ impl HashJoin {
             table.add(can_match.then_some(&key), &mut r, kind.keeps_right())?;
             if table.account.full() {
                 let mut p = Partitions::new(&memory, 0);
-                for i in 0..table.len() {
+                for i in 0..table.rows.len {
                     r.clear();
-                    table.append(i, &mut r);
+                    table.rows.append(i, &mut r);
                     key_into(&right_keys, &r, &mut key)?;
                     p.push(&key, &r)?;
                 }
@@ -1539,7 +1584,7 @@ impl Operator for HashJoin {
                 self.at = self.table.next[i];
                 out.clear();
                 out.extend_from_slice(&self.current);
-                self.table.append(i, out);
+                self.table.rows.append(i, out);
                 if passes(&self.residual, out)? {
                     if !self.matched {
                         self.matched = true;
@@ -2068,6 +2113,8 @@ impl Operator for Aggregate {
 /// to disk in sorted runs, which are merged as the result is read.
 struct Sort {
     input: Option<Box<dyn Operator>>,
+    /// The columns that are read here or above.
+    read: Need,
     keys: Vec<SortKey>,
     top: Option<u64>,
     sorted: SortedRows,
@@ -2079,7 +2126,7 @@ struct Sort {
 enum SortedRows {
     /// The rows, and the places in them of those not returned yet, in
     /// order.
-    Memory(Vec<Row>, std::vec::IntoIter<usize>),
+    Memory(PackedRows, std::vec::IntoIter<usize>),
     Merge(Merge),
 }
 
@@ -2088,35 +2135,40 @@ const SORT_ENTRY: usize = size_of::<(Lead, usize)>();
 
 impl Sort {
     fn start(&mut self, input: &mut dyn Operator) -> Result<SortedRows> {
-        let mut rows = Vec::new();
+        let mut rows = PackedRows::new(&self.read);
         if let Some(n) = self.top.and_then(|n| usize::try_from(n).ok()) {
             let (top, all) = top_rows(input, &self.keys, n, &mut self.account)?;
+            for mut r in top {
+                rows.push(&mut r)?;
+            }
             if all {
-                let order: Vec<usize> = (0..top.len()).collect();
-                return Ok(SortedRows::Memory(top, order.into_iter()));
+                let order: Vec<usize> = (0..rows.len).collect();
+                return Ok(SortedRows::Memory(rows, order.into_iter()));
             }
             // Too many to keep: the rest is sorted like any input.
-            rows = top;
         }
         let computed = (self.keys.iter())
             .filter(|k| !matches!(k.expr, Expr::Column(_)))
             .count();
         let entry = SORT_ENTRY + computed * size_of::<Value>();
         let mut runs = Vec::new();
+        let mut r = Row::new();
         loop {
             if self.account.full() {
                 self.env.check()?;
                 runs.push(self.write_run(&mut rows)?);
             }
-            let Some(r) = input.next()? else { break };
-            self.account.grow(row_size(&r) + entry)?;
-            rows.push(r);
+            if !input.next_into(&mut r)? {
+                break;
+            }
+            let size = rows.push(&mut r)?;
+            self.account.grow(size + entry)?;
         }
         if runs.is_empty() {
             let order = sort_order(&rows, &self.keys)?.0;
             return Ok(SortedRows::Memory(rows, order.into_iter()));
         }
-        if !rows.is_empty() {
+        if rows.len > 0 {
             runs.push(self.write_run(&mut rows)?);
         }
         drop(rows);
@@ -2141,14 +2193,16 @@ impl Sort {
 
     /// Writes `rows` in order, each followed by the values of the keys that
     /// are not columns.
-    fn write_run(&mut self, rows: &mut Vec<Row>) -> Result<Run> {
+    fn write_run(&mut self, rows: &mut PackedRows) -> Result<Run> {
         let (order, values) = sort_order(rows, &self.keys)?;
-        let computed = values.len() / rows.len().max(1);
+        let computed = values.len() / rows.len.max(1);
         let mut tape = self.memory.tape();
+        let mut row = Row::new();
         for i in order {
-            tape.push(&rows[i], &values[i * computed..(i + 1) * computed])?;
+            rows.take(i, &mut row);
+            tape.push(&row, &values[i * computed..(i + 1) * computed])?;
         }
-        let width = rows.first().map_or(0, Vec::len);
+        let width = rows.width;
         rows.clear();
         self.account.clear();
         Ok(Run { tape, width })
@@ -2456,35 +2510,41 @@ impl Lead {
 /// with the start of the first key beside them, so most comparisons look at
 /// no row. Also returns the values of the keys that are not columns, row by
 /// row.
-fn sort_order(rows: &[Row], keys: &[SortKey]) -> Result<(Vec<usize>, Vec<Value>)> {
+fn sort_order(rows: &PackedRows, keys: &[SortKey]) -> Result<(Vec<usize>, Vec<Value>)> {
     let computed: Vec<&SortKey> = (keys.iter())
         .filter(|k| !matches!(k.expr, Expr::Column(_)))
         .collect();
-    let mut values = Vec::with_capacity(rows.len() * computed.len());
-    for r in rows {
-        for k in &computed {
-            values.push(k.expr.eval(r)?);
+    let mut values = Vec::with_capacity(rows.len * computed.len());
+    if !computed.is_empty() {
+        let mut row = Row::new();
+        for i in 0..rows.len {
+            row.clear();
+            rows.append(i, &mut row);
+            for k in &computed {
+                values.push(k.expr.eval(&row)?);
+            }
         }
     }
     let mut n = 0;
-    let places: Vec<(&SortKey, Option<usize>)> = keys
+    // For each key whether it is a column, and its place among these or
+    // those computed.
+    let places: Vec<(&SortKey, bool, usize)> = keys
         .iter()
         .map(|k| match k.expr {
-            Expr::Column(_) => (k, None),
+            Expr::Column(c) => (k, true, rows.place(c).unwrap_or(usize::MAX)),
             _ => {
                 n += 1;
-                (k, Some(n - 1))
+                (k, false, n - 1)
             }
         })
         .collect();
-    let value = |row: usize, (k, place): (&SortKey, Option<usize>)| match (place, &k.expr) {
-        (Some(p), _) => values.get(row * computed.len() + p),
-        (None, Expr::Column(c)) => rows[row].get(*c),
-        _ => None,
+    let value = |row: usize, (_, column, p): (&SortKey, bool, usize)| match column {
+        true => rows.get(row).get(p),
+        false => values.get(row * computed.len() + p),
     };
     let mut exact = keys.len() == 1;
-    let mut order = Vec::with_capacity(rows.len());
-    for row in 0..rows.len() {
+    let mut order = Vec::with_capacity(rows.len);
+    for row in 0..rows.len {
         let mut lead = Lead { class: 0, bits: 0 };
         if let Some(&p) = places.first() {
             let v = value(row, p).ok_or_else(|| SqlError::internal("column index out of range"))?;
@@ -2526,9 +2586,8 @@ impl Operator for Sort {
                 let Some(i) = order.next() else {
                     return Ok(false);
                 };
-                *row = std::mem::take(&mut rows[i]);
                 // Whoever keeps the row books it.
-                self.account.shrink(row_size(row));
+                self.account.shrink(rows.take(i, row));
                 Ok(true)
             }
             SortedRows::Merge(m) => {
@@ -3178,9 +3237,10 @@ fn build_checked(
             let need = need.and(keys.iter().map(|k| &k.expr));
             Box::new(Sort {
                 top: *top,
+                sorted: SortedRows::Memory(PackedRows::new(&need), Vec::new().into_iter()),
+                read: need.clone(),
                 input: Some(build_checked(input, env, ins.as_deref_mut(), need, keyed)?),
                 keys: keys.clone(),
-                sorted: SortedRows::Memory(Vec::new(), Vec::new().into_iter()),
                 account: memory.account(),
                 memory,
                 env: env.clone(),
@@ -3565,7 +3625,11 @@ mod sort_tests {
             }
             let mut expected: Vec<usize> = (0..rows.len()).collect();
             expected.sort_by(|&a, &b| compare_keys(&rows[a], &rows[b], &keys));
-            prop_assert_eq!(sort_order(&rows, &keys).unwrap().0, expected);
+            let mut packed = PackedRows::new(&Need::all(2));
+            for mut r in rows {
+                packed.push(&mut r).unwrap();
+            }
+            prop_assert_eq!(sort_order(&packed, &keys).unwrap().0, expected);
         }
     }
 

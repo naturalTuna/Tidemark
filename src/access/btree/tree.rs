@@ -37,7 +37,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::key::{TID_LEN, encode_tid};
-use super::list::{Item, Leaf, Packer, pack, with_tid};
+use super::list::{Item, Leaf, Packer, pack, with_tid, with_tids};
 use super::page::{
     CHILD_LEN, MAX_ITEM_SIZE, Meta, Node, Opaque, P_NONE, Place, Raw, USABLE, build_meta,
     build_page, edit, flags, internal_item, item_cost,
@@ -374,12 +374,39 @@ impl BTree {
                         break;
                     }
                     Place::In(pos) => {
-                        let items = with_tid(node.leaf(pos)?, new.first()?)?;
-                        if !node.replace_at(pos, &items)? {
-                            full = Some((pos, true, items));
+                        // With those that follow and belong there too.
+                        const MOST: usize = 500;
+                        let list = node.leaf(pos)?;
+                        let have = list.tids()?.collect::<Result<Vec<_>>>()?;
+                        let mut tids = vec![new.first()?];
+                        let mut bytes = e[e.len() - TID_LEN..].to_vec();
+                        for e in left[n + 1..].iter().take(MOST - 1) {
+                            let l = Leaf::of(e, false)?;
+                            let t = l.first()?;
+                            if l.key() != list.key()
+                                || have.last().is_none_or(|last| t >= *last)
+                                || have.binary_search(&t).is_ok()
+                            {
+                                break;
+                            }
+                            tids.push(t);
+                            bytes.extend_from_slice(&e[e.len() - TID_LEN..]);
+                        }
+                        let one = with_tid(list, tids[0])?;
+                        if tids.len() > 1 {
+                            // The page may have room for one of them only.
+                            let items = with_tids(list, &tids)?;
+                            if node.replace_at(pos, &items)? {
+                                edit::put(&mut data, pos, edit::TID, &bytes);
+                                n += tids.len();
+                                continue;
+                            }
+                        }
+                        if !node.replace_at(pos, &one)? {
+                            full = Some((pos, true, one));
                             break;
                         }
-                        edit::put(&mut data, pos, edit::TID, &e[e.len() - TID_LEN..]);
+                        edit::put(&mut data, pos, edit::TID, &bytes[..TID_LEN]);
                         n += 1;
                     }
                     Place::At(pos) => {

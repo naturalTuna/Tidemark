@@ -70,6 +70,48 @@ pub struct Tids<'a> {
     gaps: &'a [u8],
 }
 
+impl Tids<'_> {
+    /// Goes on to the first TID after the first one whose ordinal is not
+    /// below `target`, and returns the place before it; `None` if there is
+    /// none.
+    fn skip_to(&mut self, target: u64) -> Result<Option<Self>> {
+        self.first = None;
+        let gaps = self.gaps;
+        let (mut at, mut i) = (self.at, 0);
+        while i < gaps.len() {
+            let start = i;
+            let (mut gap, mut shift) = (0u64, 0);
+            loop {
+                let b = match gaps.get(i) {
+                    Some(b) if shift <= 56 => *b,
+                    _ => return Err(BTreeError::Corrupt("tid list cut off")),
+                };
+                i += 1;
+                gap |= u64::from(b & 0x7F) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let next = (at.checked_add(gap))
+                .filter(|n| *n > at)
+                .ok_or(BTreeError::Corrupt("tid list out of order"))?;
+            if next >= target {
+                let before = Self {
+                    first: None,
+                    at,
+                    gaps: &gaps[start..],
+                };
+                (self.at, self.gaps) = (next, &gaps[i..]);
+                return Ok(Some(before));
+            }
+            at = next;
+        }
+        (self.at, self.gaps) = (at, &[]);
+        Ok(None)
+    }
+}
+
 impl Iterator for Tids<'_> {
     type Item = Result<Tid>;
 
@@ -159,6 +201,14 @@ impl<'a> Leaf<'a> {
         })
     }
 
+    /// Whether `tid`, which is behind the first, is among the TIDs (true) or
+    /// has some of them behind it (false); `None` if it is behind them all.
+    pub fn find(&self, tid: Tid) -> Result<Option<bool>> {
+        let at = ordinal(tid).ok_or(BTreeError::Corrupt("tid beyond the slots of a page"))?;
+        let mut tids = self.tids()?;
+        Ok(tids.skip_to(at)?.map(|_| tids.at == at))
+    }
+
     /// Adds the TIDs whose entries are not below `from` and below `to` to
     /// `out`.
     pub fn tids_within(
@@ -227,6 +277,7 @@ impl Packer {
             return None;
         }
         let done = self.finish();
+        self.buf.reserve_exact(key.len() + TID_LEN);
         self.buf.extend_from_slice(key);
         encode_tid(tid, &mut self.buf);
         self.entry = self.buf.len();
@@ -261,20 +312,46 @@ pub fn pack(key: &[u8], tids: &[Tid]) -> Vec<Item> {
 /// The list `leaf` with `tid`, which lies among its TIDs: one list, or two
 /// if one would be too long.
 pub fn with_tid(leaf: Leaf<'_>, tid: Tid) -> Result<Vec<Item>> {
-    if ordinal(tid).is_none() {
-        return Err(BTreeError::Corrupt("tid beyond the slots of a page"));
+    let at = ordinal(tid).ok_or(BTreeError::Corrupt("tid beyond the slots of a page"))?;
+    // Only the gap that `tid` lies in changes: it becomes two.
+    let mut rest = leaf.tids()?;
+    if at > rest.at
+        && let Some(before) = rest.skip_to(at)?
+        && rest.at > at
+    {
+        let same = leaf.gaps.len() - before.gaps.len();
+        let mut item = Vec::with_capacity(leaf.entry.len() + leaf.gaps.len() + 8);
+        item.extend_from_slice(leaf.entry);
+        item.extend_from_slice(&leaf.gaps[..same]);
+        put_gap(at - before.at, &mut item);
+        put_gap(rest.at - at, &mut item);
+        item.extend_from_slice(rest.gaps);
+        if item.len() + TAIL <= MAX_LIST {
+            let gaps = (item.len() - leaf.entry.len()) as u16;
+            item.extend_from_slice(&gaps.to_le_bytes());
+            return Ok(vec![(item, true)]);
+        }
     }
+    with_tids(leaf, &[tid])
+}
+
+/// The list `leaf` with `new`, which are in order: as many lists as that
+/// takes.
+pub fn with_tids(leaf: Leaf<'_>, new: &[Tid]) -> Result<Vec<Item>> {
     let mut tids = leaf.tids()?.collect::<Result<Vec<_>>>()?;
-    match tids.binary_search(&tid) {
-        Ok(_) => return Err(BTreeError::Duplicate),
-        Err(i) => tids.insert(i, tid),
+    tids.extend_from_slice(new);
+    tids.sort();
+    if tids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(BTreeError::Duplicate);
     }
     let mut items = pack(leaf.key(), &tids);
     if items.len() > 1 {
-        // Both with room for more.
-        let (a, b) = tids.split_at(tids.len() / 2);
-        items = pack(leaf.key(), a);
-        items.extend(pack(leaf.key(), b));
+        // All with room for more.
+        let each = tids.len().div_ceil(items.len());
+        items = tids
+            .chunks(each)
+            .flat_map(|t| pack(leaf.key(), t))
+            .collect();
     }
     Ok(items)
 }

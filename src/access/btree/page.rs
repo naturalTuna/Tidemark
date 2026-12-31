@@ -19,7 +19,7 @@ use crate::storage::page::{PAGE_HEADER_SIZE, PAGE_SIZE, PageKind};
 use crate::storage::slotted::{ITEM_ALIGN, LINE_POINTER_SIZE, SlotId, SlottedPage};
 
 use super::key::{TID_LEN, decode_tid};
-use super::list::{Item, Leaf, with_tid};
+use super::list::{Item, Leaf, with_tid, with_tids};
 use super::{BTreeError, Result};
 
 /// Size of the B+Tree special area.
@@ -116,7 +116,7 @@ pub mod edit {
     /// The item takes the place of the one in the slot, or, without bytes,
     /// just removes it. (Otherwise it is inserted before it.)
     pub const REPLACE: u16 = 0x4000;
-    /// The bytes are a TID to add to the list in the slot.
+    /// The bytes are TIDs, in order, to add to the list in the slot.
     pub const TID: u16 = 0x2000;
     pub const LEN: u16 = 0x0FFF;
 
@@ -262,16 +262,10 @@ impl<B: AsRef<[u8]>> Node<B> {
             let list = self.leaf(pos - 1)?;
             let (key, tid) = entry.split_at(entry.len().saturating_sub(TID_LEN));
             if list.key() == key {
-                let tid = decode_tid(tid)?;
-                for t in list.tids()? {
-                    let t = t?;
-                    if t >= tid {
-                        return Ok(if t == tid {
-                            Place::Here
-                        } else {
-                            Place::In(pos - 1)
-                        });
-                    }
+                match list.find(decode_tid(tid)?)? {
+                    Some(true) => return Ok(Place::Here),
+                    Some(false) => return Ok(Place::In(pos - 1)),
+                    None => {}
                 }
             }
         }
@@ -363,7 +357,14 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Node<B> {
                 .ok_or(BTreeError::Corrupt("redo data too short"))?;
             let item = (bytes, head & edit::LIST != 0);
             let fits = if head & edit::TID != 0 {
-                let items = with_tid(self.leaf(slot)?, decode_tid(bytes)?)?;
+                let tids = (bytes.chunks(TID_LEN))
+                    .map(|b| Ok(decode_tid(b)?))
+                    .collect::<Result<Vec<_>>>()?;
+                let list = self.leaf(slot)?;
+                let items = match tids[..] {
+                    [tid] => with_tid(list, tid)?,
+                    _ => with_tids(list, &tids)?,
+                };
                 self.replace_at(slot, &items)?
             } else {
                 if head & edit::REPLACE != 0 {

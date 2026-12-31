@@ -303,6 +303,25 @@ fn insert(c: &mut Client, ids: std::ops::Range<i32>) {
     c.query(&format!("INSERT INTO t VALUES {}", values.join(", ")));
 }
 
+/// A value of 40000 letters that do not compress, told by `n`.
+fn large(n: i32) -> String {
+    let mut x = (n as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..40_000)
+        .map(|_| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(11);
+            char::from(b'0' + (x >> 58) as u8)
+        })
+        .map(|c| if c == '\\' { '~' } else { c })
+        .collect()
+}
+
+/// Puts rows in `docs` with values that do not fit in a row.
+fn insert_large(c: &mut Client, ids: std::ops::Range<i32>) {
+    for i in ids {
+        c.query(&format!("INSERT INTO docs VALUES ({i}, '{}')", large(i)));
+    }
+}
+
 /// Waits until the standby of the primary behind `c` has replayed all of
 /// the primary's WAL. The standby reports its replay position when it
 /// answers a message, so an idle primary learns it with the next keepalive
@@ -965,12 +984,15 @@ fn killed_old_primary_rewound(network: bool) {
     let mut ca = na.client();
     ca.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
     insert(&mut ca, 0..100);
+    ca.query("CREATE TABLE docs (id int PRIMARY KEY, doc text)");
+    insert_large(&mut ca, 0..3);
     ca.query("SELECT label FROM tidemark_base_backup('b1')");
     let o = tidemark(&["restore", "-B", p(&bk.join("b1")), "-D", p(&b), "--standby"]);
     assert!(o.status.success(), "{o:?}");
     let mut nb = Server::spawn(&b, bport, &bopts);
     nb.wait_log("consistent recovery state reached");
     insert(&mut ca, 100..200);
+    insert_large(&mut ca, 3..6);
     wait_caught_up(&mut ca);
 
     // Split brain: B is promoted while A goes on.
@@ -979,12 +1001,18 @@ fn killed_old_primary_rewound(network: bool) {
     nb.wait_log("ready to accept connections");
     insert(&mut ca, 1000..1100);
     ca.query("UPDATE t SET v = 'diverged' WHERE id = 5");
+    ca.query(&format!(
+        "UPDATE docs SET doc = '{}' WHERE id < 4",
+        large(77)
+    ));
+    ca.query("VACUUM docs");
     ca.query("CREATE TABLE a_only (x int)");
     ca.query("INSERT INTO a_only VALUES (1)");
     drop(ca);
     na.kill();
     let mut cb = nb.client();
     insert(&mut cb, 200..300);
+    insert_large(&mut cb, 6..9);
     cb.query("CREATE TABLE b_only (x int)");
     cb.query("INSERT INTO b_only VALUES (2)");
     drop(cb);
@@ -1070,6 +1098,10 @@ fn killed_old_primary_rewound(network: bool) {
     assert_eq!(c.one("SELECT count(*) FROM t WHERE id >= 1000"), "0");
     assert_eq!(c.one("SELECT v FROM t WHERE id = 5"), "row 5");
     assert_eq!(c.one("SELECT x FROM b_only"), "2");
+    for i in 0..9 {
+        let doc = c.one(&format!("SELECT doc FROM docs WHERE id = {i}"));
+        assert!(doc == large(i), "document {i}");
+    }
     let mut probe = Client::connect(aport);
     probe.send(F::Query(Query::new("SELECT * FROM a_only".to_owned())));
     let err = probe.until_ready().unwrap_err();
@@ -1721,4 +1753,66 @@ fn a_frozen_reader_is_excluded_and_attaches_again() {
     assert!(!log.contains("FATAL"), "{log}");
     drop(c);
     writer.stop();
+}
+
+/// kill -9 while large values are written, replaced and vacuumed: after
+/// recovery each row has the value of the last update that was
+/// acknowledged, or of the one under way.
+#[test]
+fn large_values_survive_kill_9() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let a = t.path().join("a");
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&a)])
+            .status
+            .success()
+    );
+    let port = free_port();
+    let opts = vec!["max_wal_size=4MB".to_owned()];
+    let mut acked = [0; 4];
+    let mut n = 0;
+    let mut server = Server::spawn(&a, port, &opts);
+    let mut c = server.client();
+    c.query("CREATE TABLE docs (id int PRIMARY KEY, n int, doc text)");
+    for i in 0..acked.len() {
+        c.query(&format!("INSERT INTO docs VALUES ({i}, 0, '{}')", large(0)));
+    }
+    for round in 0..3 {
+        // Acknowledged updates, then one that the kill meets somewhere.
+        for _ in 0..30 {
+            n += 1;
+            let i = n as usize % acked.len();
+            let doc = large(n);
+            c.query(&format!(
+                "UPDATE docs SET n = {n}, doc = '{doc}' WHERE id = {i}"
+            ));
+            acked[i] = n;
+            if n % 10 == 0 {
+                c.query("VACUUM docs");
+            }
+        }
+        n += 1;
+        let i = n as usize % acked.len();
+        let sql = format!(
+            "UPDATE docs SET n = {n}, doc = '{}' WHERE id = {i}",
+            large(n)
+        );
+        c.send(F::Query(Query::new(sql)));
+        std::thread::sleep(Duration::from_millis(3 * round));
+        server.kill();
+        server = Server::spawn(&a, port, &opts);
+        c = server.client();
+        for (k, acked) in acked.iter_mut().enumerate() {
+            let got: i32 = c
+                .one(&format!("SELECT n FROM docs WHERE id = {k}"))
+                .parse()
+                .unwrap();
+            assert!(got == *acked || (k == i && got == n), "row {k}: {got}");
+            *acked = got;
+            let doc = c.one(&format!("SELECT doc FROM docs WHERE id = {k}"));
+            assert!(doc == large(got), "document {k} of update {got}");
+        }
+    }
+    drop(c);
+    server.stop();
 }

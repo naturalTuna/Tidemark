@@ -1,0 +1,43 @@
+system,what,value
+old,insert 200000 rows, two indexes: ms,1809.549
+old,kind, filled: kB,7552
+old,cust, filled: kB,5944
+old,build kind: ms,153.068
+old,build cust: ms,132.517
+old,build id: ms,107.673
+old,kind, built: kB,4408
+old,cust, built: kB,4408
+old,id, built: kB,4408
+old,count of a kind (10%): ms,8.244
+old,rows of 100 customers: ms,7.864
+old,vacuum after 10% deleted: ms,132.076
+old,insert 10% into the gaps: ms,343.965
+old,2000 inserts of one row: ms,680
+new,insert 200000 rows, two indexes: ms,1975.138
+new,kind, filled: kB,576
+new,cust, filled: kB,1040
+new,build kind: ms,125.690
+new,build cust: ms,112.868
+new,build id: ms,136.163
+new,kind, built: kB,272
+new,cust, built: kB,760
+new,id, built: kB,4408
+new,count of a kind (10%): ms,14.281
+new,rows of 100 customers: ms,5.974
+new,vacuum after 10% deleted: ms,128.190
+new,insert 10% into the gaps: ms,366.193
+new,2000 inserts of one row: ms,1047
+pg,insert 200000 rows, two indexes: ms,1253.342
+pg,kind, filled: kB,1296
+pg,cust, filled: kB,2344
+pg,build kind: ms,159.714
+pg,build cust: ms,96.069
+pg,build id: ms,85.203
+pg,kind, built: kB,1368
+pg,cust, built: kB,1568
+pg,id, built: kB,4408
+pg,count of a kind (10%): ms,9.084
+pg,rows of 100 customers: ms,4.578
+pg,vacuum after 10% deleted: ms,62.441
+pg,insert 10% into the gaps: ms,197.037
+pg,2000 inserts of one row: ms,953

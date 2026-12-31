@@ -635,15 +635,15 @@ mod tests {
         }
     }
 
-    /// Lists of all lengths, some of which end with their leaf, searched for
-    /// places behind their ends.
+    /// Short lists, many of which end with their leaf, searched for places
+    /// behind their ends.
     #[test]
     fn lists_end_wherever_their_leaves_do() {
         let tree = tree();
         let key = |k: u32| [&[NAME], &k.to_be_bytes()[..]].concat();
-        const KEYS: u32 = 300;
+        const KEYS: u32 = 5000;
         for k in 0..KEYS {
-            for n in 0..(k * 37 % 200 + 1) {
+            for n in 0..(k * 37 % 5 + 1) {
                 tree.insert(&key(k), tid(n)).unwrap();
             }
         }

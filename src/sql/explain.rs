@@ -157,7 +157,7 @@ fn space(s: &NodeStats) -> Option<String> {
 fn qualify(plan: &Plan) -> bool {
     fn scans(p: &Plan) -> usize {
         match p {
-            Plan::Scan { .. } | Plan::IndexScan { .. } => 1,
+            Plan::Scan { .. } | Plan::IndexScan { .. } | Plan::GinScan { .. } => 1,
             Plan::Values { .. } | Plan::Function { .. } => 0,
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
@@ -255,7 +255,9 @@ fn subplans(e: &Expr) -> Vec<&SubPlan> {
 /// The expressions of `plan` itself (not of its inputs).
 fn own_exprs(plan: &Plan) -> Vec<&Expr> {
     match plan {
-        Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => filter.iter().collect(),
+        Plan::Scan { filter, .. }
+        | Plan::IndexScan { filter, .. }
+        | Plan::GinScan { filter, .. } => filter.iter().collect(),
         Plan::Values { rows, .. } => rows.iter().flatten().collect(),
         Plan::Function { args, .. } => args.iter().collect(),
         Plan::ProjectSet { calls, .. } => calls.iter().flat_map(|c| &c.args).collect(),
@@ -389,6 +391,22 @@ fn node_with<'p>(
                 ScanOrder::Any | ScanOrder::Forward => "",
             };
             format!("Index Scan{back} using {} on {}", index.name, table.name)
+        }
+        Plan::GinScan {
+            table,
+            index,
+            filter,
+            ..
+        } => {
+            let l = labels(plan, q);
+            if let Some(f) = filter {
+                let (cond, rest) = planner::gin_quals(table, index, f);
+                details.push(format!("Index Cond: {}", conj(&cond, &l)));
+                if !rest.is_empty() {
+                    details.push(format!("Filter: {}", conj(&rest, &l)));
+                }
+            }
+            format!("Index Scan using {} on {}", index.name, table.name)
         }
         Plan::Values { rows, width } => {
             if rows.len() == 1 && *width == 0 {
@@ -556,17 +574,19 @@ fn node_with<'p>(
 /// Names for the output columns of `plan`.
 fn labels(plan: &Plan, q: bool) -> Vec<String> {
     match plan {
-        Plan::Scan { table, .. } | Plan::IndexScan { table, .. } => table
-            .columns
-            .iter()
-            .map(|c| {
-                if q {
-                    format!("{}.{}", table.name, c.name)
-                } else {
-                    c.name.clone()
-                }
-            })
-            .collect(),
+        Plan::Scan { table, .. } | Plan::IndexScan { table, .. } | Plan::GinScan { table, .. } => {
+            table
+                .columns
+                .iter()
+                .map(|c| {
+                    if q {
+                        format!("{}.{}", table.name, c.name)
+                    } else {
+                        c.name.clone()
+                    }
+                })
+                .collect()
+        }
         Plan::Values { width, .. } => (1..=*width).map(|i| format!("column{i}")).collect(),
         Plan::Function { func, .. } => match func.width() {
             2 => vec!["key".to_owned(), "value".to_owned()],

@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use super::binder::Env;
 use super::error::Result;
 use super::settings::{self, Current};
+use crate::access::gin::GinOps;
 use crate::access::sequence;
 use crate::catalog::{
     Catalog, CatalogError, ConstraintInfo, FkAction, Identity, IndexInfo, PUBLIC_OID, RelationInfo,
@@ -729,7 +730,12 @@ pub(super) fn index_columns(t: &RelationInfo, i: &IndexInfo) -> String {
                 _ => "",
             };
             let desc = if o.desc { " DESC" } else { "" };
-            format!("{}{desc}{nulls}", column_list(t, &[c]))
+            // As in PostgreSQL, the class only if it is not the default.
+            let class = match i.gin {
+                Some(GinOps::JsonbPath) => " jsonb_path_ops",
+                _ => "",
+            };
+            format!("{}{class}{desc}{nulls}", column_list(t, &[c]))
         })
         .collect();
     columns.join(", ")
@@ -747,6 +753,7 @@ fn tm_indexes(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
         ("is_primary", Bool),
         ("size_bytes", Int8),
         ("predicate", Text),
+        ("method", Text),
     ];
     let mut rows = Vec::new();
     for t in cat.tables(txn)? {
@@ -760,6 +767,7 @@ fn tm_indexes(cat: &Catalog, txn: &mut Transaction) -> Result<ViewRows> {
                 Value::Bool(i.primary),
                 size_bytes(cat, i.rel),
                 i.predicate.as_ref().map_or(Value::Null, |p| text(&p.text)),
+                text(i.method()),
             ]);
         }
     }

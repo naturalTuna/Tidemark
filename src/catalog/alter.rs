@@ -193,7 +193,7 @@ impl Catalog {
         let heap = HeapFile::open(new.rel, self.pool.clone()).map_err(CatalogError::from)?;
         let indexes = self.table_indexes(txn, &new)?;
         let toast = self.open_toast(&new);
-        let pinned = |i| indexes.iter().any(|(x, _)| x.reads(i));
+        let pinned = |i| indexes.iter().any(|(x, _)| x.pins(i));
         self.for_each_live::<E>(txn, old, &mut |txn, row| {
             let row = f(row)?;
             let mut write = || -> Result<()> {

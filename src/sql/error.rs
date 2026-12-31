@@ -360,7 +360,7 @@ impl From<CatalogError> for SqlError {
             CatalogError::UniqueViolation(_) | CatalogError::DuplicateRows(_) => {
                 Self::new(code::UNIQUE_VIOLATION, msg)
             }
-            CatalogError::NoOperatorClass(_) => Self::new(code::UNDEFINED_OBJECT, msg),
+            CatalogError::NoOperatorClass { .. } => Self::new(code::UNDEFINED_OBJECT, msg),
             CatalogError::UndefinedColumn(_) => Self::new(code::UNDEFINED_COLUMN, msg),
             CatalogError::DuplicateConstraint { .. } => Self::new(code::DUPLICATE_OBJECT, msg),
             CatalogError::MultiplePrimaryKeys(_) => Self::new(code::INVALID_TABLE_DEFINITION, msg),

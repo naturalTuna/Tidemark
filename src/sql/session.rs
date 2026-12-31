@@ -45,6 +45,7 @@ use super::sysviews;
 use super::view;
 use super::writer::{TableWriter, Writer};
 use crate::access::btree::BTree;
+use crate::access::gin::GinOps;
 use crate::access::heap::{HeapError, HeapFile, TmResult};
 use crate::access::tuple::{TupleHeader, deform_tuple};
 use crate::access::visibility::{Me, satisfies_mvcc};
@@ -2650,6 +2651,7 @@ impl Session {
                 name,
                 table,
                 columns,
+                gin,
                 predicate,
                 unique,
                 if_not_exists,
@@ -2707,7 +2709,11 @@ impl Session {
                     })?;
                 }
                 let predicate = predicate.as_ref().map(ToString::to_string);
-                cat.create_index_with(txn, &name, table, &cols, order, *unique, predicate)?;
+                let gin = match gin {
+                    Some(class) => gin_class(cat, txn, table, &cols, class.as_deref())?,
+                    None => None,
+                };
+                cat.create_index_with(txn, &name, table, &cols, order, gin, *unique, predicate)?;
                 Ok(QueryResult::tag("CREATE INDEX"))
             }
             Utility::DropIndex { names, if_exists } => {
@@ -3645,7 +3651,9 @@ impl Session {
         mut ins: Option<&mut exec::Instrument>,
     ) -> Result<Outcome> {
         let filter = match plan {
-            Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => filter.clone(),
+            Plan::Scan { filter, .. }
+            | Plan::IndexScan { filter, .. }
+            | Plan::GinScan { filter, .. } => filter.clone(),
             _ => return Err(SqlError::internal("DML plan is not a scan")),
         };
         let env = self.env(txn);
@@ -3970,4 +3978,46 @@ fn check_user_relation(oid: u32, name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The operator class of an inverted index on column `cols` of `table`: the
+/// one named, or the default of the column's type. `None` if there is no
+/// such column, which the creation of the index reports.
+fn gin_class(
+    cat: &Catalog,
+    txn: &mut Transaction,
+    table: &str,
+    cols: &[&str],
+    name: Option<&str>,
+) -> Result<Option<GinOps>> {
+    let undefined = |msg| SqlError::new(code::UNDEFINED_OBJECT, msg);
+    let Some(t) = cat.lookup_relation(txn, table)? else {
+        return Ok(None);
+    };
+    let column = t.columns.iter().find(|c| cols.contains(&c.name.as_str()));
+    let Some(ty) = column.map(|c| c.ty) else {
+        return Ok(None);
+    };
+    let ops = match name {
+        None => GinOps::default_for(ty).ok_or_else(|| {
+            undefined(format!(
+                "data type {ty} has no default operator class for access method \"gin\""
+            ))
+        })?,
+        Some(n) => {
+            let ops = GinOps::from_name(n).ok_or_else(|| {
+                undefined(format!(
+                    "operator class \"{n}\" does not exist for access method \"gin\""
+                ))
+            })?;
+            if !ops.takes(ty) {
+                return Err(SqlError::new(
+                    code::DATATYPE_MISMATCH,
+                    format!("operator class \"{n}\" does not accept data type {ty}"),
+                ));
+            }
+            ops
+        }
+    };
+    Ok(Some(ops))
 }

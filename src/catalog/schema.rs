@@ -5,6 +5,7 @@
 //! the form of PostgreSQL's int2vector output ("1 3").
 
 use crate::access::btree::key::KeyOrder;
+use crate::access::gin::GinOps;
 use crate::access::tuple::TupleDesc;
 use crate::storage::backend::RelFileId;
 use crate::types::{DataType, Value};
@@ -142,7 +143,8 @@ pub fn privilege_desc() -> TupleDesc {
 }
 
 /// sys_index: indexrelid, indrelid, indkey, indisunique, indisprimary,
-/// indoption (per column: 1 for DESC, plus 2 for NULLS FIRST), indpred
+/// indoption (per column: 1 for DESC, plus 2 for NULLS FIRST; "gin" and the
+/// operator class for an inverted index), indpred
 /// (the condition of a partial index as SQL text).
 pub fn index_desc() -> TupleDesc {
     TupleDesc {
@@ -397,7 +399,24 @@ pub fn format_indoption(order: &[KeyOrder]) -> String {
     bits.join(" ")
 }
 
-/// Parses `indoption`.
+/// What `indoption` starts with for an inverted index; the name of its
+/// operator class follows.
+const GIN: &str = "gin ";
+
+/// Formats what sort of inverted index it is as stored in `indoption`.
+pub fn format_gin(ops: GinOps) -> String {
+    format!("{GIN}{}", ops.name())
+}
+
+/// The operator class in the `indoption` of an inverted index; `None` for
+/// a B+Tree.
+pub fn parse_gin(s: &str) -> Result<Option<GinOps>> {
+    s.strip_prefix(GIN)
+        .map(|n| GinOps::from_name(n).ok_or(CatalogError::Corrupt("bad indoption")))
+        .transpose()
+}
+
+/// Parses `indoption` of a B+Tree.
 pub fn parse_indoption(s: &str) -> Result<Vec<KeyOrder>> {
     s.split_whitespace()
         .map(|o| match o.parse::<u8>() {

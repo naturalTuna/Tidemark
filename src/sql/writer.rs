@@ -34,6 +34,14 @@ pub struct TableWriter {
     pinned: Vec<bool>,
     /// The columns that indexes, constraints and foreign keys look at.
     checked: Vec<bool>,
+    /// The columns whose values are needed only to make entries of inverted
+    /// indexes: large ones are not read for an update that needs none.
+    indexed: Vec<bool>,
+}
+
+/// Whether the index reads its column only when it gets a new entry.
+fn lazy(x: &IndexInfo) -> bool {
+    x.gin.is_some() && x.predicate.is_none()
 }
 
 impl TableWriter {
@@ -46,11 +54,7 @@ impl TableWriter {
         let indexes = cat.table_indexes(txn, table)?;
         let width = table.columns.len();
         let mut pinned: Vec<bool> = (0..width)
-            .map(|i| {
-                indexes
-                    .iter()
-                    .any(|(x, _)| x.columns.contains(&(i as u16 + 1)))
-            })
+            .map(|i| indexes.iter().any(|(x, _)| x.pins(i)))
             .collect();
         let keys = (rules.fk_out.iter().flat_map(|fk| &fk.cols))
             .chain(rules.fk_in.iter().flat_map(|fk| &fk.cols));
@@ -59,8 +63,11 @@ impl TableWriter {
         }
         let mut checked = columns_of(width, rules.checks.iter().map(|(_, e)| e));
         for (i, c) in checked.iter_mut().enumerate() {
-            *c |= pinned[i] || indexes.iter().any(|(x, _)| x.reads(i));
+            *c |= pinned[i] || indexes.iter().any(|(x, _)| !lazy(x) && x.reads(i));
         }
+        let indexed = (0..width)
+            .map(|i| indexes.iter().any(|(x, _)| lazy(x) && x.reads(i)))
+            .collect();
         Ok(Self {
             heap: HeapFile::open(table.rel, cat.pool().clone())?,
             toast: cat.open_toast(table),
@@ -69,7 +76,25 @@ impl TableWriter {
             rules,
             pinned,
             checked,
+            indexed,
         })
+    }
+
+    /// Whether an update from `old` to `new`, both as stored, leaves the
+    /// entries of the inverted index `idx` as they are. A large value not
+    /// read counts as changed unless it is the same stored one.
+    fn same_keys(&self, idx: &IndexInfo, old: &[Value], new: &[Value]) -> Result<bool> {
+        for &c in &idx.columns {
+            let i = usize::from(c) - 1;
+            match (old.get(i), new.get(i)) {
+                (Some(a), Some(b)) if a == b => {}
+                (Some(Value::Stored(_)), _) | (_, Some(Value::Stored(_))) => return Ok(false),
+                _ => {
+                    return Ok(idx.gin_keys(&self.table, old)? == idx.gin_keys(&self.table, new)?);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// `row` with the large values read in the columns `wanted`.
@@ -253,8 +278,13 @@ impl<'a> Writer<'a> {
             let covered = idx.covers(old)?;
             if covered != idx.covers(new)?
                 || covered
-                    && Catalog::index_key(&tw.table, idx, old)?
-                        != Catalog::index_key(&tw.table, idx, new)?
+                    && match idx.gin {
+                        Some(_) => !tw.same_keys(idx, old, new)?,
+                        None => {
+                            Catalog::index_key(&tw.table, idx, old)?
+                                != Catalog::index_key(&tw.table, idx, new)?
+                        }
+                    }
             {
                 hot = false;
                 break;
@@ -273,7 +303,7 @@ impl<'a> Writer<'a> {
         if hot && new_tid.blk == tid.blk {
             txn.count_hot_update(tw.table.oid);
         } else {
-            self.add_index_entries(txn, tw, new, new_tid)?;
+            self.add_index_entries(txn, tw, &tw.seen(new, &tw.indexed)?, new_tid)?;
         }
         for fk in &tw.rules.fk_in {
             if ri::key_changed(&fk.cols, old, new) {

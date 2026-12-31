@@ -28,6 +28,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::access::btree::key::{KeyError, KeyOrder, encode_key, encode_part};
 use crate::access::btree::{BTree, BTreeError, InsertOutcome, RootHint, UniqueCheck};
+use crate::access::gin::GinOps;
 use crate::access::heap::TmResult;
 use crate::access::heap::{HeapError, HeapFile};
 use crate::access::tuple::{Tid, TupleDesc, TupleError, deform_tuple, form_tuple};
@@ -52,8 +53,8 @@ pub enum CatalogError {
     #[error(transparent)]
     BTree(#[from] BTreeError),
 
-    #[error("data type {0} has no default operator class for access method \"btree\"")]
-    NoOperatorClass(DataType),
+    #[error("data type {ty} has no default operator class for access method \"{method}\"")]
+    NoOperatorClass { ty: DataType, method: &'static str },
 
     /// From binding or evaluating a partial index's condition.
     #[error("{0}")]
@@ -343,6 +344,10 @@ pub struct IndexInfo {
     pub columns: Vec<u16>,
     /// The order of each of them.
     pub order: Vec<KeyOrder>,
+    /// Of an inverted index: how it makes keys of its one column. Such an
+    /// index has any number of entries for a row, and serves only
+    /// [`crate::access::gin::Search`].
+    pub gin: Option<GinOps>,
     /// Of a partial index: which rows it has.
     pub predicate: Option<Arc<IndexPredicate>>,
     pub unique: bool,
@@ -359,6 +364,65 @@ impl IndexInfo {
     }
 }
 
+impl IndexInfo {
+    /// The name of its access method.
+    pub fn method(&self) -> &'static str {
+        if self.gin.is_some() { "gin" } else { "btree" }
+    }
+
+    /// The keys of a row of `table` in this inverted index.
+    pub fn gin_keys(&self, table: &RelationInfo, row: &[Value]) -> Result<Vec<Vec<u8>>> {
+        let (Some(ops), &[c]) = (self.gin, self.columns.as_slice()) else {
+            return Err(CatalogError::Corrupt("not an inverted index"));
+        };
+        let i = usize::from(c).wrapping_sub(1);
+        match (table.columns.get(i), row.get(i)) {
+            (Some(c), Some(v)) => Ok(ops.keys(c.ty, v)?),
+            _ => Err(CatalogError::Corrupt("indkey out of range")),
+        }
+    }
+
+    /// Whether the values of column `i` (0-based) have to stay in the row
+    /// for this index: its keys are compared while pages are latched. Those
+    /// of an inverted index are not.
+    pub fn pins(&self, i: usize) -> bool {
+        self.gin.is_none() && self.columns.iter().any(|&c| usize::from(c) == i + 1)
+    }
+}
+
+/// Entries of an inverted index being built, put in the tree in the order of
+/// their keys: a row's keys are all over it.
+#[derive(Default)]
+struct GinBuild {
+    entries: Vec<(Vec<u8>, Tid)>,
+    bytes: usize,
+}
+
+impl GinBuild {
+    const MOST: usize = 64 << 20;
+
+    fn add(&mut self, keys: Vec<Vec<u8>>, tid: Tid) {
+        for k in keys {
+            self.bytes += k.capacity() + size_of::<(Vec<u8>, Tid)>();
+            self.entries.push((k, tid));
+        }
+    }
+
+    fn flush(&mut self, txn: &Transaction, tree: &BTree) -> Result<()> {
+        self.entries.sort_unstable();
+        // Versions of one HOT chain have the same TID.
+        self.entries.dedup();
+        for (i, (k, tid)) in self.entries.drain(..).enumerate() {
+            if i % 1024 == 0 {
+                txn.check_interrupt()?;
+            }
+            tree.insert(&k, tid)?;
+        }
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
 /// What an index to be created is like.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IndexDef {
@@ -366,6 +430,8 @@ pub struct IndexDef {
     pub columns: Vec<u16>,
     /// The order of each of them.
     pub order: Vec<KeyOrder>,
+    /// For an inverted index.
+    pub gin: Option<GinOps>,
     pub unique: bool,
     /// The condition of a partial index as SQL text.
     pub predicate: Option<String>,
@@ -377,6 +443,7 @@ impl IndexDef {
         Self {
             order: vec![KeyOrder::default(); columns.len()],
             columns,
+            gin: None,
             unique,
             predicate: None,
         }
@@ -634,7 +701,10 @@ fn index_row(indexrelid: u32, indrelid: u32, def: &IndexDef, primary: bool) -> V
         Value::Text(format_indkey(&def.columns)),
         Value::Bool(def.unique),
         Value::Bool(primary),
-        Value::Text(format_indoption(&def.order)),
+        Value::Text(match def.gin {
+            Some(ops) => format_gin(ops),
+            None => format_indoption(&def.order),
+        }),
         def.predicate.clone().map_or(Value::Null, Value::Text),
     ]
 }
@@ -1384,11 +1454,11 @@ impl Catalog {
         unique: bool,
     ) -> Result<IndexInfo> {
         let order = vec![KeyOrder::default(); columns.len()];
-        self.create_index_with(txn, name, table, columns, order, unique, None)
+        self.create_index_with(txn, name, table, columns, order, None, unique, None)
     }
 
-    /// [`Catalog::create_index`] with the order of each column and the
-    /// condition of a partial index.
+    /// [`Catalog::create_index`] with the order of each column, the operator
+    /// class of an inverted index and the condition of a partial index.
     #[allow(clippy::too_many_arguments)]
     pub fn create_index_with(
         &self,
@@ -1397,6 +1467,7 @@ impl Catalog {
         table: &str,
         columns: &[&str],
         order: Vec<KeyOrder>,
+        gin: Option<GinOps>,
         unique: bool,
         predicate: Option<String>,
     ) -> Result<IndexInfo> {
@@ -1423,6 +1494,7 @@ impl Catalog {
         let def = IndexDef {
             columns,
             order,
+            gin,
             unique,
             predicate,
         };
@@ -1444,8 +1516,15 @@ impl Catalog {
                 DataType::Array(e) => e.ty(),
                 t => t,
             };
-            if inner == DataType::Json {
-                return Err(CatalogError::NoOperatorClass(ty));
+            let (method, fits) = match def.gin {
+                Some(ops) => (
+                    "gin",
+                    ops.takes(ty) && def.columns.len() == 1 && !def.unique,
+                ),
+                None => ("btree", inner != DataType::Json),
+            };
+            if !fits {
+                return Err(CatalogError::NoOperatorClass { ty, method });
             }
         }
         txn.write_xid()?;
@@ -1468,6 +1547,7 @@ impl Catalog {
             table: t.oid,
             columns: def.columns,
             order: def.order,
+            gin: def.gin,
             predicate: def.predicate.map(|p| Arc::new(IndexPredicate::new(p))),
             unique: def.unique,
             primary,
@@ -1487,6 +1567,7 @@ impl Catalog {
         let desc = t.desc();
         let end = heap.nblocks()?;
         let mut ahead = crate::buffer::ReadAhead::default();
+        let mut inverted = GinBuild::default();
         for blk in 0..end {
             // Between pages: a cancel aborts the transaction, which
             // deletes the new index file.
@@ -1503,6 +1584,12 @@ impl Catalog {
                     continue;
                 }
                 let row = self.row_for_index(t, &desc, &info, &tuple)?;
+                if info.gin.is_some() {
+                    if info.covers(&row)? {
+                        inverted.add(info.gin_keys(t, &row)?, root);
+                    }
+                    continue;
+                }
                 if done.insert((root, Self::index_key(t, &info, &row)?)) {
                     self.insert_entry(txn, t, &info, &tree, &heap, &row, root)
                         .map_err(|e| match e {
@@ -1511,7 +1598,11 @@ impl Catalog {
                         })?;
                 }
             }
+            if inverted.bytes >= GinBuild::MOST {
+                inverted.flush(txn, &tree)?;
+            }
         }
+        inverted.flush(txn, &tree)?;
         txn.next_command();
         Ok(info)
     }
@@ -1645,6 +1736,12 @@ impl Catalog {
         tid: Tid,
     ) -> Result<()> {
         if !idx.covers(row)? {
+            return Ok(());
+        }
+        if idx.gin.is_some() {
+            for key in idx.gin_keys(table, row)? {
+                tree.insert(&key, tid)?;
+            }
             return Ok(());
         }
         let key = Self::index_key(table, idx, row)?;
@@ -2299,13 +2396,20 @@ impl Catalog {
             let rel = self
                 .load_oid(v, oid)?
                 .ok_or(CatalogError::Corrupt("index without sys_class row"))?;
+            let columns = parse_indkey(&text(&r, 2)?)?;
+            let options = text(&r, 5)?;
+            let gin = parse_gin(&options)?;
             out.push(IndexInfo {
                 oid,
                 name: rel.name,
                 rel: rel.rel,
                 table: int(&r, 1)? as u32,
-                columns: parse_indkey(&text(&r, 2)?)?,
-                order: parse_indoption(&text(&r, 5)?)?,
+                order: match gin {
+                    Some(_) => vec![KeyOrder::default(); columns.len()],
+                    None => parse_indoption(&options)?,
+                },
+                columns,
+                gin,
                 predicate: opt_text(&r, 6)?.map(|p| Arc::new(IndexPredicate::new(p))),
                 unique: boolean(&r, 3)?,
                 primary: boolean(&r, 4)?,

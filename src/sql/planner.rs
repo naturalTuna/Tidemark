@@ -23,6 +23,7 @@ use super::error::Result;
 use super::expr::{BinOp, Expr, Func, SubPlan};
 use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey};
 use crate::access::btree::key::{KeyOrder, encode_ordered_key};
+use crate::access::gin::{GinOps, Query};
 use crate::catalog::{CatalogError, IndexInfo, RelationInfo, RowTest};
 use crate::types::{DataType, Value, zone};
 
@@ -62,7 +63,9 @@ impl RowTest for Predicate {
     }
 }
 
-/// Whether all rows satisfying the conjuncts `filter` are in the index.
+/// Whether all rows satisfying the conjuncts `filter` are in the index. An
+/// inverted index leaves out rows without keys, which its conditions rule
+/// out ([`gin_query`]).
 pub fn usable(index: &IndexInfo, filter: &[&Expr]) -> bool {
     match &index.predicate {
         None => true,
@@ -431,6 +434,7 @@ fn push(plan: Plan, preds: Vec<Expr>) -> Plan {
         leaf @ (Plan::Values { .. }
         | Plan::Function { .. }
         | Plan::IndexScan { .. }
+        | Plan::GinScan { .. }
         | Plan::HashJoin { .. }
         | Plan::WorkTable { .. }) => filtered(leaf, preds),
     }
@@ -448,10 +452,22 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
                 Some(_) => indexes(&table)?,
                 None => Vec::new(),
             };
-            match filter
-                .as_ref()
-                .and_then(|f| choose_index(&table, &candidates, f, None))
-            {
+            let (chosen, gin) = match &filter {
+                Some(f) => (
+                    choose_index(&table, &candidates, f, None),
+                    choose_gin(&table, &candidates, f),
+                ),
+                None => (None, None),
+            };
+            if let (None, Some((pos, query))) = (&chosen, gin) {
+                return Ok(Plan::GinScan {
+                    table,
+                    index: Arc::new(candidates.swap_remove(pos)),
+                    query,
+                    filter,
+                });
+            }
+            match chosen {
                 Some((pos, ranges, _)) => Plan::IndexScan {
                     table,
                     index: Arc::new(candidates.swap_remove(pos)),
@@ -626,6 +642,7 @@ fn physical(plan: Plan, indexes: &mut IndexLookup<'_>) -> Result<Plan> {
             distinct,
         },
         leaf @ (Plan::IndexScan { .. }
+        | Plan::GinScan { .. }
         | Plan::Values { .. }
         | Plan::Function { .. }
         | Plan::WorkTable { .. }) => leaf,
@@ -845,7 +862,7 @@ fn ordered_index(
     indexes
         .iter()
         .enumerate()
-        .filter(|(_, idx)| usable(idx, &conds.preds))
+        .filter(|(_, idx)| idx.gin.is_none() && usable(idx, &conds.preds))
         .filter(|(_, idx)| filter.is_none_or(|f| index_quals(table, idx, f).1.is_empty()))
         .filter_map(|(pos, idx)| {
             let order = conds.index_order(idx, want)?;
@@ -1157,6 +1174,149 @@ pub fn index_quals(
     (used, rest)
 }
 
+/// The rows the condition `e` leaves, by the keys that the inverted index
+/// `ops` on column `col` of type `ty` has for them. `None`: the index does
+/// not serve the condition; `Some(None)`: it does, but the values are known
+/// only when the plan runs.
+///
+/// `e` has to be true of a row for it to be wanted, so a condition that is
+/// NULL leaves none. Beyond what PostgreSQL's operator classes serve, `value
+/// = ANY (column)` is looked up as well.
+fn gin_query(e: &Expr, col: usize, ops: GinOps, ty: DataType) -> Option<Option<Query>> {
+    let part = |e: &Expr| gin_query(e, col, ops, ty);
+    let (func, args) = match e {
+        Expr::And(l, r) => {
+            return match (part(l), part(r)) {
+                (Some(a), Some(b)) => Some(a.zip(b).and_then(|(a, b)| Query::and(vec![a, b]))),
+                (a, b) => a.or(b),
+            };
+        }
+        Expr::Or(l, r) => {
+            let (a, b) = (part(l)?, part(r)?);
+            return Some(a.zip(b).map(|(a, b)| Query::Any(vec![a, b])));
+        }
+        Expr::Func { func, args } => (func, args),
+        _ => return None,
+    };
+    let [a, b] = args.as_slice() else {
+        return None;
+    };
+    // The keys of text and varchar elements are the same.
+    let string = |t: DataType| match t {
+        DataType::Array(e) => matches!(e.ty(), DataType::Text | DataType::Varchar(_)),
+        _ => false,
+    };
+    let column = |e: &Expr| match e {
+        Expr::Column(c) => *c == col,
+        Expr::Cast { arg, to, .. } => {
+            matches!(**arg, Expr::Column(c) if c == col) && string(ty) && string(*to)
+        }
+        _ => false,
+    };
+    let json = ops != GinOps::Array;
+    let value = match func {
+        Func::JsonContains if json && column(a) => b,
+        Func::JsonExists | Func::JsonExistsAny | Func::JsonExistsAll
+            if ops == GinOps::Jsonb && column(a) =>
+        {
+            b
+        }
+        Func::ArrayContains if !json && column(a) => b,
+        Func::ArrayOverlap if !json && column(a) => b,
+        Func::ArrayOverlap | Func::Any(BinOp::Eq) if !json && column(b) => a,
+        _ => return None,
+    };
+    let value = match value {
+        Expr::Const(v) => v,
+        e if run_time_value(e) => return Some(None),
+        _ => return None,
+    };
+    if value.is_null() {
+        return Some(Some(Query::NOTHING));
+    }
+    let names = || match value {
+        Value::Array(a) => (a.items.iter())
+            .filter_map(|v| match v {
+                Value::Text(s) => ops.has_name(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let query = match func {
+        Func::JsonContains | Func::ArrayContains => ops.contains(ty, value).ok()?,
+        Func::ArrayOverlap => ops.overlaps(ty, value).ok()?,
+        Func::Any(_) => ops.has_element(ty, value).ok()?,
+        Func::JsonExistsAny => Some(Query::Any(names())),
+        Func::JsonExistsAll => Query::and(names()),
+        _ => match value {
+            Value::Text(s) => ops.has_name(s),
+            _ => None,
+        },
+    };
+    // Without keys to look for, the index is of no use.
+    query.map(Some)
+}
+
+/// What the inverted index `index` can look for of the conjuncts of
+/// `filter` (see [`gin_query`]), and which of them that is.
+fn gin_search(
+    table: &RelationInfo,
+    index: &IndexInfo,
+    filter: &Expr,
+) -> Option<(Option<Query>, Vec<bool>)> {
+    let (Some(ops), &[c]) = (index.gin, index.columns.as_slice()) else {
+        return None;
+    };
+    let col = usize::from(c).checked_sub(1)?;
+    let ty = table.columns.get(col)?.ty;
+    let mut preds = Vec::new();
+    conjunct_refs(filter, &mut preds);
+    let found: Vec<Option<Option<Query>>> =
+        (preds.iter().map(|p| gin_query(p, col, ops, ty))).collect();
+    let served: Vec<bool> = found.iter().map(Option::is_some).collect();
+    if !served.contains(&true) {
+        return None;
+    }
+    let parts: Option<Vec<Query>> = found.into_iter().flatten().collect();
+    Some((parts.and_then(Query::and), served))
+}
+
+/// Picks the inverted index that serves the most conjuncts (then a partial
+/// one, then one whose keys tell more), and what to look for in it.
+fn choose_gin(
+    table: &RelationInfo,
+    indexes: &[IndexInfo],
+    filter: &Expr,
+) -> Option<(usize, Option<Query>)> {
+    if indexes.iter().all(|i| i.gin.is_none()) {
+        return None;
+    }
+    let mut preds = Vec::new();
+    conjunct_refs(filter, &mut preds);
+    (indexes.iter().enumerate())
+        .filter(|(_, i)| usable(i, &preds))
+        .filter_map(|(pos, i)| {
+            let (query, served) = gin_search(table, i, filter)?;
+            let served = served.iter().filter(|s| **s).count();
+            let paths = i.gin == Some(GinOps::JsonbPath);
+            Some(((served, i.predicate.is_some(), paths), pos, query))
+        })
+        .max_by_key(|(score, pos, _)| (*score, std::cmp::Reverse(*pos)))
+        .map(|(_, pos, query)| (pos, query))
+}
+
+/// [`index_quals`] for an inverted index.
+pub fn gin_quals(table: &RelationInfo, index: &IndexInfo, filter: &Expr) -> (Vec<Expr>, Vec<Expr>) {
+    let mut preds = Vec::new();
+    conjuncts(filter.clone(), &mut preds);
+    let served = gin_search(table, index, filter).map_or_else(Vec::new, |(_, s)| s);
+    let mut served = served.into_iter();
+    preds
+        .into_iter()
+        .partition(|_| served.next().unwrap_or(false))
+}
+
 /// The column of `column IS NOT NULL`.
 fn not_null_column(e: &Expr) -> Option<usize> {
     match e {
@@ -1426,17 +1586,20 @@ fn choose_index(
     want: Option<&[OrderColumn]>,
 ) -> Option<IndexChoice> {
     let conds = Conditions::new(table, Some(filter));
+    // The conditions an inverted index serves are taken to leave fewer rows
+    // than a range, but more than an equality.
+    let gin = choose_gin(table, indexes, filter).is_some();
     let mut best = None;
     let mut best_score = None;
     for (pos, idx) in indexes.iter().enumerate() {
-        if !usable(idx, &conds.preds) {
+        if idx.gin.is_some() || !usable(idx, &conds.preds) {
             continue;
         }
         let partial = idx.predicate.is_some();
         let Some(b) = conds.bounds(table, idx) else {
             continue;
         };
-        if b.eqs == 0 && !b.ranged && !partial {
+        if b.eqs == 0 && (gin || !b.ranged && !partial) {
             continue;
         }
         let order = want.and_then(|w| conds.index_order(idx, w));
@@ -1453,7 +1616,28 @@ fn choose_index(
 /// subqueries) from their filters: in a correlated subquery's plan, once
 /// the outer parameters are replaced by this run's values. A scan whose
 /// filter gives no bound (a NULL value) keeps scanning the whole index.
+///
+/// A condition on an inverted index may turn out to say nothing
+/// (`@> '{}'`): then the table is scanned instead.
 pub fn bind_index_bounds(plan: &mut Plan) {
+    if let Plan::GinScan {
+        table,
+        index,
+        query,
+        filter,
+    } = plan
+    {
+        let found = filter.as_ref().and_then(|f| gin_search(table, index, f));
+        match found {
+            Some((q, _)) => *query = q,
+            None => {
+                *plan = Plan::Scan {
+                    table: table.clone(),
+                    filter: filter.take(),
+                };
+            }
+        }
+    }
     if let Plan::IndexScan {
         table,
         index,

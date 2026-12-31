@@ -112,7 +112,7 @@ pub fn foreign_keys(
         let index = index_of(cat, txn, table, index_oid)?;
         let child_cols: Vec<usize> = c.columns.iter().map(|&a| usize::from(a) - 1).collect();
         let child_index = cat.indexes_of(txn, child.oid)?.into_iter().find_map(|i| {
-            if i.predicate.is_some() {
+            if i.predicate.is_some() || i.gin.is_some() {
                 return None;
             }
             let lead: Vec<usize> = i

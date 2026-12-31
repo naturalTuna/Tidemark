@@ -807,6 +807,13 @@ fn set_type(
     for x in cat.indexes_of(txn, t.oid)? {
         // Its condition may come to mean something else.
         alike &= !condition_uses(cat, txn, t, &x, i)?;
+        if let Some(ops) = x.gin
+            && x.columns.contains(&(i as u16 + 1))
+            && !ops.takes(ty)
+        {
+            let method = "gin";
+            return Err(CatalogError::NoOperatorClass { ty, method }.into());
+        }
     }
     // The foreign keys the column is part of, by the table they are on.
     let mut keys = Vec::new();

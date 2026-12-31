@@ -11,6 +11,7 @@ use super::error::Result;
 use super::expr::{Expr, SubPlan};
 use super::json::Expand;
 use super::spill::SharedRows;
+use crate::access::gin;
 use crate::access::tuple::Tid;
 use crate::catalog::{IndexInfo, RelationInfo};
 use crate::storage::page::BlockNumber;
@@ -368,6 +369,15 @@ pub enum Plan {
         order: ScanOrder,
         filter: Option<Expr>,
     },
+    /// Rows found through the inverted index `index`; `filter` rechecks the
+    /// whole predicate. `query` is `None` until the values it depends on are
+    /// known; a scan opened without them reads the table.
+    GinScan {
+        table: Arc<RelationInfo>,
+        index: Arc<IndexInfo>,
+        query: Option<gin::Query>,
+        filter: Option<Expr>,
+    },
     /// Constant rows (VALUES, or one empty row for SELECT without FROM).
     Values {
         rows: Vec<Vec<Expr>>,
@@ -496,7 +506,9 @@ impl Plan {
     /// Number of columns in each output row.
     pub fn width(&self) -> usize {
         match self {
-            Plan::Scan { table, .. } | Plan::IndexScan { table, .. } => table.columns.len(),
+            Plan::Scan { table, .. }
+            | Plan::IndexScan { table, .. }
+            | Plan::GinScan { table, .. } => table.columns.len(),
             Plan::Values { width, .. } => *width,
             Plan::Function { func, .. } => func.width(),
             Plan::Filter { input, .. }
@@ -525,6 +537,7 @@ impl Plan {
         match self {
             Plan::Scan { .. }
             | Plan::IndexScan { .. }
+            | Plan::GinScan { .. }
             | Plan::Values { .. }
             | Plan::Function { .. }
             | Plan::WorkTable { .. } => Vec::new(),
@@ -553,6 +566,7 @@ impl Plan {
         match self {
             Plan::Scan { .. }
             | Plan::IndexScan { .. }
+            | Plan::GinScan { .. }
             | Plan::Values { .. }
             | Plan::Function { .. }
             | Plan::WorkTable { .. } => Vec::new(),
@@ -601,7 +615,9 @@ impl Plan {
             None => Ok(()),
         };
         match self {
-            Plan::Scan { filter, .. } | Plan::IndexScan { filter, .. } => opt(filter, f),
+            Plan::Scan { filter, .. }
+            | Plan::IndexScan { filter, .. }
+            | Plan::GinScan { filter, .. } => opt(filter, f),
             Plan::Values { rows, .. } => rows.iter_mut().flatten().try_for_each(f),
             Plan::Function { args, .. } => args.iter_mut().try_for_each(f),
             Plan::Filter { input, pred } => {

@@ -31,6 +31,7 @@ const PG_CATALOG: u32 = 11;
 const PUBLIC: u32 = 2200;
 const INFORMATION_SCHEMA: u32 = 13426;
 const BTREE: u32 = 403;
+const GIN: u32 = 2742;
 const HEAP: u32 = 2;
 const PG_CLASS: u32 = 1259;
 const DEFAULT_COLLATION: u32 = 100;
@@ -556,6 +557,8 @@ struct Rel<'a> {
     name: &'a str,
     owner: u32,
     kind: &'static str,
+    /// Its access method.
+    am: u32,
     file: Option<RelFileId>,
     /// The number of columns.
     width: usize,
@@ -656,6 +659,7 @@ impl Objects {
                 name: &t.info.name,
                 owner: t.info.owner,
                 kind: "r",
+                am: HEAP,
                 file: Some(t.info.rel),
                 width: t.info.columns.len(),
                 table: Some(t),
@@ -666,6 +670,7 @@ impl Objects {
             name: &i.name,
             owner: t.info.owner,
             kind: "i",
+            am: if i.gin.is_some() { GIN } else { BTREE },
             file: Some(i.rel),
             width: i.columns.len(),
             table: None,
@@ -675,6 +680,7 @@ impl Objects {
             name: &v.name,
             owner: v.owner,
             kind: "v",
+            am: 0,
             file: None,
             width: v.columns.len(),
             table: None,
@@ -684,6 +690,7 @@ impl Objects {
             name: &s.name,
             owner: s.owner,
             kind: "S",
+            am: 0,
             file: Some(s.rel),
             width: 3,
             table: None,
@@ -902,9 +909,10 @@ fn index_def(t: &Table, i: &IndexInfo, qualified: bool) -> String {
         String::new()
     };
     let mut def = format!(
-        "CREATE {unique}INDEX {} ON {schema}{} USING btree ({})",
+        "CREATE {unique}INDEX {} ON {schema}{} USING {} ({})",
         quote_ident(&i.name),
         quote_ident(&t.info.name),
+        i.method(),
         index_columns(&t.info, i),
     );
     if let Some(p) = &i.predicate {
@@ -1000,6 +1008,7 @@ fn pg_am() -> ViewRows {
         rows: vec![
             row(HEAP, "heap", "heap_tableam_handler", "t"),
             row(BTREE, "btree", "bthandler", "i"),
+            row(GIN, "gin", "ginhandler", "i"),
         ],
     }
 }
@@ -1291,11 +1300,7 @@ fn pg_class(o: &Objects, cat: &Catalog) -> ViewRows {
             oid(0),
             oid(0),
             oid(r.owner),
-            oid(match r.kind {
-                "r" => HEAP,
-                "i" => BTREE,
-                _ => 0,
-            }),
+            oid(r.am),
             oid(r.file.map_or(0, |f| f.0)),
             oid(0),
             Value::Int4(i32::try_from(pages).unwrap_or(i32::MAX)),

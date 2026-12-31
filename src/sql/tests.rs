@@ -776,6 +776,7 @@ fn nodes(p: &plan::Plan) -> Vec<String> {
     let (name, kids): (String, Vec<&P>) = match p {
         P::Scan { table, .. } => (format!("Scan {}", table.name), vec![]),
         P::IndexScan { index, .. } => (format!("IndexScan {}", index.name), vec![]),
+        P::GinScan { index, .. } => (format!("GinScan {}", index.name), vec![]),
         P::Values { .. } => ("Values".into(), vec![]),
         P::Filter { input, .. } => ("Filter".into(), vec![input]),
         P::Project { input, .. } => ("Project".into(), vec![input]),

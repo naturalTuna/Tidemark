@@ -300,6 +300,8 @@ pub enum Utility {
         name: Option<String>,
         table: String,
         columns: Vec<(String, KeyOrder)>,
+        /// For an inverted index: the name of its operator class, if given.
+        gin: Option<Option<String>>,
         predicate: Option<Box<ast::Expr>>,
         unique: bool,
         if_not_exists: bool,
@@ -1270,10 +1272,23 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             if ci.concurrently || !ci.include.is_empty() {
                 return Err(SqlError::unsupported(format!("statement {stmt}")));
             }
-            if let Some(u) = &ci.using
-                && !u.to_string().eq_ignore_ascii_case("btree")
-            {
-                return Err(SqlError::unsupported(format!("index method {u}")));
+            let gin = match &ci.using {
+                None => false,
+                Some(u) => match u.to_string().to_ascii_lowercase().as_str() {
+                    "btree" => false,
+                    "gin" => true,
+                    _ => return Err(SqlError::unsupported(format!("index method {u}"))),
+                },
+            };
+            let mut class = None;
+            let no = |what: &str| {
+                SqlError::unsupported(format!("access method \"gin\" does not support {what}"))
+            };
+            if gin && ci.unique {
+                return Err(no("unique indexes"));
+            }
+            if gin && ci.columns.len() != 1 {
+                return Err(SqlError::unsupported("a gin index on several columns"));
             }
             let mut columns = Vec::new();
             for c in &ci.columns {
@@ -1289,8 +1304,15 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                     desc,
                     nulls_first: o.nulls_first.unwrap_or(desc),
                 };
+                if gin && (o.sort.is_some() || o.nulls_first.is_some()) {
+                    return Err(no("ASC/DESC or NULLS FIRST/LAST options"));
+                }
                 match (&c.column.expr, &c.operator_class) {
                     (ast::Expr::Identifier(i), None) => columns.push((ident(i), order)),
+                    (ast::Expr::Identifier(i), Some(n)) if gin => {
+                        class = Some(object_name(n)?);
+                        columns.push((ident(i), order));
+                    }
                     _ => return Err(SqlError::unsupported(format!("index column {}", c.column))),
                 }
             }
@@ -1298,6 +1320,7 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                 name: ci.name.as_ref().map(object_name).transpose()?,
                 table: object_name(&ci.table_name)?,
                 columns,
+                gin: gin.then_some(class),
                 predicate: ci.predicate.clone().map(Box::new),
                 unique: ci.unique,
                 if_not_exists: ci.if_not_exists,

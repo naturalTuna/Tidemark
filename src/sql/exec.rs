@@ -34,6 +34,7 @@ use super::spill::{
 };
 use super::window::Window;
 use crate::access::btree::{BTree, ScanCursor};
+use crate::access::gin::Search;
 use crate::access::heap::{HeapFile, PageRows};
 use crate::access::toast::Toast;
 use crate::access::tuple::{Columns, Tid, TupleDesc, deform_columns, has_stored};
@@ -504,6 +505,9 @@ pub struct IndexScan {
     keyed: Option<(Arc<RelationInfo>, Arc<IndexInfo>)>,
     backward: bool,
     seen: SeenTids,
+    /// Through an inverted index: where the entries come from, and how many
+    /// to ask for next. It gives each TID once, without its key.
+    search: Option<(Search, usize)>,
 }
 
 /// The TIDs an index scan has returned. Most scans return one row, so the
@@ -564,22 +568,30 @@ impl IndexScan {
         mut checked: Need,
         raw: bool,
     ) -> Result<Self> {
-        let Plan::IndexScan {
-            table,
-            index,
-            ranges,
-            order,
-            filter,
-        } = plan
-        else {
-            return Err(SqlError::internal("not an index scan"));
+        let (table, index, mut ranges, order, filter, query) = match plan {
+            Plan::IndexScan {
+                table,
+                index,
+                ranges,
+                order,
+                filter,
+            } => (table, index, ranges.clone(), *order, filter, None),
+            Plan::GinScan {
+                table,
+                index,
+                query: query @ Some(_),
+                filter,
+            } => {
+                let none = Vec::new();
+                (table, index, none, ScanOrder::Any, filter, query.as_ref())
+            }
+            _ => return Err(SqlError::internal("not an index scan")),
         };
-        let mut ranges = ranges.clone();
-        let backward = *order == ScanOrder::Backward;
+        let backward = order == ScanOrder::Backward;
         if backward {
             ranges.reverse();
         }
-        let keyed = (*order != ScanOrder::Any).then(|| (table.clone(), index.clone()));
+        let keyed = (order != ScanOrder::Any).then(|| (table.clone(), index.clone()));
         if keyed.is_some() {
             for &c in &index.columns {
                 if let Some(n) = checked.0.get_mut(usize::from(c).wrapping_sub(1)) {
@@ -604,6 +616,7 @@ impl IndexScan {
             keyed,
             backward,
             seen: SeenTids::default(),
+            search: query.map(|q| (Search::new(q), 1)),
         })
     }
 
@@ -611,6 +624,17 @@ impl IndexScan {
     fn next_leaf(&mut self) -> Result<bool> {
         self.entries.clear();
         self.pos = 0;
+        if let Some((search, want)) = &mut self.search {
+            let env = &self.env;
+            while self.entries.len() < *want {
+                match search.next(&self.tree, &mut || env.check())? {
+                    Some(tid) => self.entries.push((Vec::new(), tid)),
+                    None => break,
+                }
+            }
+            *want = (*want * 2).min(256);
+            return Ok(!self.entries.is_empty());
+        }
         while self.entries.is_empty() {
             self.env.check()?;
             if let Some(c) = &mut self.cursor
@@ -681,7 +705,7 @@ impl IndexScan {
                 // HOT chain (an index built over the chain; see
                 // `create_index`). It is returned once, and where the order
                 // matters at the place of its own key.
-                if self.keyed.is_none() && !self.seen.insert(tid) {
+                if self.keyed.is_none() && self.search.is_none() && !self.seen.insert(tid) {
                     continue;
                 }
                 let at_its_place = |row: &[Value]| match &self.keyed {
@@ -767,7 +791,13 @@ fn open_scan(
     raw: bool,
 ) -> Result<TableScan> {
     match plan {
-        Plan::Scan { table, filter } => {
+        Plan::Scan { table, filter }
+        | Plan::GinScan {
+            table,
+            filter,
+            query: None,
+            ..
+        } => {
             let heap = HeapFile::open(table.rel, env.pool.clone())?;
             let reader = RowReader::new(table, env, filter.clone(), need, checked, raw);
             Ok(TableScan::Seq(Box::new(SeqScan::new(
@@ -776,9 +806,9 @@ fn open_scan(
                 env.clone(),
             )?)))
         }
-        Plan::IndexScan { .. } => Ok(TableScan::Index(Box::new(IndexScan::open(
-            plan, env, need, checked, raw,
-        )?))),
+        Plan::IndexScan { .. } | Plan::GinScan { .. } => Ok(TableScan::Index(Box::new(
+            IndexScan::open(plan, env, need, checked, raw)?,
+        ))),
         _ => Err(SqlError::internal("not a table scan")),
     }
 }
@@ -2968,7 +2998,7 @@ fn build_checked(
     let start = Instant::now();
     let memory = (env.mem).at(ins.as_deref_mut().map(|i| i.run(plan).used.clone()));
     let op: Box<dyn Operator> = match plan {
-        Plan::Scan { .. } | Plan::IndexScan { .. } => {
+        Plan::Scan { .. } | Plan::IndexScan { .. } | Plan::GinScan { .. } => {
             // For EXPLAIN ANALYZE to say what it read.
             let counted = ins.is_some().then(|| {
                 Arc::new(ExecEnv {

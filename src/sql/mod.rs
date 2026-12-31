@@ -58,6 +58,8 @@ mod explain_tests;
 #[cfg(test)]
 mod func_tests;
 #[cfg(test)]
+mod gin_tests;
+#[cfg(test)]
 mod hot_tests;
 #[cfg(test)]
 mod index_tests;

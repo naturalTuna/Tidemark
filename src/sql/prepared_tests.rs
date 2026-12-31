@@ -10,13 +10,13 @@ use super::{QueryResult, Session, SqlError};
 use crate::sql::datum::format_value;
 
 /// One prepared statement: its AST, parameter types and plan cache.
-struct Stmt {
+pub(super) struct Stmt {
     stmt: sqlparser::ast::Statement,
     types: Vec<ParamType>,
-    cache: PlanCache,
+    pub(super) cache: PlanCache,
 }
 
-fn prepare(sql: &str, oids: &[u32]) -> Stmt {
+pub(super) fn prepare(sql: &str, oids: &[u32]) -> Stmt {
     Stmt {
         stmt: parse(sql).unwrap().remove(0),
         types: oids.iter().map(|&o| ParamType::from_oid(o)).collect(),
@@ -47,7 +47,7 @@ fn text_rows(r: &QueryResult) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn run(s: &mut Session, p: &mut Stmt, values: &[Option<&str>]) -> Vec<Vec<String>> {
+pub(super) fn run(s: &mut Session, p: &mut Stmt, values: &[Option<&str>]) -> Vec<Vec<String>> {
     let r = exec(s, p, values).unwrap_or_else(|e| panic!("{e} ({})", e.code));
     text_rows(&r)
 }

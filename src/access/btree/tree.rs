@@ -118,6 +118,19 @@ enum Step {
     Down(u32),
 }
 
+impl Node<&[u8]> {
+    /// Where to look for `target` from this page.
+    fn step(&self, target: &[u8]) -> Result<Step> {
+        Ok(if self.must_move_right(target)? {
+            Step::Right(self.opaque().next)
+        } else if self.opaque().is_leaf() {
+            Step::Done
+        } else {
+            Step::Down(self.choose_child(target)?)
+        })
+    }
+}
+
 /// The root block of an index as last seen, shared by everyone who opens
 /// the index through the same catalog entry (PostgreSQL keeps a metapage
 /// copy in the relcache, `rd_amcache`). Only a hint: a descent that starts
@@ -158,6 +171,9 @@ pub struct BTree {
     /// died before the downlink was inserted.
     #[cfg(test)]
     stop_after_split: AtomicBool,
+    /// Test hook: as `stop_after_split`, only above the leaves.
+    #[cfg(test)]
+    stop_above_leaves: AtomicBool,
     /// Test hook: stop page deletion after the first phase.
     #[cfg(test)]
     stop_after_halfdead: AtomicBool,
@@ -171,6 +187,8 @@ impl BTree {
             root,
             #[cfg(test)]
             stop_after_split: AtomicBool::new(false),
+            #[cfg(test)]
+            stop_above_leaves: AtomicBool::new(false),
             #[cfg(test)]
             stop_after_halfdead: AtomicBool::new(false),
         }
@@ -244,7 +262,7 @@ impl BTree {
     pub fn insert(&self, key: &[u8], tid: Tid) -> Result<()> {
         let entry = entry_key(key, tid)?;
         'restart: loop {
-            let (mut pin, mut blk, mut stack) = self.descend(&entry)?;
+            let (mut pin, mut blk, mut stack) = self.descend_to_insert(&entry)?;
             loop {
                 let mut page = pin.write();
                 let (incomplete, move_right, next) = {
@@ -295,7 +313,7 @@ impl BTree {
     ) -> Result<InsertOutcome> {
         let entry = entry_key(key, tid)?;
         'restart: loop {
-            let (mut pin, mut blk, stack) = self.descend(key)?;
+            let (mut pin, mut blk, stack) = self.descend_to_insert(key)?;
             loop {
                 let mut page = pin.write();
                 let (incomplete, move_right, next) = {
@@ -715,6 +733,42 @@ impl BTree {
         log_and_stamp(self.pool.wal(), rec, pages);
     }
 
+    /// As [`BTree::descend`], for an insert: a page left behind on the way
+    /// right whose split a crash left without its downlink gets that first.
+    /// Otherwise the page to its right could be split without any parent to
+    /// put the new downlink in (PostgreSQL's `_bt_moveright` does the same).
+    fn descend_to_insert(&self, target: &[u8]) -> Result<(PinGuard<'_>, u32, Vec<u32>)> {
+        'restart: loop {
+            let (mut blk, mut pin) = self.root_page()?;
+            let mut stack = Vec::new();
+            loop {
+                let (step, op) = {
+                    let page = pin.read();
+                    let node = Node::open(&page[..])?;
+                    (node.step(target)?, node.opaque())
+                };
+                match step {
+                    Step::Done => return Ok((pin, blk, stack)),
+                    Step::Right(_) if op.flags & flags::INCOMPLETE_SPLIT != 0 => {
+                        let mut page = pin.write();
+                        let op = Node::open(&page[..])?.opaque();
+                        // Someone else may have been first.
+                        if op.flags & flags::INCOMPLETE_SPLIT != 0 {
+                            self.finish_split(blk, &mut page, op.level, stack)?;
+                        }
+                        continue 'restart;
+                    }
+                    Step::Right(next) => blk = next,
+                    Step::Down(child) => {
+                        stack.push(blk);
+                        blk = child;
+                    }
+                }
+                pin = self.fetch(blk)?;
+            }
+        }
+    }
+
     /// Descends to the leaf that may contain `target`. Returns it pinned
     /// but unlocked, with the internal pages passed on the way down.
     fn descend(&self, target: &[u8]) -> Result<(PinGuard<'_>, u32, Vec<u32>)> {
@@ -723,14 +777,7 @@ impl BTree {
         loop {
             let step = {
                 let page = pin.read();
-                let node = Node::open(&page[..])?;
-                if node.must_move_right(target)? {
-                    Step::Right(node.opaque().next)
-                } else if node.opaque().is_leaf() {
-                    Step::Done
-                } else {
-                    Step::Down(node.choose_child(target)?)
-                }
+                Node::open(&page[..])?.step(target)?
             };
             match step {
                 Step::Done => return Ok((pin, blk, stack)),
@@ -801,7 +848,9 @@ impl BTree {
         let mut rpage = rpin.write();
         let (sep, op) = self.split(blk, &mut page, rblk.0, &mut rpage, pos, item, child)?;
         #[cfg(test)]
-        if self.stop_after_split.load(Ordering::SeqCst) {
+        if self.stop_after_split.load(Ordering::SeqCst)
+            || (op.level > 0 && self.stop_above_leaves.load(Ordering::SeqCst))
+        {
             return Ok(());
         }
         if op.is_root() {
@@ -1194,7 +1243,7 @@ fn entry_key(key: &[u8], tid: Tid) -> Result<Vec<u8>> {
 }
 
 /// As [`entry_key`], behind what `out` holds.
-pub(super) fn entry_key_into(key: &[u8], tid: Tid, out: &mut Vec<u8>) -> Result<()> {
+pub fn entry_key_into(key: &[u8], tid: Tid, out: &mut Vec<u8>) -> Result<()> {
     let len = key.len() + TID_LEN;
     if len > MAX_ITEM_SIZE {
         return Err(BTreeError::KeyTooLarge {
@@ -2185,6 +2234,47 @@ mod tests {
             !is_new_page(&page)
                 && Node::open(&page[..]).unwrap().opaque().flags & flags::INCOMPLETE_SPLIT != 0
         })
+    }
+
+    #[test]
+    fn unfinished_split_is_completed_by_an_insert_to_its_right() {
+        // At the leaves, then one level up.
+        for level in [0, 1] {
+            let (_mem, _pool, tree) = setup_wal();
+            let put = |i: i64| tree.insert(&key(i, 1000), tid(i as u32));
+            let mut n = 0;
+            while tree.height().unwrap() < 3 {
+                put(n).unwrap();
+                n += 1;
+            }
+            let flagged = |tree: &BTree| {
+                find_flagged(tree).map(|b| {
+                    let pin = tree.fetch(b).unwrap();
+                    Node::open(&pin.read()[..]).unwrap().opaque().level
+                })
+            };
+            // "Crash" after a split at that level.
+            loop {
+                tree.stop_after_split.store(level == 0, Ordering::SeqCst);
+                if level == 1 {
+                    tree.stop_above_leaves.store(true, Ordering::SeqCst);
+                }
+                put(n).unwrap();
+                n += 1;
+                if let Some(l) = flagged(&tree) {
+                    assert_eq!(l, level);
+                    break;
+                }
+            }
+            tree.stop_after_split.store(false, Ordering::SeqCst);
+            tree.stop_above_leaves.store(false, Ordering::SeqCst);
+            // All that follow go to the right of it, and split that page.
+            for i in n..n + 200 {
+                put(i).unwrap();
+            }
+            assert_eq!(find_flagged(&tree), None);
+            assert_eq!(check_invariants(&tree).len(), n as usize + 200);
+        }
     }
 
     #[test]

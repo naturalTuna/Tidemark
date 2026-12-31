@@ -352,8 +352,9 @@ impl List {
         at: Tid,
         check: &mut dyn FnMut() -> Result<(), E>,
     ) -> Result<Option<Tid>, E> {
-        // The next leaf often has the place; after that, search for it.
-        let mut follow = true;
+        // The next leaf often has the place. If it ends before it, search for
+        // the place; from there on, every entry is behind it.
+        let (mut before, mut searched) = (false, false);
         loop {
             let rest = &self.entries[self.pos..];
             if rest.first().is_some_and(|(_, t)| *t < at) {
@@ -367,18 +368,18 @@ impl List {
             }
             check()?;
             let cursor = match &mut self.cursor {
-                Some(c) if follow => {
-                    follow = false;
-                    c
-                }
+                Some(c) if searched || !before => c,
                 c => {
-                    follow = true;
+                    searched = true;
                     c.insert(ScanCursor::of_key(self.key.clone(), at))
                 }
             };
             self.pos = 0;
             match cursor.next_leaf(tree)? {
-                Some(entries) => self.entries = entries,
+                Some(entries) => {
+                    before = !entries.is_empty();
+                    self.entries = entries;
+                }
                 None => {
                     self.entries.clear();
                     self.done = true;
@@ -631,6 +632,33 @@ mod tests {
             if q == Query::All(vec![k(5), k(0), k(3)]) {
                 assert!(pages < 40, "{pages}");
             }
+        }
+    }
+
+    /// Lists of all lengths, some of which end with their leaf, searched for
+    /// places behind their ends.
+    #[test]
+    fn lists_end_wherever_their_leaves_do() {
+        let tree = tree();
+        let key = |k: u32| [&[NAME], &k.to_be_bytes()[..]].concat();
+        const KEYS: u32 = 300;
+        for k in 0..KEYS {
+            for n in 0..(k * 37 % 200 + 1) {
+                tree.insert(&key(k), tid(n)).unwrap();
+            }
+        }
+        tree.insert(&key(KEYS), tid(5000)).unwrap();
+        for k in 0..KEYS {
+            let both = Query::All(vec![Query::Key(key(k)), Query::Key(key(KEYS))]);
+            let mut reads = 0;
+            let found = Search::new(&both)
+                .next::<BTreeError>(&tree, &mut || {
+                    reads += 1;
+                    assert!(reads < 50, "no end of {k}");
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(found, None);
         }
     }
 

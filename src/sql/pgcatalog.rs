@@ -975,19 +975,19 @@ pub fn view(name: &str, o: &Objects, cat: &Catalog) -> Result<Option<ViewRows>> 
              pubtruncate:b pubviaroot:b pubgencols:t",
         ),
         "pg_publication_namespace" => none("oid:o pnpubid:o pnnspid:o"),
-        "pg_publication_rel" => none("oid:o prpubid:o prrelid:o prqual:t prattrs:t"),
+        "pg_publication_rel" => none("oid:o prpubid:o prrelid:o prqual:t prattrs:v"),
         "pg_rewrite" => none(
             "oid:o rulename:t ev_class:o ev_type:t ev_enabled:t is_instead:b ev_qual:t \
              ev_action:t",
         ),
         "pg_statistic_ext" => none(
             "oid:o stxrelid:o stxname:t stxnamespace:o stxowner:o stxkeys:v stxstattarget:2 \
-             stxkind:t stxexprs:t",
+             stxkind:a stxexprs:t",
         ),
         "pg_trigger" => none(
             "oid:o tgrelid:o tgparentid:o tgname:t tgfoid:o tgtype:2 tgenabled:t tgisinternal:b \
              tgconstrrelid:o tgconstrindid:o tgconstraint:o tgdeferrable:b tginitdeferred:b \
-             tgnargs:2 tgattr:t tgargs:t tgqual:t tgoldtable:t tgnewtable:t",
+             tgnargs:2 tgattr:v tgargs:t tgqual:t tgoldtable:t tgnewtable:t",
         ),
         _ => return Ok(None),
     }))

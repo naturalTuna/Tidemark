@@ -202,6 +202,20 @@ fn answers_as_postgres() {
                 "!42809: op ANY/ALL (array) requires array on right side",
             ),
             ("SELECT pg_partition_ancestors('t')", ""),
+            // What psql's \d asks of publications and extended statistics.
+            (
+                "SELECT (SELECT string_agg(attname, ', ')
+                   FROM pg_catalog.generate_series(0,
+                            pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,
+                        pg_catalog.pg_attribute
+                  WHERE attrelid = pr.prrelid AND attnum = prattrs[s])
+                 FROM pg_catalog.pg_publication_rel pr",
+                "",
+            ),
+            (
+                "SELECT 'd' = any(stxkind) AS ndist_enabled FROM pg_catalog.pg_statistic_ext",
+                "",
+            ),
             (
                 "SELECT name[1] FROM t",
                 "!42804: cannot subscript type character varying because it does not support subscripting",

@@ -140,6 +140,7 @@ fn base_type(ty: DataType) -> String {
         DataType::Varchar(_) => DataType::Varchar(None).to_string(),
         DataType::Char(_) => "character".to_owned(),
         DataType::Numeric(_) => DataType::Numeric(None).to_string(),
+        DataType::Array(_) => "ARRAY".to_owned(),
         t => t.to_string(),
     }
 }
@@ -169,7 +170,7 @@ fn table_columns(o: &Objects) -> Rows {
             row.extend([
                 text(&o.database),
                 text("pg_catalog"),
-                text(type_name(c.ty)),
+                text(&type_name(c.ty)),
                 NULL,
                 NULL,
                 NULL,

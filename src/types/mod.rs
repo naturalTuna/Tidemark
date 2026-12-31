@@ -4,12 +4,14 @@
 //! [`varlena`] framing. Values are packed with no alignment padding and are
 //! decoded byte-wise.
 
+pub mod array;
 pub mod numeric;
 pub mod varlena;
 pub mod zone;
 
 use std::fmt;
 
+pub use array::{Array, Elem};
 pub use numeric::{Numeric, NumericError};
 
 /// Errors from value validation and (de)serialization.
@@ -80,6 +82,8 @@ pub enum DataType {
     Numeric(Option<(i32, i32)>),
     Uuid,
     Bytea,
+    /// Of one dimension.
+    Array(Elem),
 }
 
 impl fmt::Display for DataType {
@@ -102,6 +106,11 @@ impl fmt::Display for DataType {
             DataType::Bytea => f.write_str("bytea"),
             DataType::Numeric(None) => f.write_str("numeric"),
             DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
+            DataType::Array(e) if e.is_vector() => f.write_str(match e.ty() {
+                DataType::Int2 => "int2vector",
+                _ => "oidvector",
+            }),
+            DataType::Array(e) => write!(f, "{}[]", e.ty()),
         }
     }
 }
@@ -124,6 +133,7 @@ pub enum Value {
     Numeric(Numeric),
     Uuid([u8; 16]),
     Bytea(Vec<u8>),
+    Array(Box<Array>),
 }
 
 /// A CHAR value without its trailing spaces, which do not count.
@@ -152,6 +162,7 @@ impl Value {
             Value::Numeric(_) => "numeric",
             Value::Uuid(_) => "uuid",
             Value::Bytea(_) => "bytea",
+            Value::Array(_) => "array",
         }
     }
 }
@@ -174,7 +185,51 @@ impl DataType {
             DataType::Timestamp => 1114,
             DataType::TimestampTz => 1184,
             DataType::Numeric(_) => 1700,
+            DataType::Array(e) => e.array_oid(),
         }
+    }
+
+    /// The length or precision of the type as a number, -1 without one.
+    pub fn typmod(&self) -> i32 {
+        match self {
+            DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => *n as i32,
+            DataType::Numeric(Some((p, s))) => numeric::typmod_encode(*p, *s),
+            DataType::Array(e) => e.typmod(),
+            _ => -1,
+        }
+    }
+
+    /// PostgreSQL's atttypmod of the type.
+    pub fn wire_typmod(&self) -> i32 {
+        match self {
+            DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => {
+                i32::try_from(*n).map_or(-1, |n| n.saturating_add(4))
+            }
+            DataType::Array(e) => e.ty().wire_typmod(),
+            t => t.typmod(),
+        }
+    }
+
+    /// The type with this OID and [`DataType::typmod`].
+    pub fn from_oid(oid: u32, typmod: i32) -> Option<Self> {
+        let length = (typmod >= 0).then_some(typmod as u32);
+        Some(match oid {
+            16 => DataType::Bool,
+            17 => DataType::Bytea,
+            2950 => DataType::Uuid,
+            20 => DataType::Int8,
+            21 => DataType::Int2,
+            23 => DataType::Int4,
+            25 => DataType::Text,
+            701 => DataType::Float8,
+            1042 => DataType::Char(length),
+            1043 => DataType::Varchar(length),
+            1082 => DataType::Date,
+            1114 => DataType::Timestamp,
+            1184 => DataType::TimestampTz,
+            1700 => DataType::Numeric(numeric::typmod_decode(typmod)),
+            _ => DataType::Array(Elem::of_array(oid, typmod)?),
+        })
     }
 
     /// Encoded size of a fixed-width type, `None` for varlena types.
@@ -191,7 +246,8 @@ impl DataType {
             | DataType::Varchar(_)
             | DataType::Char(_)
             | DataType::Numeric(_)
-            | DataType::Bytea => None,
+            | DataType::Bytea
+            | DataType::Array(_) => None,
         }
     }
 
@@ -245,6 +301,7 @@ impl DataType {
                 }
                 Ok(())
             }
+            (DataType::Array(e), Value::Array(a)) => a.validate(*e),
             _ => Err(TypeError::TypeMismatch {
                 expected: *self,
                 found: v.kind(),
@@ -259,6 +316,10 @@ impl DataType {
             (None, Value::Text(s) | Value::Bpchar(s)) => varlena::encoded_len(s.len()),
             (None, Value::Bytea(b)) => varlena::encoded_len(b.len()),
             (None, Value::Numeric(n)) => varlena::encoded_len(n.encoded_len()),
+            (None, Value::Array(a)) => match self {
+                DataType::Array(e) => varlena::encoded_len(a.encoded_len(*e)),
+                _ => 0,
+            },
             (None, _) => 0,
         }
     }
@@ -286,6 +347,14 @@ impl DataType {
             Value::Numeric(n) => {
                 let mut payload = Vec::with_capacity(n.encoded_len());
                 n.encode(&mut payload);
+                varlena::encode(&payload, out)?;
+            }
+            Value::Array(a) => {
+                let DataType::Array(e) = self else {
+                    return Err(TypeError::Corrupt("array of another type"));
+                };
+                let mut payload = Vec::with_capacity(a.encoded_len(*e));
+                a.encode(*e, &mut payload)?;
                 varlena::encode(&payload, out)?;
             }
         }
@@ -357,7 +426,8 @@ impl DataType {
                 | DataType::Varchar(_)
                 | DataType::Char(_)
                 | DataType::Numeric(_)
-                | DataType::Bytea => {
+                | DataType::Bytea
+                | DataType::Array(_) => {
                     return Err(TypeError::Corrupt("varlena type with fixed length"));
                 }
             };
@@ -367,6 +437,10 @@ impl DataType {
         match self {
             DataType::Numeric(_) => return Ok((Value::Numeric(Numeric::decode(data)?), used)),
             DataType::Bytea => return Ok((Value::Bytea(data.to_vec()), used)),
+            DataType::Array(e) => {
+                let a = Array::decode(*e, data)?;
+                return Ok((Value::Array(Box::new(a)), used));
+            }
             _ => {}
         }
         let s = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;

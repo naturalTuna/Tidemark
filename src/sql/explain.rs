@@ -19,7 +19,7 @@ use std::time::Duration;
 use super::binder::Bound;
 use super::datum::format_value;
 use super::exec::{Instrument, NodeStats};
-use super::expr::{Expr, SubKind, SubPlan, SubResult};
+use super::expr::{Expr, Func, SubKind, SubPlan, SubResult};
 use super::plan::{
     AggCall, AggFunc, Frame, FrameBound, JoinKind, Plan, ScanOrder, SortKey, WindowCall, WindowFunc,
 };
@@ -825,6 +825,17 @@ fn expr(e: &Expr, l: &[String]) -> String {
         }
         Expr::Func { func, args } => {
             let items: Vec<String> = args.iter().map(x).collect();
+            match (func, items.as_slice()) {
+                (Func::Any(op) | Func::All(op), [a, array]) => {
+                    return format!("({a} {} {} ({array}))", op.symbol(), func.name());
+                }
+                (Func::ArrayItem, [a, i]) => return format!("({a})[{i}]"),
+                (Func::ArrayCat, [a, b]) => return format!("({a} || {b})"),
+                (Func::ArrayContains, [a, b]) => return format!("({a} @> {b})"),
+                (Func::ArrayOverlap, [a, b]) => return format!("({a} && {b})"),
+                (Func::ArrayOf, items) => return format!("ARRAY[{}]", items.join(", ")),
+                _ => {}
+            }
             format!("{}({})", func.name(), items.join(", "))
         }
         Expr::SubPlan(sp) => {

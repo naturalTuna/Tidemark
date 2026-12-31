@@ -38,6 +38,8 @@ mod access_tests;
 #[cfg(test)]
 mod alter_tests;
 #[cfg(test)]
+mod array_tests;
+#[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
 mod copy_tests;

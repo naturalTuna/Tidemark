@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use super::datum::{EPOCH_2000_DAYS, USECS_PER_DAY};
 use super::error::Result;
-use super::expr::{BinOp, Expr, SubPlan};
+use super::expr::{BinOp, Expr, Func, SubPlan};
 use super::plan::{AggCall, AggFunc, JoinKind, KeyRange, Plan, ScanOrder, SortKey};
 use crate::access::btree::key::{KeyOrder, encode_ordered_key};
 use crate::catalog::{CatalogError, IndexInfo, RelationInfo, RowTest};
@@ -1038,6 +1038,32 @@ fn index_cond(p: &Expr) -> Option<Cond<'_>> {
             } else {
                 CondValues::Many(known)
             },
+        });
+    }
+    // `column = ANY (array)` is such a list.
+    if let Expr::Func {
+        func: Func::Any(BinOp::Eq),
+        args,
+    } = p
+    {
+        let [arg, array] = args.as_slice() else {
+            return None;
+        };
+        let (col, widened) = index_column(arg)?;
+        let values = match array {
+            Expr::Const(Value::Array(a)) => {
+                CondValues::Many(a.items.iter().filter(|v| !v.is_null()).collect())
+            }
+            Expr::Const(Value::Null) => CondValues::Many(Vec::new()),
+            e if run_time_value(e) => CondValues::RunTime,
+            _ => return None,
+        };
+        return Some(Cond {
+            col,
+            widened,
+            op: BinOp::Eq,
+            list: true,
+            values,
         });
     }
     let Expr::Binary { op, l, r } = p else {

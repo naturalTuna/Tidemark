@@ -247,8 +247,8 @@ pub enum RowWait {
 pub enum TableFunc {
     /// generate_series(start, stop [, step]) of int4 or of int8
     Series,
-    /// unnest(array): the elements of an array in text form, as this type.
-    Unnest(DataType),
+    /// unnest(array)
+    Unnest,
     /// generate_subscripts(array, dimension)
     Subscripts,
     /// information_schema._pg_expandarray(array): rows `(element,position)`
@@ -267,7 +267,7 @@ impl TableFunc {
     pub fn name(self) -> &'static str {
         match self {
             TableFunc::Series => "generate_series",
-            TableFunc::Unnest(_) => "unnest",
+            TableFunc::Unnest => "unnest",
             TableFunc::Subscripts => "generate_subscripts",
             TableFunc::Expand => "_pg_expandarray",
         }

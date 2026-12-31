@@ -12,7 +12,7 @@ use crate::sql::binder::Coercion;
 use crate::sql::error::{Result, SqlError};
 use crate::sql::expr::Expr;
 use crate::sql::plan::{Plan, SetCall, TableFunc};
-use crate::types::{DataType, Value};
+use crate::types::{DataType, Elem, Value};
 
 /// References to calls (above the marks of aggregates and window calls).
 const SET_MARK: usize = 1 << 42;
@@ -28,40 +28,23 @@ pub(super) fn returns_set(name: &str) -> bool {
     )
 }
 
-/// The elements' type of the catalogs' array columns, which are text here.
-/// Known by name: a derived table keeps only the name.
-fn catalog_array(e: Option<&ast::Expr>) -> Option<DataType> {
-    let name = match e? {
-        ast::Expr::Identifier(i) => ident(i),
-        ast::Expr::CompoundIdentifier(path) => ident(path.last()?),
-        ast::Expr::Nested(e) => return catalog_array(Some(e)),
-        _ => return None,
-    };
-    match name.as_str() {
-        "conkey" | "confkey" | "indkey" | "indoption" => Some(DataType::Int2),
-        "indclass" | "indcollation" => Some(DataType::Int8),
-        _ => None,
-    }
-}
-
-/// The call of set-returning function `name` with `args`, bound from
-/// `asts`; `None` if there is none like it.
-pub(super) fn set_call(name: &str, asts: &[&ast::Expr], args: Vec<BExpr>) -> Result<Option<Call>> {
+/// The call of set-returning function `name` with `args`; `None` if there is none like it.
+pub(super) fn set_call(name: &str, args: Vec<BExpr>) -> Result<Option<Call>> {
     let no_func = |t: &Ty| {
         err(
             code::UNDEFINED_FUNCTION,
             format!("function {name}({}) does not exist", t.name()),
         )
     };
-    let element = |array: &BExpr| match &array.ty {
-        Ty::Array(t) => Ok(*t),
-        Ty::Known(DataType::Text) => {
-            Ok(catalog_array(asts.first().copied()).unwrap_or(DataType::Text))
+    // The array, and the type of its elements.
+    let array = |b: BExpr| match &b.ty {
+        Ty::Known(DataType::Array(e)) => Ok((e.ty(), b.expr)),
+        Ty::Unknown => {
+            let array = coerce(b, DataType::Array(Elem::TEXT), Coercion::Implicit)?;
+            Ok((DataType::Text, array))
         }
-        Ty::Unknown => Ok(DataType::Text),
         t => Err(no_func(t)),
     };
-    let text = |b: BExpr| coerce(b, DataType::Text, Coercion::Implicit);
     let count = args.len();
     let mut args = args.into_iter();
     Ok(match (name, count, args.next()) {
@@ -83,13 +66,12 @@ pub(super) fn set_call(name: &str, asts: &[&ast::Expr], args: Vec<BExpr>) -> Res
             let args = args.collect::<Result<Vec<_>>>()?;
             Some((TableFunc::Series, Ty::Known(ty), args))
         }
-        ("unnest", 1, Some(array)) => {
-            let ty = element(&array)?;
-            Some((TableFunc::Unnest(ty), Ty::Known(ty), vec![text(array)?]))
+        ("unnest", 1, Some(a)) => {
+            let (ty, a) = array(a)?;
+            Some((TableFunc::Unnest, Ty::Known(ty), vec![a]))
         }
-        ("generate_subscripts", 2, Some(array)) => {
-            element(&array)?;
-            let mut out = vec![text(array)?];
+        ("generate_subscripts", 2, Some(a)) => {
+            let mut out = vec![array(a)?.1];
             for dimension in args {
                 out.push(coerce(dimension, DataType::Int4, Coercion::Implicit)?);
             }
@@ -97,10 +79,9 @@ pub(super) fn set_call(name: &str, asts: &[&ast::Expr], args: Vec<BExpr>) -> Res
             Some((TableFunc::Subscripts, ty, out))
         }
         // Rows (element, position): see `Binder::bind_field`.
-        ("_pg_expandarray", 1, Some(array)) => {
-            element(&array)?;
+        ("_pg_expandarray", 1, Some(a)) => {
             let ty = Ty::Known(DataType::Text);
-            Some((TableFunc::Expand, ty, vec![text(array)?]))
+            Some((TableFunc::Expand, ty, vec![array(a)?.1]))
         }
         _ => None,
     })
@@ -132,7 +113,7 @@ impl Binder<'_> {
             .collect::<Result<Vec<_>>>()?;
         self.no_sets_since(before, "arguments of set-returning functions")?;
         let tys: Vec<String> = args.iter().map(|a| a.ty.name()).collect();
-        let Some((func, ty, args)) = set_call(name, asts, args)? else {
+        let Some((func, ty, args)) = set_call(name, args)? else {
             return Err(err(
                 code::UNDEFINED_FUNCTION,
                 format!("function {name}({}) does not exist", tys.join(", ")),

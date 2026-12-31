@@ -30,7 +30,7 @@ use crate::lock::LockMode;
 use crate::stats::StatsCollector;
 use crate::storage::backend::RelFileId;
 use crate::txn::{Isolation, Transaction};
-use crate::types::{DataType, Numeric, Value, zone};
+use crate::types::{DataType, Elem, Numeric, Value, zone};
 use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 
 /// Aggregate references are bound as `Column(AGG_MARK + i)` until the
@@ -43,7 +43,8 @@ mod sets;
 mod window;
 
 use catalog::{
-    CastTo, concat_arrays, function_name, in_list, plain_ty, relation_name, selects_no_rows,
+    CastTo, array_operator, concat_arrays, empty_array, function_name, in_list, plain_ty,
+    relation_name, selects_no_rows,
 };
 pub use sequence::function_names;
 use window::WIN_MARK;
@@ -472,8 +473,6 @@ enum Ty {
     Known(DataType),
     /// A string literal or NULL, typed by context (PostgreSQL's unknown).
     Unknown,
-    /// An array in text form, of elements of the type.
-    Array(DataType),
     /// An oid (int8) that is shown as a name.
     Reg(Arc<Lookup>),
 }
@@ -483,7 +482,6 @@ impl Ty {
         match self {
             Ty::Known(t) => t.to_string(),
             Ty::Unknown => "unknown".to_owned(),
-            Ty::Array(t) => format!("{t}[]"),
             Ty::Reg(names) => names.name.to_owned(),
         }
     }
@@ -551,6 +549,7 @@ fn plain(t: DataType) -> DataType {
     match t {
         DataType::Char(_) => DataType::Char(None),
         DataType::Numeric(_) => NUMERIC,
+        DataType::Array(e) => DataType::Array(e.without_typmod()),
         t => t,
     }
 }
@@ -682,6 +681,10 @@ pub fn data_type(t: &ast::DataType) -> Result<DataType> {
         T::Numeric(info) | T::Decimal(info) | T::Dec(info) => {
             DataType::Numeric(numeric_typmod(info)?)
         }
+        // The number of dimensions, or a size, says nothing.
+        T::Array(
+            ast::ArrayElemTypeDef::SquareBracket(of, _) | ast::ArrayElemTypeDef::Qualified(of, _),
+        ) => array_of(data_type(of)?),
         other => {
             return Err(err(
                 code::FEATURE_NOT_SUPPORTED,
@@ -689,6 +692,11 @@ pub fn data_type(t: &ast::DataType) -> Result<DataType> {
             ));
         }
     })
+}
+
+/// The type of arrays of `ty`, or `ty` if it is one.
+fn array_of(ty: DataType) -> DataType {
+    Elem::new(ty).map_or(ty, DataType::Array)
 }
 
 fn isolation(level: &ast::TransactionIsolationLevel) -> Result<Isolation> {
@@ -1872,7 +1880,6 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
         CastMode::Assignment
     };
     match &b.ty {
-        Ty::Array(_) => coerce(BExpr::known(b.expr, DataType::Text), to, mode),
         Ty::Reg(names) if is_string(to) => {
             let known = matches!(b.expr, Expr::Const(_));
             let mut name = Expr::Lookup {
@@ -1897,20 +1904,12 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
             Expr::Const(Value::Text(s)) => {
                 let base = match to {
                     DataType::Varchar(_) | DataType::Char(_) => DataType::Text,
+                    t @ DataType::Array(_) => plain(t),
                     t => t,
                 };
                 let v = parse_value(base, &s)?;
                 Ok(Expr::Const(cast(v, to, cast_mode)?))
             }
-            // An element of an array column of a system view.
-            Expr::Func {
-                func: Func::ArrayItem,
-                ..
-            } => Ok(Expr::Cast {
-                arg: Box::new(b.expr),
-                to,
-                mode: cast_mode,
-            }),
             _ => Err(SqlError::internal("unknown-typed non-literal")),
         },
         Ty::Known(from) => {
@@ -1936,6 +1935,25 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
                 && (n.is_none() || mode == Coercion::Implicit)
             {
                 return Ok(b.expr);
+            }
+            if let (DataType::Array(f), DataType::Array(t)) = (from, to) {
+                let alike = f.ty().oid() == t.ty().oid() && f.is_vector() == t.is_vector();
+                if alike && (mode == Coercion::Implicit || t.without_typmod() == t) {
+                    return Ok(b.expr);
+                }
+                // As its elements are.
+                let element = BExpr::known(Expr::Column(0), f.ty());
+                if !alike && coerce(element, t.ty(), mode).is_err() {
+                    return Err(fail(&b));
+                }
+                if let Expr::Const(v) = b.expr {
+                    return Ok(Expr::Const(cast(v, to, cast_mode)?));
+                }
+                return Ok(Expr::Cast {
+                    arg: Box::new(b.expr),
+                    to,
+                    mode: cast_mode,
+                });
             }
             let implicit = match (from, to) {
                 (f, t) if is_text(f) && is_text(t) => {
@@ -1992,12 +2010,28 @@ fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
     let mut result: Option<DataType> = None;
     for t in tys {
         match &plain_ty(t) {
-            Ty::Unknown | Ty::Array(_) | Ty::Reg(_) => {}
+            Ty::Unknown | Ty::Reg(_) => {}
             Ty::Known(k) => {
                 result = Some(match result {
                     None => *k,
                     Some(r) if r == *k => r,
                     Some(DataType::Numeric(_)) if matches!(k, DataType::Numeric(_)) => NUMERIC,
+                    Some(DataType::Array(a)) if matches!(k, DataType::Array(_)) => {
+                        let DataType::Array(b) = k else {
+                            continue;
+                        };
+                        let tys = [a.ty(), b.ty()].map(Ty::Known);
+                        let ty = common_type(&[&tys[0], &tys[1]], what).map_err(|_| {
+                            err(
+                                code::DATATYPE_MISMATCH,
+                                format!(
+                                    "{what} types {a} and {k} cannot be matched",
+                                    a = DataType::Array(a)
+                                ),
+                            )
+                        })?;
+                        array_of(known(&ty)?)
+                    }
                     // The first of CHAR and VARCHAR wins.
                     Some(DataType::Varchar(_)) if matches!(k, DataType::Char(_)) => {
                         DataType::Varchar(None)
@@ -2021,7 +2055,7 @@ fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
 fn known(t: &Ty) -> Result<DataType> {
     match t {
         Ty::Known(k) => Ok(*k),
-        Ty::Unknown | Ty::Array(_) => Ok(DataType::Text),
+        Ty::Unknown => Ok(DataType::Text),
         Ty::Reg(_) => Ok(DataType::Int8),
     }
 }
@@ -4958,7 +4992,10 @@ impl<'a> Binder<'a> {
                 data_type: dt,
                 format: None,
             } => {
-                let b = self.bind_expr(expr, scope, clause)?;
+                let b = match empty_array(expr, dt) {
+                    Some(b) => b,
+                    None => self.bind_expr(expr, scope, clause)?,
+                };
                 self.bind_cast(b, dt)?
             }
             E::AnyOp {
@@ -4966,16 +5003,12 @@ impl<'a> Binder<'a> {
                 compare_op,
                 right,
                 ..
-            } if is_operator(compare_op, "=") => self.bind_any(left, right, scope, clause)?,
-            // Different from all: equal to none.
+            } => self.bind_any(left, compare_op, right, false, scope, clause)?,
             E::AllOp {
                 left,
                 compare_op,
                 right,
-            } if is_operator(compare_op, "<>") => {
-                let any = self.bind_any(left, right, scope, clause)?;
-                BExpr::known(Expr::Not(Box::new(any.expr)), DataType::Bool)
-            }
+            } => self.bind_any(left, compare_op, right, true, scope, clause)?,
             E::Array(a) => self.bind_array(a, scope, clause)?,
             E::CompoundFieldAccess { root, access_chain } => {
                 self.bind_subscript(root, access_chain, scope, clause)?
@@ -5573,8 +5606,6 @@ impl<'a> Binder<'a> {
             Some(f) => Some(self.bind_bool(f, scope, Clause::Filter)?),
             None => None,
         };
-        // Of array_agg: the argument itself, whose text is the element.
-        let mut element = None;
         let mut call = if star {
             if name != "count" {
                 return Err(err(
@@ -5669,18 +5700,15 @@ impl<'a> Binder<'a> {
                 }
                 "bool_or" if arg_ty == DataType::Bool => (AggFunc::BoolOr, DataType::Bool),
                 "string_agg" if is_text(arg_ty) => (AggFunc::StringAgg, DataType::Text),
-                "array_agg" => (AggFunc::ArrayAgg, DataType::Text),
+                "array_agg" => match Elem::new(plain(arg_ty)) {
+                    Some(e) => (AggFunc::ArrayAgg, DataType::Array(e.without_typmod())),
+                    None => {
+                        return Err(SqlError::unsupported("an array of more than one dimension"));
+                    }
+                },
                 _ => return Err(no_func()),
             };
-            let mut arg = coerce(b, arg_ty, Coercion::Implicit)?;
-            if func == AggFunc::ArrayAgg {
-                element = Some((arg.clone(), arg_ty));
-                arg = coerce(
-                    BExpr::known(arg, arg_ty),
-                    DataType::Text,
-                    Coercion::Explicit,
-                )?;
-            }
+            let arg = coerce(b, arg_ty, Coercion::Implicit)?;
             AggCall {
                 func,
                 arg: Some(arg),
@@ -5695,10 +5723,7 @@ impl<'a> Binder<'a> {
         let order = self.agg_order(order, scope);
         self.in_agg = false;
         let mut order = order?;
-        let arg = match &element {
-            Some((e, _)) => Some(e),
-            None => call.arg.as_ref(),
-        };
+        let arg = call.arg.as_ref();
         if distinct
             && order
                 .iter()
@@ -5710,20 +5735,19 @@ impl<'a> Binder<'a> {
             ));
         }
         // The order of the rows shows in no other aggregate's result.
-        let ty = match element {
-            Some((arg, ty)) => {
-                if distinct && order.is_empty() {
-                    // Duplicates are found by sorting in PostgreSQL.
-                    order.push(SortKey {
-                        expr: arg,
-                        desc: false,
-                        nulls_first: false,
-                    });
-                }
-                Ty::Array(ty)
-            }
-            None => Ty::Known(call.ty),
-        };
+        if call.func == AggFunc::ArrayAgg
+            && distinct
+            && order.is_empty()
+            && let Some(arg) = &call.arg
+        {
+            // Duplicates are found by sorting in PostgreSQL.
+            order.push(SortKey {
+                expr: arg.clone(),
+                desc: false,
+                nulls_first: false,
+            });
+        }
+        let ty = Ty::Known(call.ty);
         if matches!(call.func, AggFunc::StringAgg | AggFunc::ArrayAgg) {
             call.order = order;
         }
@@ -5968,9 +5992,7 @@ fn concat(func: Func, args: Vec<BExpr>) -> Result<BExpr> {
                 code::UNDEFINED_FUNCTION,
                 format!("function concat_ws({t}, ...) does not exist"),
             )),
-            Ty::Unknown | Ty::Array(_) | Ty::Reg(_) => {
-                coerce(a, DataType::Text, Coercion::Implicit)
-            }
+            Ty::Unknown | Ty::Reg(_) => coerce(a, DataType::Text, Coercion::Implicit),
         })
         .collect::<Result<_>>()?;
     Ok(BExpr::known(Expr::Func { func, args }, DataType::Text))
@@ -6052,13 +6074,26 @@ fn column_name(e: &ast::Expr) -> String {
         E::Ceil { .. } => "ceil".to_owned(),
         E::Extract { .. } => "extract".to_owned(),
         E::AtTimeZone { .. } => "timezone".to_owned(),
+        E::Array(_) => "array".to_owned(),
+        E::CompoundFieldAccess { root, access_chain } => {
+            let field = access_chain.iter().rev().find_map(|a| match a {
+                ast::AccessExpr::Dot(e) => Some(e),
+                ast::AccessExpr::Subscript(_) => None,
+            });
+            column_name(field.unwrap_or(root))
+        }
         _ => "?column?".to_owned(),
     }
 }
 
 /// PostgreSQL's internal type name (as used for column names of casts).
 fn data_type_name(t: &ast::DataType) -> Option<&'static str> {
-    Some(match data_type(t).ok()? {
+    let ty = match data_type(t).ok()? {
+        DataType::Array(e) if !e.is_vector() => e.ty(),
+        t => t,
+    };
+    Some(match ty {
+        DataType::Array(_) => return None,
         DataType::Int2 => "int2",
         DataType::Int4 => "int4",
         DataType::Int8 => "int8",
@@ -6168,18 +6203,27 @@ fn time_type(e: &Expr, columns: &[DataType]) -> Option<DataType> {
 /// Whether evaluating the node `e` itself reads the session's time zone.
 fn depends_on_zone(e: &Expr, columns: &[DataType]) -> bool {
     use DataType as T;
-    let is_tz = |e: &Expr| time_type(e, columns) == Some(T::TimestampTz);
+    // An array depends on it as its elements do.
+    let scalar = |t: T| match t {
+        T::Array(e) => e.ty(),
+        t => t,
+    };
+    let of = |e: &Expr| time_type(e, columns).map(scalar);
+    let is_tz = |e: &Expr| of(e) == Some(T::TimestampTz);
     match e {
-        Expr::Cast { arg, to, .. } => match to {
-            T::Date | T::Timestamp => is_tz(arg) || time_type(arg, columns).is_none_or(is_string),
+        Expr::Cast { arg, to, .. } => match &scalar(*to) {
+            T::Date | T::Timestamp => is_tz(arg) || of(arg).is_none_or(is_string),
             T::TimestampTz => !is_tz(arg),
             to => is_string(*to) && is_tz(arg),
         },
         Expr::Func { func, args } => match func {
             Func::DateTrunc if args.len() == 3 => false,
-            Func::DateTrunc | Func::DatePart | Func::Extract | Func::Concat | Func::ConcatWs => {
-                args.iter().any(is_tz)
-            }
+            Func::DateTrunc
+            | Func::DatePart
+            | Func::Extract
+            | Func::Concat
+            | Func::ConcatWs
+            | Func::ArrayToString => args.iter().any(is_tz),
             _ => false,
         },
         _ => false,
@@ -6197,12 +6241,24 @@ fn cannot_convert(e: SqlError, ty: DataType, what: &str) -> SqlError {
     )
 }
 
+/// The type in which an operator takes operands of types `a` and `b`.
+fn operand_type(a: DataType, b: DataType) -> Option<DataType> {
+    if let (DataType::Array(x), DataType::Array(y)) = (a, b) {
+        // Those of varchar and of text have no operator in common.
+        let array = if x.is_vector() { b } else { a };
+        return (x.ty().oid() == y.ty().oid()).then_some(plain(array));
+    }
+    string_type(a, b)
+        .or_else(|| wider(a, b))
+        .or_else(|| (a == b).then_some(a))
+}
+
 /// The type both sides of a comparison are converted to.
 fn comparison_type(t: Ty) -> Result<DataType> {
     match t {
         Ty::Known(k) if is_text(k) => Ok(DataType::Text),
         Ty::Known(k) => Ok(plain(k)),
-        Ty::Unknown | Ty::Array(_) => Ok(DataType::Text),
+        Ty::Unknown => Ok(DataType::Text),
         Ty::Reg(_) => Ok(DataType::Int8),
     }
 }
@@ -6288,6 +6344,9 @@ fn named_operator(name: &[String]) -> Result<ast::BinaryOperator> {
         "~*" => B::PGRegexIMatch,
         "!~" => B::PGRegexNotMatch,
         "!~*" => B::PGRegexNotIMatch,
+        "@>" => B::AtArrow,
+        "<@" => B::ArrowAt,
+        "&&" => B::PGOverlap,
         _ => {
             return Err(SqlError::unsupported(format!(
                 "operator {}",
@@ -6356,6 +6415,12 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         B::PGRegexIMatch => return regex_match(l, r, false, true),
         B::PGRegexNotMatch => return regex_match(l, r, true, false),
         B::PGRegexNotIMatch => return regex_match(l, r, true, true),
+        B::AtArrow => return array_operator(Func::ArrayContains, "@>", l, r),
+        B::PGOverlap => return array_operator(Func::ArrayOverlap, "&&", l, r),
+        B::ArrowAt => {
+            // `a <@ b` is `b @> a`.
+            return array_operator(Func::ArrayContains, "<@", l, r);
+        }
         _ => {}
     }
     let bop = match op {
@@ -6387,7 +6452,8 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         }
         other => return Err(SqlError::unsupported(format!("operator {other}"))),
     };
-    if bop == BinOp::Concat && [&l.ty, &r.ty].iter().any(|t| matches!(t, Ty::Array(_))) {
+    let array = |t: &Ty| matches!(t, Ty::Known(DataType::Array(_)));
+    if bop == BinOp::Concat && (array(&l.ty) || array(&r.ty)) {
         return concat_arrays(l, r);
     }
     let (l, r) = if bop == BinOp::Concat {
@@ -6452,18 +6518,10 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
             }
         }
         (Ty::Unknown, t) | (t, Ty::Unknown) => t.clone(),
-        (Ty::Known(a), Ty::Known(b)) => {
-            let (a, b) = (*a, *b);
-            if let Some(t) = string_type(a, b) {
-                Ty::Known(t)
-            } else if let Some(t) = wider(a, b) {
-                Ty::Known(t)
-            } else if a == b {
-                Ty::Known(a)
-            } else {
-                return Err(no_op(&l.ty, &r.ty));
-            }
-        }
+        (Ty::Known(a), Ty::Known(b)) => match operand_type(*a, *b) {
+            Some(t) => Ty::Known(t),
+            None => return Err(no_op(&l.ty, &r.ty)),
+        },
         _ => return Err(no_op(&l.ty, &r.ty)),
     };
     let ty = comparison_type(ty)?;

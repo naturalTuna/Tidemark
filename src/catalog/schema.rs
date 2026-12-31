@@ -375,33 +375,15 @@ pub fn sys_tables() -> [SysTable; 8] {
 
 /// (type OID, typmod) of a data type, as stored in sys_attribute.
 pub fn type_to_oid(ty: DataType) -> (i32, i32) {
-    let typmod = match ty {
-        DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => n as i32,
-        DataType::Numeric(Some((p, s))) => crate::types::numeric::typmod_encode(p, s),
-        _ => -1,
-    };
-    (ty.oid() as i32, typmod)
+    (ty.oid() as i32, ty.typmod())
 }
 
 /// The data type for a (type OID, typmod) pair.
 pub fn oid_to_type(oid: i32, typmod: i32) -> Result<DataType> {
-    Ok(match oid {
-        16 => DataType::Bool,
-        17 => DataType::Bytea,
-        2950 => DataType::Uuid,
-        20 => DataType::Int8,
-        21 => DataType::Int2,
-        23 => DataType::Int4,
-        25 => DataType::Text,
-        701 => DataType::Float8,
-        1042 => DataType::Char((typmod >= 0).then_some(typmod as u32)),
-        1043 => DataType::Varchar((typmod >= 0).then_some(typmod as u32)),
-        1082 => DataType::Date,
-        1114 => DataType::Timestamp,
-        1184 => DataType::TimestampTz,
-        1700 => DataType::Numeric(crate::types::numeric::typmod_decode(typmod)),
-        _ => return Err(CatalogError::Corrupt("unknown type oid")),
-    })
+    u32::try_from(oid)
+        .ok()
+        .and_then(|oid| DataType::from_oid(oid, typmod))
+        .ok_or(CatalogError::Corrupt("unknown type oid"))
 }
 
 /// Formats the order of an index's columns as stored in `indoption`.
@@ -498,6 +480,7 @@ mod tests {
             DataType::Numeric(None),
             DataType::Numeric(Some((10, 2))),
             DataType::Numeric(Some((5, -3))),
+            DataType::Array(crate::types::Elem::INT4),
         ] {
             let (oid, m) = type_to_oid(ty);
             assert_eq!(oid_to_type(oid, m).unwrap(), ty);

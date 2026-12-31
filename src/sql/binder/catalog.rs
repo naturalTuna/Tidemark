@@ -1,6 +1,6 @@
 //! Binding what queries over the system catalogs use: the views themselves,
-//! `x::regclass` and the like, functions that look an oid up, arrays in
-//! text form, and functions in FROM.
+//! `x::regclass` and the like, functions that look an oid up, arrays,
+//! and functions in FROM.
 
 use super::*;
 use crate::sql::arrays;
@@ -21,7 +21,6 @@ pub(super) enum Reg {
 /// What a cast converts to.
 pub(super) enum CastTo {
     Type(DataType),
-    Array(DataType),
     Reg(Reg),
 }
 
@@ -86,7 +85,7 @@ impl CastTo {
             T::Regclass => return Ok(CastTo::Reg(Reg::Class)),
             T::Array(ast::ArrayElemTypeDef::SquareBracket(of, _)) => {
                 return match CastTo::of(of)? {
-                    CastTo::Type(t) => Ok(CastTo::Array(t)),
+                    CastTo::Type(t) => Ok(CastTo::Type(array_of(t))),
                     _ => Err(SqlError::unsupported(format!("type {t}"))),
                 };
             }
@@ -244,21 +243,15 @@ impl Binder<'_> {
 
     pub(super) fn bind_cast(&mut self, b: BExpr, to: &ast::DataType) -> Result<BExpr> {
         let reg = match CastTo::of(to)? {
-            CastTo::Type(t) => return Ok(BExpr::known(coerce(b, t, Coercion::Explicit)?, t)),
-            CastTo::Array(t) => {
-                if let (Expr::Param(i), Ty::Unknown) = (&b.expr, &b.ty) {
+            CastTo::Type(t) => {
+                if let (Expr::Param(i), Ty::Unknown) = (&b.expr, &b.ty)
+                    && to.to_string().eq_ignore_ascii_case("oid[]")
+                {
                     // asyncpg asks about types with `$1::oid[]`, and would
                     // ask about any other array type first, without end.
-                    let oid = match to.to_string().eq_ignore_ascii_case("oid[]") {
-                        true => params::OID_ARRAY,
-                        false => params::array_oid(t),
-                    };
-                    self.param_oids.push((*i, oid));
+                    self.param_oids.push((*i, params::OID_ARRAY));
                 }
-                return Ok(BExpr {
-                    expr: coerce(b, DataType::Text, Coercion::Explicit)?,
-                    ty: Ty::Array(t),
-                });
+                return Ok(BExpr::known(coerce(b, t, Coercion::Explicit)?, t));
             }
             CastTo::Reg(r) => r,
         };
@@ -304,105 +297,113 @@ impl Binder<'_> {
         }
     }
 
-    /// `x = ANY (array)`.
+    /// `x op ANY (array)` or, if `all`, `x op ALL (array)`.
     pub(super) fn bind_any(
         &mut self,
         left: &ast::Expr,
+        op: &ast::BinaryOperator,
         right: &ast::Expr,
+        all: bool,
         scope: &Scope,
         clause: Clause,
     ) -> Result<BExpr> {
+        let comparisons = [
+            ("=", BinOp::Eq),
+            ("<>", BinOp::NotEq),
+            ("<", BinOp::Lt),
+            ("<=", BinOp::LtEq),
+            (">", BinOp::Gt),
+            (">=", BinOp::GtEq),
+        ];
+        let Some((symbol, op)) = comparisons.into_iter().find(|(s, _)| is_operator(op, s)) else {
+            return Err(SqlError::unsupported(format!("{op} ANY/ALL (array)")));
+        };
+        let no_operator = |l: DataType, r: DataType| {
+            err(
+                code::UNDEFINED_FUNCTION,
+                format!("operator does not exist: {l} {symbol} {r}"),
+            )
+        };
+        // Equal to one, or different from all: IN and NOT IN.
+        let list = matches!((op, all), (BinOp::Eq, false) | (BinOp::NotEq, true));
         let mut right = right;
         while let ast::Expr::Nested(e) = right {
             right = e;
         }
-        if let ast::Expr::Subquery(q) = right {
-            let e = ast::Expr::In {
-                expr: Box::new(left.clone()),
-                target: ast::InTarget::Subquery(q.clone()),
-                negated: false,
-                global: false,
-            };
-            return self.bind_expr(&e, scope, clause);
-        }
-        let x = self.bind_expr(left, scope, clause)?;
-        let items = if let ast::Expr::Array(a) = right {
-            a.elem
-                .iter()
-                .map(|e| self.bind_expr(e, scope, clause))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            let array = self.bind_expr(right, scope, clause)?;
-            let element = match &array.ty {
-                Ty::Array(t) => Some(*t),
-                Ty::Unknown | Ty::Known(DataType::Text) => None,
-                _ => {
-                    return Err(err(
-                        code::WRONG_OBJECT_TYPE,
-                        "op ANY/ALL (array) requires array on right side",
-                    ));
+        let array = match right {
+            ast::Expr::Subquery(q) if list => {
+                let e = ast::Expr::In {
+                    expr: Box::new(left.clone()),
+                    target: ast::InTarget::Subquery(q.clone()),
+                    negated: all,
+                    global: false,
+                };
+                return self.bind_expr(&e, scope, clause);
+            }
+            ast::Expr::Array(a) if list && !a.elem.is_empty() => {
+                let x = self.bind_expr(left, scope, clause)?;
+                let items = (a.elem.iter())
+                    .map(|e| self.bind_expr(e, scope, clause))
+                    .collect::<Result<Vec<_>>>()?;
+                let tys: Vec<&Ty> = items.iter().map(|i| &i.ty).collect();
+                let elem = known(&common_type(&tys, "ARRAY")?)?;
+                if let Ty::Known(t) = plain_ty(&x.ty)
+                    && operand_type(t, elem).is_none()
+                {
+                    return Err(no_operator(t, elem));
                 }
-            };
-            if let (Expr::Param(i), Ty::Unknown, Ty::Known(t)) =
-                (&array.expr, &array.ty, plain_ty(&x.ty))
-            {
-                self.param_oids.push((*i, params::array_oid(t)));
+                return in_list(x, items, all);
             }
-            let Expr::Const(Value::Text(s)) = &array.expr else {
-                return self.in_array(x, array);
-            };
-            arrays::parse(s)?
-                .into_iter()
-                .map(|v| {
-                    let v = BExpr {
-                        expr: Expr::Const(v.map_or(Value::Null, Value::Text)),
-                        ty: Ty::Unknown,
-                    };
-                    match element {
-                        Some(t) => Ok(BExpr::known(coerce(v, t, Coercion::Explicit)?, t)),
-                        None => Ok(v),
-                    }
-                })
-                .collect::<Result<_>>()?
+            _ => None,
         };
-        in_list(x, items, false)
-    }
-
-    /// `x = ANY (array)` for an array known only when it runs: the text
-    /// forms are compared.
-    fn in_array(&mut self, x: BExpr, array: BExpr) -> Result<BExpr> {
-        let comparable = match plain_ty(&x.ty) {
-            Ty::Unknown => true,
-            Ty::Known(t) => {
-                is_text(t)
-                    || matches!(
-                        t,
-                        DataType::Int2
-                            | DataType::Int4
-                            | DataType::Int8
-                            | DataType::Bool
-                            | DataType::Uuid
-                    )
-            }
-            _ => false,
+        let x = self.bind_expr(left, scope, clause)?;
+        let array = match (array, right) {
+            (Some(a), _) => a,
+            (None, ast::Expr::Subquery(q)) => self.bind_array_subquery(q, scope, clause)?,
+            (None, e) => self.bind_expr(e, scope, clause)?,
         };
-        if !comparable {
-            return Err(SqlError::unsupported(format!(
-                "ANY (array) for type {} other than with a constant array",
-                x.ty.name()
-            )));
-        }
         // An oid, not its name.
         let x = BExpr {
             ty: plain_ty(&x.ty),
             expr: x.expr,
         };
-        let args = vec![
-            coerce(x, DataType::Text, Coercion::Explicit)?,
-            coerce(array, DataType::Text, Coercion::Implicit)?,
-        ];
-        let func = Func::InArray;
-        Ok(BExpr::known(Expr::Func { func, args }, DataType::Bool))
+        let ty = match (&x.ty, &array.ty) {
+            (t, Ty::Unknown) => comparison_type(t.clone())?,
+            (Ty::Unknown, Ty::Known(DataType::Array(e))) => comparison_type(Ty::Known(e.ty()))?,
+            (Ty::Known(t), Ty::Known(DataType::Array(e))) => {
+                let Some(ty) = operand_type(*t, e.ty()) else {
+                    return Err(no_operator(*t, e.ty()));
+                };
+                comparison_type(Ty::Known(ty))?
+            }
+            _ => {
+                return Err(err(
+                    code::WRONG_OBJECT_TYPE,
+                    "op ANY/ALL (array) requires array on right side",
+                ));
+            }
+        };
+        let Some(elem) = Elem::new(ty) else {
+            return Err(SqlError::unsupported("an array of more than one dimension"));
+        };
+        let array = match array.ty {
+            // A vector is compared as it is.
+            Ty::Known(DataType::Array(e)) if e.ty() == ty => array.expr,
+            _ => coerce(array, DataType::Array(elem), Coercion::Implicit)?,
+        };
+        match array {
+            // A list, which an index serves.
+            Expr::Const(Value::Array(a)) if list && !a.items.is_empty() => {
+                let items = a.items.into_iter();
+                let items = items.map(|v| BExpr::known(Expr::Const(v), ty)).collect();
+                in_list(x, items, all)
+            }
+            array => {
+                let func = if all { Func::All(op) } else { Func::Any(op) };
+                let args = vec![coerce(x, ty, Coercion::Implicit)?, array];
+                Ok(BExpr::known(Expr::Func { func, args }, DataType::Bool))
+            }
+        }
     }
 
     /// `array[i]`.
@@ -417,9 +418,7 @@ impl Binder<'_> {
         if let [ast::AccessExpr::Dot(ast::Expr::Identifier(field))] = chain {
             return self.bind_field(root, field, scope, clause);
         }
-        let Some((ast::AccessExpr::Subscript(ast::Subscript::Index { index }), names)) =
-            chain.split_last()
-        else {
+        let Some((ast::AccessExpr::Subscript(subscript), names)) = chain.split_last() else {
             return Err(other());
         };
         let array = if names.is_empty() {
@@ -439,41 +438,42 @@ impl Binder<'_> {
             }
             self.bind_expr(&ast::Expr::CompoundIdentifier(path), scope, clause)?
         };
-        let index = self.bind_expr(index, scope, clause)?;
-        let element = match &array.ty {
-            Ty::Array(t) => Some(*t),
-            // An array column of a system view: its elements are typed by
-            // what they are used with.
-            Ty::Known(DataType::Text) => None,
-            t => {
-                let t = match t {
-                    Ty::Known(DataType::Varchar(_)) => DataType::Varchar(None).to_string(),
-                    Ty::Known(DataType::Numeric(_)) => NUMERIC.to_string(),
-                    t => t.name(),
-                };
-                return Err(err(
-                    code::DATATYPE_MISMATCH,
-                    format!("cannot subscript type {t} because it does not support subscripting"),
-                ));
+        let Ty::Known(ty @ DataType::Array(elem)) = array.ty else {
+            let t = match array.ty {
+                Ty::Known(DataType::Varchar(_)) => DataType::Varchar(None).to_string(),
+                Ty::Known(DataType::Numeric(_)) => NUMERIC.to_string(),
+                t => t.name(),
+            };
+            return Err(err(
+                code::DATATYPE_MISMATCH,
+                format!("cannot subscript type {t} because it does not support subscripting"),
+            ));
+        };
+        let mut int = |e: &ast::Expr| {
+            let e = self.bind_expr(e, scope, clause)?;
+            coerce(e, DataType::Int4, Coercion::Assignment)
+        };
+        let (func, args, ty) = match subscript {
+            ast::Subscript::Index { index } => {
+                (Func::ArrayItem, vec![array.expr, int(index)?], elem.ty())
             }
+            ast::Subscript::Slice {
+                lower_bound,
+                upper_bound,
+                stride: None,
+            } => {
+                let mut bound = |e: &Option<ast::Expr>| match e {
+                    Some(e) => int(e),
+                    None => Ok(Expr::Const(Value::Bool(false))),
+                };
+                let args = vec![array.expr, bound(lower_bound)?, bound(upper_bound)?];
+                // A slice of a vector is an array.
+                let ty = Elem::new(elem.ty()).map_or(ty, DataType::Array);
+                (Func::ArraySlice, args, ty)
+            }
+            _ => return Err(other()),
         };
-        let item = Expr::Func {
-            func: Func::ArrayItem,
-            args: vec![
-                coerce(array, DataType::Text, Coercion::Implicit)?,
-                coerce(index, DataType::Int4, Coercion::Assignment)?,
-            ],
-        };
-        Ok(match element {
-            None => BExpr {
-                expr: item,
-                ty: Ty::Unknown,
-            },
-            Some(t) => BExpr::known(
-                coerce(BExpr::known(item, DataType::Text), t, Coercion::Explicit)?,
-                t,
-            ),
-        })
+        Ok(BExpr::known(Expr::Func { func, args }, ty))
     }
 
     /// `ARRAY[a, b, ...]`.
@@ -488,14 +488,18 @@ impl Binder<'_> {
             .iter()
             .map(|e| self.bind_expr(e, scope, clause))
             .collect::<Result<Vec<_>>>()?;
+        if items.is_empty() {
+            return Err(err(
+                code::INDETERMINATE_DATATYPE,
+                "cannot determine type of empty array",
+            ));
+        }
         let tys: Vec<&Ty> = items.iter().map(|i| &i.ty).collect();
         let ty = known(&common_type(&tys, "ARRAY")?)?;
+        let array = array_type(ty)?;
         let args = items
             .into_iter()
-            .map(|i| {
-                let i = BExpr::known(coerce(i, ty, Coercion::Implicit)?, ty);
-                coerce(i, DataType::Text, Coercion::Explicit)
-            })
+            .map(|i| coerce(i, ty, Coercion::Implicit))
             .collect::<Result<Vec<_>>>()?;
         let mut expr = Expr::Func {
             func: Func::ArrayOf,
@@ -504,10 +508,7 @@ impl Binder<'_> {
         if expr.is_constant() && self.params.is_none() {
             expr = Expr::Const(expr.eval(&[])?);
         }
-        Ok(BExpr {
-            expr,
-            ty: Ty::Array(ty),
-        })
+        Ok(BExpr::known(expr, array))
     }
 
     /// `ARRAY(SELECT ...)`.
@@ -518,15 +519,13 @@ impl Binder<'_> {
         clause: Clause,
     ) -> Result<BExpr> {
         let (plan, ty, params) = self.bind_column_subquery(q, scope, clause, false)?;
-        Ok(BExpr {
-            expr: Expr::SubPlan(Box::new(SubPlan {
-                plan,
-                kind: SubKind::Array,
-                params,
-                result: None,
-            })),
-            ty: Ty::Array(ty),
-        })
+        let sub = SubPlan {
+            plan,
+            kind: SubKind::Array,
+            params,
+            result: None,
+        };
+        Ok(BExpr::known(Expr::SubPlan(Box::new(sub)), array_type(ty)?))
     }
 
     /// A call of a function over the catalogs; gives the arguments back if
@@ -559,17 +558,17 @@ impl Binder<'_> {
             ("pg_function_is_visible", 1) => BExpr::known(Expr::Const(Value::Null), DataType::Bool),
             ("pg_get_function_result" | "pg_get_function_arguments", 1) => no_text(),
             ("current_schemas", 1) => match args.into_iter().next().map(|a| a.expr) {
-                Some(Expr::Const(Value::Bool(implicit))) => BExpr {
-                    expr: Expr::Const(Value::Text(
-                        if implicit {
-                            "{pg_catalog,public}"
-                        } else {
-                            "{public}"
-                        }
-                        .to_owned(),
-                    )),
-                    ty: Ty::Array(DataType::Text),
-                },
+                Some(Expr::Const(Value::Bool(implicit))) => {
+                    let names: &[&str] = match implicit {
+                        true => &["pg_catalog", "public"],
+                        false => &["public"],
+                    };
+                    let names = names.iter().map(|n| pgcatalog::text(n)).collect();
+                    BExpr::known(
+                        Expr::Const(arrays::value(names)),
+                        DataType::Array(Elem::TEXT),
+                    )
+                }
                 _ => {
                     return Err(SqlError::unsupported(
                         "current_schemas() of other than true or false",
@@ -683,7 +682,7 @@ impl Binder<'_> {
                 };
                 BExpr::known(from.of(int8(arg)?), ty)
             }
-            _ => return Ok(Err(args)),
+            _ => return array_function(name, args),
         };
         Ok(Ok(found))
     }
@@ -736,9 +735,7 @@ impl Binder<'_> {
             .iter()
             .map(|e| self.bind_expr(e, &Scope::default(), Clause::Values))
             .collect::<Result<Vec<_>>>()?;
-        let Some((func, ty, args)) =
-            super::sets::set_call(&name, &args.iter().collect::<Vec<_>>(), bound)?
-        else {
+        let Some((func, ty, args)) = super::sets::set_call(&name, bound)? else {
             return Err(unsupported(args.len()));
         };
         let ty = known(&ty)?;
@@ -785,25 +782,156 @@ pub(super) fn in_list(x: BExpr, items: Vec<BExpr>, negated: bool) -> Result<BExp
 /// The type a value of `t` is computed with.
 pub(super) fn plain_ty(t: &Ty) -> Ty {
     match t {
-        Ty::Array(_) => Ty::Known(DataType::Text),
         Ty::Reg(_) => Ty::Known(DataType::Int8),
         t => t.clone(),
     }
 }
 
-/// `a || b` where one of them is an array.
+/// The type of arrays of `ty`, which is not one.
+fn array_type(ty: DataType) -> Result<DataType> {
+    Elem::new(plain(ty))
+        .map(|e| DataType::Array(e.without_typmod()))
+        .ok_or_else(|| SqlError::unsupported("an array of more than one dimension"))
+}
+
+/// `ARRAY[]` as the operand of a cast to an array type, which gives it its
+/// type.
+pub(super) fn empty_array(e: &ast::Expr, to: &ast::DataType) -> Option<BExpr> {
+    let mut e = e;
+    while let ast::Expr::Nested(inner) = e {
+        e = inner;
+    }
+    let ast::Expr::Array(a) = e else {
+        return None;
+    };
+    match CastTo::of(to).ok()? {
+        CastTo::Type(ty @ DataType::Array(_)) if a.elem.is_empty() => {
+            Some(BExpr::known(Expr::Const(arrays::value(Vec::new())), ty))
+        }
+        _ => None,
+    }
+}
+
+/// `a || b` where one of them is an array: of arrays, or of an array and an
+/// element.
 pub(super) fn concat_arrays(l: BExpr, r: BExpr) -> Result<BExpr> {
-    let element = match (&l.ty, &r.ty) {
-        (Ty::Array(t), _) | (_, Ty::Array(t)) => *t,
+    let array = |b: &BExpr| matches!(b.ty, Ty::Known(DataType::Array(_)) | Ty::Unknown);
+    let name = match (array(&l), array(&r)) {
+        (true, true) => "array_cat",
+        (true, false) => "array_append",
+        _ => "array_prepend",
+    };
+    let types = (l.ty.name(), r.ty.name());
+    array_function(name, vec![l, r])?.map_err(|_| {
+        err(
+            code::UNDEFINED_FUNCTION,
+            format!("operator does not exist: {} || {}", types.0, types.1),
+        )
+    })
+}
+
+/// `l @> r`, `l <@ r` and `l && r`.
+pub(super) fn array_operator(func: Func, symbol: &str, l: BExpr, r: BExpr) -> Result<BExpr> {
+    let ty = match (&l.ty, &r.ty) {
+        (Ty::Known(t @ DataType::Array(_)), Ty::Unknown)
+        | (Ty::Unknown, Ty::Known(t @ DataType::Array(_))) => Some(plain(*t)),
+        (Ty::Known(a @ DataType::Array(_)), Ty::Known(b @ DataType::Array(_))) => {
+            operand_type(*a, *b)
+        }
+        _ => None,
+    };
+    let Some(ty) = ty else {
+        return Err(err(
+            code::UNDEFINED_FUNCTION,
+            format!(
+                "operator does not exist: {} {symbol} {}",
+                l.ty.name(),
+                r.ty.name()
+            ),
+        ));
+    };
+    let mut args = vec![
+        coerce(l, ty, Coercion::Implicit)?,
+        coerce(r, ty, Coercion::Implicit)?,
+    ];
+    if symbol == "<@" {
+        args.reverse();
+    }
+    Ok(BExpr::known(Expr::Func { func, args }, DataType::Bool))
+}
+
+/// The functions of arrays of any type: arguments and result, as `a` for an
+/// array, `e` for one of its elements, `i` for integer, `d` for integer[],
+/// `t` for text and `b` for boolean.
+const ARRAY_FUNCTIONS: [(&str, &str, char, Func); 25] = [
+    ("array_append", "ae", 'a', Func::ArrayAppend),
+    ("array_cat", "aa", 'a', Func::ArrayCat),
+    ("array_dims", "a", 't', Func::ArrayDims),
+    ("array_fill", "ed", 'a', Func::ArrayFill),
+    ("array_fill", "edd", 'a', Func::ArrayFill),
+    ("array_length", "ai", 'i', Func::ArrayLength),
+    ("array_lower", "ai", 'i', Func::ArrayLower),
+    ("array_ndims", "a", 'i', Func::ArrayNdims),
+    ("array_position", "ae", 'i', Func::ArrayPosition),
+    ("array_position", "aei", 'i', Func::ArrayPosition),
+    ("array_positions", "ae", 'd', Func::ArrayPositions),
+    ("array_prepend", "ea", 'a', Func::ArrayPrepend),
+    ("array_remove", "ae", 'a', Func::ArrayRemove),
+    ("array_replace", "aee", 'a', Func::ArrayReplace),
+    ("array_reverse", "a", 'a', Func::ArrayReverse),
+    ("array_sort", "a", 'a', Func::ArraySort),
+    ("array_sort", "ab", 'a', Func::ArraySort),
+    ("array_sort", "abb", 'a', Func::ArraySort),
+    ("array_to_string", "at", 't', Func::ArrayToString),
+    ("array_to_string", "att", 't', Func::ArrayToString),
+    ("array_upper", "ai", 'i', Func::ArrayUpper),
+    ("arraycontains", "aa", 'b', Func::ArrayContains),
+    ("arrayoverlap", "aa", 'b', Func::ArrayOverlap),
+    ("cardinality", "a", 'i', Func::Cardinality),
+    ("trim_array", "ai", 'a', Func::TrimArray),
+];
+
+/// A call of one of [`ARRAY_FUNCTIONS`]; gives the arguments back if there
+/// is none for them.
+fn array_function(name: &str, args: Vec<BExpr>) -> Result<std::result::Result<BExpr, Vec<BExpr>>> {
+    let found =
+        (ARRAY_FUNCTIONS.iter()).find(|(n, takes, ..)| *n == name && takes.len() == args.len());
+    let Some(&(_, takes, gives, func)) = found else {
+        return Ok(Err(args));
+    };
+    // What the arrays and the elements given have in common.
+    let mut tys = Vec::new();
+    for (a, takes) in args.iter().zip(takes.chars()) {
+        match (takes, &a.ty) {
+            ('a', Ty::Known(DataType::Array(e))) => tys.push(Ty::Known(e.ty())),
+            ('a', Ty::Known(_) | Ty::Reg(_)) => return Ok(Err(args)),
+            ('e', t @ (Ty::Known(_) | Ty::Reg(_))) => tys.push(plain_ty(t)),
+            _ => {}
+        }
+    }
+    if tys.is_empty() {
+        return Err(err(
+            code::DATATYPE_MISMATCH,
+            "could not determine polymorphic type because input has type unknown",
+        ));
+    }
+    let Ok(ty) = common_type(&tys.iter().collect::<Vec<_>>(), name) else {
+        return Ok(Err(args));
+    };
+    let ty = known(&ty)?;
+    let array = array_type(ty)?;
+    let of = |c| match c {
+        'a' => array,
+        'e' => ty,
+        'i' => DataType::Int4,
+        'd' => DataType::Array(Elem::INT4),
+        'b' => DataType::Bool,
         _ => DataType::Text,
     };
-    let args = vec![
-        coerce(l, DataType::Text, Coercion::Implicit)?,
-        coerce(r, DataType::Text, Coercion::Implicit)?,
-    ];
-    let func = Func::ArrayCat;
-    Ok(BExpr {
-        expr: Expr::Func { func, args },
-        ty: Ty::Array(element),
-    })
+    let args = args
+        .into_iter()
+        .zip(takes.chars())
+        .map(|(a, c)| coerce(a, of(c), Coercion::Implicit))
+        .collect::<Result<_>>()?;
+    Ok(Ok(BExpr::known(Expr::Func { func, args }, of(gives))))
 }

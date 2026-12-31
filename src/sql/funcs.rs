@@ -12,7 +12,7 @@ use super::error::{Result, SqlError, code};
 use super::expr::{Func, compare, float_result};
 use super::pgcatalog;
 use crate::types::zone::{self, Zone};
-use crate::types::{DataType, Numeric, TimestampMicros, Value};
+use crate::types::{DataType, Elem, Numeric, TimestampMicros, Value};
 
 /// One overload: argument types, result type.
 pub struct Sig {
@@ -33,6 +33,7 @@ const TS: DataType = DataType::Timestamp;
 const B: DataType = DataType::Bytea;
 const C: DataType = DataType::Char(None);
 const TZ: DataType = DataType::TimestampTz;
+const TA: DataType = DataType::Array(Elem::TEXT);
 
 const fn sig(name: &'static str, args: &'static [DataType], ret: DataType, func: Func) -> Sig {
     Sig {
@@ -84,11 +85,8 @@ const SIGS: &[Sig] = &[
     sig("encode", &[B, T], T, Func::Encode),
     sig("decode", &[T, T], B, Func::Decode),
     sig("gen_random_uuid", &[], DataType::Uuid, Func::GenRandomUuid),
-    // Arrays are text here (see `arrays`).
-    sig("array_to_string", &[T, T], T, Func::ArrayToString),
-    sig("array_to_string", &[T, T, T], T, Func::ArrayToString),
-    sig("array_length", &[T, I4], I4, Func::ArrayLength),
-    sig("array_upper", &[T, I4], I4, Func::ArrayLength),
+    sig("string_to_array", &[T, T], TA, Func::StringToArray),
+    sig("string_to_array", &[T, T, T], TA, Func::StringToArray),
     sig("quote_ident", &[T], T, Func::QuoteIdent),
     sig("pg_size_pretty", &[I8], T, Func::SizePretty),
     sig("format_type", &[I8, I4], T, Func::FormatType),
@@ -195,10 +193,31 @@ impl Func {
             Func::Least => "LEAST",
             Func::Concat => "concat",
             Func::ConcatWs => "concat_ws",
-            Func::InArray => "= ANY",
+            Func::Any(_) => "ANY",
+            Func::All(_) => "ALL",
             Func::ArrayItem => "array_item",
-            Func::ArrayCat => "array_cat",
+            Func::ArraySlice => "array_slice",
             Func::ArrayOf => "ARRAY",
+            Func::ArrayCat => "array_cat",
+            Func::ArrayAppend => "array_append",
+            Func::ArrayPrepend => "array_prepend",
+            Func::ArrayRemove => "array_remove",
+            Func::ArrayReplace => "array_replace",
+            Func::ArrayPosition => "array_position",
+            Func::ArrayPositions => "array_positions",
+            Func::ArrayFill => "array_fill",
+            Func::ArrayReverse => "array_reverse",
+            Func::ArraySort => "array_sort",
+            Func::TrimArray => "trim_array",
+            Func::Cardinality => "cardinality",
+            Func::ArrayNdims => "array_ndims",
+            Func::ArrayDims => "array_dims",
+            Func::ArrayContains => "arraycontains",
+            Func::ArrayOverlap => "arrayoverlap",
+            Func::ArrayToString => "array_to_string",
+            Func::ArrayLength => "array_length",
+            Func::ArrayLower => "array_lower",
+            Func::ArrayUpper => "array_upper",
             f => SIGS.iter().find(|s| s.func == f).map_or("?", |s| s.name),
         }
     }
@@ -214,6 +233,14 @@ impl Func {
                 | Func::ArrayCat
                 | Func::ArrayOf
                 | Func::ArrayToString
+                | Func::ArrayAppend
+                | Func::ArrayPrepend
+                | Func::ArrayRemove
+                | Func::ArrayReplace
+                | Func::ArrayPosition
+                | Func::ArrayPositions
+                | Func::ArrayFill
+                | Func::StringToArray
                 | Func::FormatType
         )
     }
@@ -417,63 +444,11 @@ fn size_pretty(bytes: i64) -> String {
     format!("{} PB", (halves + halves.signum()) / 2)
 }
 
-/// The functions of arrays in text form, `None` for another function.
-fn array_call(f: Func, args: &[Value]) -> Result<Option<Value>> {
-    use Value::{Int4, Null, Text};
-    let element = |v: Option<&Option<String>>| match v {
-        Some(Some(s)) => Text(s.clone()),
-        _ => Null,
-    };
-    Ok(Some(match (f, args) {
-        (Func::InArray, [Text(x), Text(a)]) => {
-            let (items, _) = arrays::elements(a)?;
-            if items.iter().flatten().any(|i| i == x) {
-                Value::Bool(true)
-            } else if items.contains(&None) {
-                Null
-            } else {
-                Value::Bool(false)
-            }
-        }
-        (Func::ArrayItem, [Text(a), Int4(i)]) => {
-            let (items, first) = arrays::elements(a)?;
-            let i = usize::try_from(i64::from(*i) - first).ok();
-            element(i.and_then(|i| items.get(i)))
-        }
-        (Func::ArrayCat, [Null, a] | [a, Null]) => a.clone(),
-        (Func::ArrayCat, [Text(a), Text(b)]) => {
-            let mut items = arrays::parse(a)?;
-            items.extend(arrays::parse(b)?);
-            Text(arrays::format(items))
-        }
-        (Func::ArrayOf, items) => Text(arrays::format(items.iter().map(format_value))),
-        (Func::ArrayToString, [Null, ..] | [_, Null, ..]) => Null,
-        (Func::ArrayToString, [Text(a), Text(sep), rest @ ..]) => {
-            let null = match rest {
-                [Text(s)] => Some(s.clone()),
-                _ => None,
-            };
-            let items: Vec<String> = arrays::elements(a)?
-                .0
-                .into_iter()
-                .filter_map(|i| i.or_else(|| null.clone()))
-                .collect();
-            Text(items.join(sep))
-        }
-        (Func::ArrayLength, [Text(a), Int4(dimension)]) => match arrays::elements(a)?.0.len() {
-            0 => Null,
-            _ if *dimension != 1 => Null,
-            n => Int4(i32::try_from(n).unwrap_or(i32::MAX)),
-        },
-        _ => return Ok(None),
-    }))
-}
-
 /// Evaluates `f` (not one of those evaluated in `Expr::eval`).
 pub fn call(f: Func, args: &[Value]) -> Result<Value> {
     use Value::{Float8, Int2, Int4, Int8, Numeric as Num, Text};
     let text = |s: &str| Ok(Text(s.to_owned()));
-    if let Some(v) = array_call(f, args)? {
+    if let Some(v) = arrays::call(f, args)? {
         return Ok(v);
     }
     match (f, args) {

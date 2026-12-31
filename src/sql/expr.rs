@@ -154,19 +154,43 @@ pub enum Func {
     Decode,
     /// Volatile.
     GenRandomUuid,
-    /// `x = ANY (array)` of the text forms of `x` and an array (see
-    /// [`super::arrays`], as the next ones).
-    InArray,
+    /// `x op ANY (array)` and `x op ALL (array)`, `x` of the type of the
+    /// elements.
+    Any(BinOp),
+    All(BinOp),
     /// `array[i]`
     ArrayItem,
+    /// `array[lower:upper]`; a bound left out is false.
+    ArraySlice,
     /// `array || array`
     ArrayCat,
+    ArrayAppend,
+    /// array_prepend(element, array)
+    ArrayPrepend,
+    ArrayRemove,
+    ArrayReplace,
+    ArrayPosition,
+    ArrayPositions,
+    ArrayFill,
+    ArrayReverse,
+    ArraySort,
+    TrimArray,
+    Cardinality,
+    ArrayNdims,
+    ArrayDims,
+    /// `array @> array`
+    ArrayContains,
+    /// `array && array`
+    ArrayOverlap,
     /// `ARRAY[...]`
     ArrayOf,
     /// array_to_string(array, separator [, for NULL])
     ArrayToString,
-    /// array_length(array, 1) and array_upper(array, 1)
+    StringToArray,
+    /// array_length(array, 1)
     ArrayLength,
+    ArrayLower,
+    ArrayUpper,
     QuoteIdent,
     /// pg_size_pretty()
     SizePretty,
@@ -324,7 +348,7 @@ pub enum SubKind {
     Exists,
     /// `arg IN (SELECT x ...)`, `arg` and `x` of the same type.
     In(Box<Expr>),
-    /// `ARRAY(SELECT x ...)`: the values as an array in text form.
+    /// `ARRAY(SELECT x ...)`: the values as an array.
     Array,
 }
 
@@ -357,6 +381,22 @@ pub fn in_set(v: &Value, keys: &HashSet<Vec<u8>>, has_null: bool) -> Value {
         Value::Null
     } else {
         Value::Bool(false)
+    }
+}
+
+impl BinOp {
+    /// The result of the comparison `a op b` of values that are not NULL.
+    fn compares(self, a: &Value, b: &Value) -> Result<bool> {
+        let o =
+            compare(a, b).ok_or_else(|| SqlError::internal("comparison of mismatched types"))?;
+        Ok(match self {
+            BinOp::Eq => o == Ordering::Equal,
+            BinOp::NotEq => o != Ordering::Equal,
+            BinOp::Lt => o == Ordering::Less,
+            BinOp::LtEq => o != Ordering::Greater,
+            BinOp::Gt => o == Ordering::Greater,
+            _ => o != Ordering::Less,
+        })
     }
 }
 
@@ -393,6 +433,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
             (false, true) => Ordering::Less,
             (false, false) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
         },
+        (Value::Array(x), Value::Array(y)) => return super::arrays::compare_arrays(x, y),
         _ => return None,
     })
 }
@@ -636,7 +677,19 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
             }
         }
         (Value::Text(s), DataType::Text | DataType::Varchar(None)) => Value::Text(s),
+        (Value::Text(s), DataType::Array(e)) => {
+            let v = parse_value(DataType::Array(e.without_typmod()), &s)?;
+            cast(v, to, mode)?
+        }
         (Value::Text(s), ty) => parse_value(ty, &s)?,
+        (Value::Array(mut a), DataType::Array(e)) => {
+            let ty = e.ty();
+            for v in &mut a.items {
+                *v = cast(std::mem::replace(v, Value::Null), ty, mode)?;
+            }
+            a.vector = e.is_vector();
+            Value::Array(a)
+        }
         // bool's text cast spells the word out (booltext), unlike boolout.
         (Value::Bool(b), DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => {
             let s = if b { "true" } else { "false" };
@@ -831,16 +884,32 @@ impl Expr {
                 if a.is_null() || b.is_null() {
                     return Ok(None);
                 }
-                let o = compare(&a, &b)
-                    .ok_or_else(|| SqlError::internal("comparison of mismatched types"))?;
-                Some(match op {
-                    BinOp::Eq => o == Ordering::Equal,
-                    BinOp::NotEq => o != Ordering::Equal,
-                    BinOp::Lt => o == Ordering::Less,
-                    BinOp::LtEq => o != Ordering::Greater,
-                    BinOp::Gt => o == Ordering::Greater,
-                    _ => o != Ordering::Less,
-                })
+                Some(op.compares(&a, &b)?)
+            }
+            Expr::Func {
+                func: func @ (Func::Any(op) | Func::All(op)),
+                args,
+            } => {
+                let [x, array] = args.as_slice() else {
+                    return Err(SqlError::internal("arguments of ANY"));
+                };
+                let array = array.eval_ref(row)?;
+                let Value::Array(array) = &*array else {
+                    return Ok(None);
+                };
+                // What decides: one that holds for ANY, one that does not
+                // for ALL.
+                let decides = matches!(func, Func::Any(_));
+                let x = x.eval_ref(row)?;
+                let mut unknown = false;
+                for v in &array.items {
+                    if x.is_null() || v.is_null() {
+                        unknown = true;
+                    } else if op.compares(&x, v)? == decides {
+                        return Ok(Some(decides));
+                    }
+                }
+                (!unknown).then_some(!decides)
             }
             Expr::And(l, r) => match l.truth(row)? {
                 Some(false) => Some(false),
@@ -957,6 +1026,10 @@ impl Expr {
                 _ => return Err(SqlError::internal("negation of a non-number")),
             },
             Expr::Binary { op, .. } if op.is_comparison() => bool_value(self.truth(row)?),
+            Expr::Func {
+                func: Func::Any(_) | Func::All(_),
+                ..
+            } => bool_value(self.truth(row)?),
             Expr::Binary {
                 op: BinOp::Concat,
                 l,

@@ -19,6 +19,9 @@ pub mod code {
     pub const CARDINALITY_VIOLATION: &str = "21000";
     pub const STRING_DATA_RIGHT_TRUNCATION: &str = "22001";
     pub const NULL_VALUE_NOT_ALLOWED: &str = "22004";
+    pub const ARRAY_SUBSCRIPT_ERROR: &str = "2202E";
+    pub const ARRAY_ELEMENT_ERROR: &str = "2202E";
+    pub const INDETERMINATE_DATATYPE: &str = "42P18";
     pub const NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
     pub const DATETIME_FIELD_OVERFLOW: &str = "22008";
     pub const SUBSTRING_ERROR: &str = "22011";

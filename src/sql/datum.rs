@@ -5,7 +5,7 @@
 use super::error::{Result, SqlError, code};
 use crate::types::zone::{self, Zone};
 pub(super) use crate::types::zone::{civil_from_days, days_from_civil, days_in_month};
-use crate::types::{DataType, DateDays, Numeric, TimestampMicros, Value};
+use crate::types::{Array, DataType, DateDays, Numeric, TimestampMicros, Value};
 
 /// The text form of a value as PostgreSQL sends it; `None` for NULL.
 pub fn format_value(v: &Value) -> Option<String> {
@@ -23,6 +23,7 @@ pub fn format_value(v: &Value) -> Option<String> {
         Value::Numeric(n) => n.to_string(),
         Value::Uuid(u) => format_uuid(u),
         Value::Bytea(b) => format_bytea(b),
+        Value::Array(a) => super::arrays::format_array(a),
     })
 }
 
@@ -612,6 +613,29 @@ pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
                 Some((p, sc)) => n.apply_typmod(p, sc)?,
                 None => n,
             })
+        }
+        DataType::Array(elem) if elem.is_vector() => {
+            let items = s.split_ascii_whitespace();
+            let items = items.map(|i| parse_value(elem.ty(), i));
+            Value::Array(Box::new(Array {
+                lower: 0,
+                vector: true,
+                items: items.collect::<Result<_>>()?,
+            }))
+        }
+        DataType::Array(elem) => {
+            let (items, lower) = super::arrays::parse(s)?;
+            let ty = elem.ty();
+            let item = |i: Option<String>| match i {
+                None => Ok(Value::Null),
+                Some(s) => {
+                    let v = parse_value(ty, &s)?;
+                    super::expr::cast(v, ty, super::expr::CastMode::Assignment)
+                }
+            };
+            let mut a = Array::new(items.into_iter().map(item).collect::<Result<_>>()?);
+            a.lower = lower;
+            Value::Array(Box::new(a))
         }
     })
 }

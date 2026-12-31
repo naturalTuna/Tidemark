@@ -35,10 +35,12 @@
 use crate::access::tuple::Tid;
 use crate::storage::page::BlockNumber;
 use crate::storage::slotted::SlotId;
-use crate::types::{DataType, Numeric, TypeError, Value, unpadded};
+use crate::types::{Array, DataType, Elem, Numeric, TypeError, Value, unpadded};
 
 /// Marker for a non-null attribute.
 const NOT_NULL: u8 = 0x01;
+/// The end of an array's elements; below the markers of an element.
+const ARRAY_END: u8 = 0x00;
 /// Marker for NULL; larger than `NOT_NULL`, so NULLS LAST.
 const NULL: u8 = 0x02;
 /// Marker for NULL under NULLS FIRST.
@@ -169,6 +171,12 @@ pub fn encode_part(ty: DataType, order: KeyOrder, v: &Value, out: &mut Vec<u8>) 
             out.extend_from_slice(&[0, BYTEA_END]);
         }
         Value::Numeric(n) => numeric_key(n, out),
+        Value::Array(a) => {
+            let DataType::Array(elem) = ty else {
+                return Err(KeyError::Corrupt("array of another type"));
+            };
+            array_key(elem.ty(), a, out)?;
+        }
     }
     if order.desc {
         for b in &mut out[start..] {
@@ -240,11 +248,43 @@ pub fn decode_key(attrs: &[DataType], buf: &[u8]) -> Result<(Vec<Value>, usize)>
             }
             DataType::Bytea => bytea_from_key(rest)?,
             DataType::Numeric(_) => numeric_from_key(rest)?,
+            DataType::Array(elem) => array_from_key(*elem, rest)?,
         };
         values.push(v);
         pos += used;
     }
     Ok((values, pos))
+}
+
+/// Appends the key form of an array: its elements, each after a byte that
+/// says whether it is NULL, a byte below those, and the first subscript. So
+/// an array sorts below those it is the start of.
+fn array_key(ty: DataType, a: &Array, out: &mut Vec<u8>) -> Result<()> {
+    for v in &a.items {
+        encode_part(ty, KeyOrder::default(), v, out)?;
+    }
+    out.push(ARRAY_END);
+    let lower = if a.items.is_empty() { 0 } else { a.lower };
+    out.extend_from_slice(&((lower as u32) ^ SIGN32).to_be_bytes());
+    Ok(())
+}
+
+fn array_from_key(elem: Elem, b: &[u8]) -> Result<(Value, usize)> {
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while *b.get(pos).ok_or(KeyError::Truncated)? != ARRAY_END {
+        let (v, used) = decode_key(&[elem.ty()], &b[pos..])?;
+        items.extend(v);
+        pos += used;
+    }
+    let lower = b.get(pos + 1..pos + 5).ok_or(KeyError::Truncated)?;
+    let lower = u32::from_be_bytes([lower[0], lower[1], lower[2], lower[3]]) ^ SIGN32;
+    let mut a = Array::new(items);
+    a.vector = elem.is_vector();
+    if !a.items.is_empty() {
+        a.lower = lower as i32;
+    }
+    Ok((Value::Array(Box::new(a)), pos + 5))
 }
 
 fn bytea_from_key(b: &[u8]) -> Result<(Value, usize)> {
@@ -411,6 +451,9 @@ mod tests {
             (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
             (Value::Bytea(x), Value::Bytea(y)) => x.cmp(y),
             (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
+            (Value::Array(x), Value::Array(y)) => cmp_row(&x.items, &y.items)
+                .then(x.items.len().cmp(&y.items.len()))
+                .then(x.lower.cmp(&y.lower)),
             _ => panic!("mixed types"),
         }
     }
@@ -595,6 +638,15 @@ mod tests {
             ]
             .prop_map(Value::Numeric)
             .boxed(),
+            DataType::Array(e) => (prop::collection::vec(scalar(e.ty()), 0..4), -1i32..3)
+                .prop_map(|(items, lower)| {
+                    let mut a = Array::new(items);
+                    if !a.items.is_empty() {
+                        a.lower = lower;
+                    }
+                    Value::Array(Box::new(a))
+                })
+                .boxed(),
         };
         prop_oneof![9 => v, 1 => Just(Value::Null)].boxed()
     }
@@ -615,6 +667,10 @@ mod tests {
                 Just(DataType::Text),
                 Just(DataType::Char(None)),
                 Just(DataType::Numeric(None)),
+                Just(DataType::Array(Elem::INT2)),
+                Just(DataType::Array(Elem::TEXT)),
+                Just(DataType::Array(Elem::new(DataType::Bytea).unwrap())),
+                Just(DataType::Array(Elem::new(DataType::Float8).unwrap())),
             ],
             1..4,
         )
@@ -631,6 +687,11 @@ mod tests {
         match v {
             Value::Float8(x) if *x == 0.0 => Value::Float8(0.0),
             Value::Bpchar(s) => Value::Bpchar(unpadded(s).to_owned()),
+            Value::Array(a) => {
+                let mut a = a.clone();
+                a.items = a.items.iter().map(normalized).collect();
+                Value::Array(a)
+            }
             other => other.clone(),
         }
     }
@@ -639,6 +700,11 @@ mod tests {
         match (a, b) {
             (Value::Float8(x), Value::Float8(y)) => {
                 (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                x.lower == y.lower
+                    && x.items.len() == y.items.len()
+                    && x.items.iter().zip(&y.items).all(|(x, y)| same(x, y))
             }
             _ => a == b,
         }

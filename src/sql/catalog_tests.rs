@@ -1,5 +1,5 @@
 //! pg_catalog and information_schema, and what queries over them use:
-//! arrays in text form, functions in FROM, `x::regclass`. Each expected
+//! arrays, functions in FROM, `x::regclass`. Each expected
 //! value was printed by PostgreSQL 18's `psql -At` for the same statement.
 
 use super::error::code;
@@ -232,18 +232,7 @@ fn every_view_can_be_read() {
         for row in &r.rows {
             assert_eq!(row.len(), r.columns.len(), "{name}");
             for (v, c) in row.iter().zip(&r.columns) {
-                use crate::types::{DataType as T, Value as V};
-                let fits = matches!(
-                    (v, c.ty),
-                    (V::Null, _)
-                        | (V::Text(_), T::Text)
-                        | (V::Bool(_), T::Bool)
-                        | (V::Int2(_), T::Int2)
-                        | (V::Int4(_), T::Int4)
-                        | (V::Int8(_), T::Int8)
-                        | (V::Float8(_), T::Float8)
-                        | (V::TimestampTz(_), T::TimestampTz)
-                );
+                let fits = c.ty.validate(v).is_ok();
                 assert!(fits, "{name}.{}: {v:?} as {}", c.name, c.ty);
             }
         }

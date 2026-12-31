@@ -31,7 +31,7 @@ use super::plan::OutCol;
 use super::planner::bind_all_index_bounds;
 use crate::lock::LockMode;
 use crate::storage::backend::RelFileId;
-use crate::types::{DataType, Numeric, TimestampMicros, Value};
+use crate::types::{DataType, Elem, Numeric, TimestampMicros, Value};
 
 /// A parameter's declared type (from Parse), as far as it maps to ours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,31 +45,20 @@ pub enum ParamType {
     Known(DataType),
     /// Decoded from binary, cast to float8.
     Float4,
-    /// An array, by its elements' type OID: its value is the array in text
-    /// form, as an unknown-typed literal.
+    /// An array, by its elements' type OID.
     Array(u32),
 }
 
 impl ParamType {
     pub fn from_oid(oid: u32) -> Self {
         match oid {
-            16 => ParamType::Known(DataType::Bool),
-            17 => ParamType::Known(DataType::Bytea),
-            20 => ParamType::Known(DataType::Int8),
-            21 => ParamType::Known(DataType::Int2),
-            23 => ParamType::Known(DataType::Int4),
-            25 => ParamType::Known(DataType::Text),
             700 => ParamType::Float4,
-            701 => ParamType::Known(DataType::Float8),
-            1042 => ParamType::Known(DataType::Char(None)),
-            1043 => ParamType::Known(DataType::Varchar(None)),
-            1082 => ParamType::Known(DataType::Date),
-            1114 => ParamType::Known(DataType::Timestamp),
-            1184 => ParamType::Known(DataType::TimestampTz),
-            2950 => ParamType::Known(DataType::Uuid),
-            1700 => ParamType::Known(DataType::Numeric(None)),
-            _ => match ARRAYS.iter().find(|(a, _)| *a == oid) {
-                Some((_, element)) => ParamType::Array(*element),
+            1021 => ParamType::Array(700),
+            OID_ARRAY => ParamType::Array(OID),
+            _ => match DataType::from_oid(oid, -1) {
+                Some(DataType::Array(e)) if e.is_vector() => ParamType::Unknown,
+                Some(DataType::Array(e)) => ParamType::Array(e.ty().oid()),
+                Some(t) => ParamType::Known(t),
                 None => ParamType::Unknown,
             },
         }
@@ -83,7 +72,12 @@ impl ParamType {
     /// The type the value is cast to, if any.
     fn cast_to(self) -> Option<DataType> {
         match self {
-            ParamType::Unknown | ParamType::AsText | ParamType::Array(_) => None,
+            ParamType::Unknown | ParamType::AsText => None,
+            ParamType::Array(OID) => Some(DataType::Array(Elem::INT8)),
+            ParamType::Array(of) => {
+                let element = ParamType::from_oid(of).cast_to()?;
+                Elem::new(element).map(DataType::Array)
+            }
             ParamType::Known(DataType::Varchar(_)) => Some(DataType::Text),
             ParamType::Known(t) => Some(t),
             ParamType::Float4 => Some(DataType::Float8),
@@ -94,32 +88,6 @@ impl ParamType {
 /// The type oid, whose values are bigint here, and the type oid[].
 const OID: u32 = 26;
 pub const OID_ARRAY: u32 = 1028;
-
-/// The array types: OID, and that of the elements.
-const ARRAYS: [(u32, u32); 16] = [
-    (1000, 16),
-    (1001, 17),
-    (1005, 21),
-    (1007, 23),
-    (1009, 25),
-    (1014, 1042),
-    (1015, 1043),
-    (1016, 20),
-    (1021, 700),
-    (1022, 701),
-    (OID_ARRAY, OID),
-    (1115, 1114),
-    (1182, 1082),
-    (1185, 1184),
-    (1231, 1700),
-    (2951, 2950),
-];
-
-/// The OID of the type of arrays of `element` (text for one without).
-pub fn array_oid(element: DataType) -> u32 {
-    let found = ARRAYS.iter().find(|(_, e)| *e == element.oid());
-    found.map_or(DataType::Text.oid(), |(a, _)| *a)
-}
 
 /// What the uses of a parameter say about its type.
 #[derive(Clone, Copy)]
@@ -146,6 +114,14 @@ impl Use {
                 Use::As(if width(t) > width(to) { t } else { to })
             }
             Use::As(t) if is_text(t) && is_text(to) => Use::As(DataType::Text),
+            Use::As(DataType::Array(a)) => match to {
+                // The elements decide, as for `x = ANY ($1)`.
+                DataType::Array(b) => match Use::As(a.ty()).and(b.ty()) {
+                    Use::As(t) => Elem::new(t).map_or(Use::Mixed, |e| Use::As(DataType::Array(e))),
+                    _ => Use::Mixed,
+                },
+                _ => Use::Mixed,
+            },
             _ => Use::Mixed,
         }
     }
@@ -273,7 +249,7 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
             })?
         }
         ParamType::Array(element) => decode_array(element, b)?.ok_or_else(bad)?,
-        ParamType::Unknown => {
+        ParamType::Unknown | ParamType::Known(DataType::Array(_)) => {
             return Err(SqlError::unsupported(
                 "binary format for a parameter of unspecified type",
             ));
@@ -298,12 +274,12 @@ fn decode_array(element: u32, b: &[u8]) -> Result<Option<String>> {
         return Ok(b.is_empty().then(|| "{}".to_owned()));
     }
     if dimensions != 1 {
-        return Err(SqlError::unsupported("arrays of more than one dimension"));
+        return Err(SqlError::unsupported("an array of more than one dimension"));
     }
     if u32::try_from(oid) != Ok(element) {
         return Ok(None);
     }
-    let (Some(len), Some(_first)) = (int(&mut b), int(&mut b)) else {
+    let (Some(len), Some(first)) = (int(&mut b), int(&mut b)) else {
         return Ok(None);
     };
     let mut items = Vec::new();
@@ -328,7 +304,7 @@ fn decode_array(element: u32, b: &[u8]) -> Result<Option<String>> {
             None => return Ok(None),
         });
     }
-    Ok(b.is_empty().then(|| arrays::format(items)))
+    Ok(b.is_empty().then(|| arrays::format(items, first)))
 }
 
 /// `stmt` with `$n` replaced by `values[n - 1]` (`None`: NULL), each of
@@ -408,7 +384,7 @@ fn cast_param(values: &[Value], i: usize, to: DataType, mode: CastMode) -> Resul
         Some(Value::Text(s))
             if !matches!(
                 to,
-                DataType::Text | DataType::Varchar(_) | DataType::Char(_)
+                DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Array(_)
             ) =>
         {
             parse_value(to, s)

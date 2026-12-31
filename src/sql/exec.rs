@@ -16,8 +16,7 @@ use super::arrays;
 use super::datum::format_value;
 use super::error::{Result, SqlError};
 use super::expr::{
-    BinOp, CastMode, Expr, SubKind, SubPlan, SubResult, arith, cast, compare, compare_nulls_last,
-    in_set,
+    BinOp, Expr, SubKind, SubPlan, SubResult, arith, compare, compare_nulls_last, in_set,
 };
 use super::keys::KeySet;
 use super::lock_rows::LockRows;
@@ -242,6 +241,13 @@ fn group_key_value(v: &Value, out: &mut Vec<u8>) {
                 // The index key form: self-delimiting, scale-independent.
                 out.push(7);
                 crate::access::btree::key::numeric_key(n, out);
+            }
+            Value::Array(a) => {
+                out.push(14);
+                out.extend_from_slice(&(a.items.len() as u32).to_le_bytes());
+                let lower = if a.items.is_empty() { 0 } else { a.lower };
+                out.extend_from_slice(&lower.to_le_bytes());
+                a.items.iter().for_each(|v| group_key_value(v, out));
             }
         }
     }
@@ -779,36 +785,29 @@ fn function_rows(func: TableFunc, args: &[Expr], row: &[Value]) -> Result<Box<dy
                 int4: matches!(start, Value::Int4(_)),
             }))
         }
-        (TableFunc::Unnest(ty), [Value::Text(s)]) => {
-            let rows = super::arrays::elements(s)?
-                .0
-                .into_iter()
-                .map(|v| {
-                    let v = v.map_or(Value::Null, Value::Text);
-                    Ok(vec![Expr::Const(cast(v, ty, CastMode::Explicit)?)])
-                })
-                .collect::<Result<Vec<_>>>()?;
+        (TableFunc::Unnest, [Value::Array(a)]) => {
+            let rows: Vec<_> = (a.items.iter())
+                .map(|v| vec![Expr::Const(v.clone())])
+                .collect();
             Ok(Box::new(Values {
                 rows: rows.into_iter(),
             }))
         }
-        (TableFunc::Subscripts, [Value::Text(s), dimension]) => {
-            let (items, first) = super::arrays::elements(s)?;
-            if items.is_empty() || int(dimension)? != 1 {
+        (TableFunc::Subscripts, [Value::Array(a), dimension]) => {
+            if a.items.is_empty() || int(dimension)? != 1 {
                 return Ok(none());
             }
             Ok(Box::new(Series {
-                next: Some(first),
-                stop: first + items.len() as i64 - 1,
+                next: Some(i64::from(a.lower)),
+                stop: i64::from(a.upper()),
                 step: 1,
                 int4: true,
             }))
         }
-        (TableFunc::Expand, [Value::Text(s)]) => {
-            let rows = super::arrays::elements(s)?.0.into_iter().enumerate();
-            let rows: Vec<_> = rows
-                .map(|(i, v)| {
-                    let row = format!("({},{})", v.unwrap_or_default(), i + 1);
+        (TableFunc::Expand, [Value::Array(a)]) => {
+            let rows: Vec<_> = (a.items.iter().zip(1..))
+                .map(|(v, i)| {
+                    let row = format!("({},{i})", format_value(v).unwrap_or_default());
                     vec![Expr::Const(Value::Text(row))]
                 })
                 .collect();
@@ -1260,8 +1259,8 @@ impl Exact {
 
 #[derive(Debug, Clone)]
 pub(super) struct Piece {
-    /// `None`: a NULL element of an array.
-    text: Option<String>,
+    /// A text of string_agg, an element of array_agg.
+    value: Value,
     separator: String,
     keys: Row,
 }
@@ -1365,21 +1364,23 @@ fn join_strings(mut pieces: Vec<Piece>, func: AggFunc, order: &[SortKey], distin
     } else if distinct {
         // PostgreSQL finds duplicates by sorting, which shows here.
         pieces.sort_by(|a, b| {
-            (a.text.as_deref(), a.separator.as_str()).cmp(&(b.text.as_deref(), &b.separator))
+            compare_nulls_last(&a.value, &b.value).then_with(|| a.separator.cmp(&b.separator))
         });
     }
     if pieces.is_empty() {
         return Value::Null;
     }
     if func == AggFunc::ArrayAgg {
-        return Value::Text(arrays::format(pieces.into_iter().map(|p| p.text)));
+        return arrays::value(pieces.into_iter().map(|p| p.value).collect());
     }
     let mut out = String::new();
     for (i, p) in pieces.iter().enumerate() {
         if i > 0 {
             out.push_str(&p.separator);
         }
-        out.push_str(p.text.as_deref().unwrap_or_default());
+        if let Value::Text(s) = &p.value {
+            out.push_str(s);
+        }
     }
     Value::Text(out)
 }
@@ -1440,13 +1441,9 @@ pub(super) fn acc_row(
             }
         }
         if let Acc::Strings(pieces) = acc {
-            let text = match v.into_owned() {
-                Value::Text(t) => Some(t),
-                _ => None,
-            };
-            if text.is_some() || array {
+            if !v.is_null() || array {
                 pieces.push(Piece {
-                    text,
+                    value: v.into_owned(),
                     separator: match separator {
                         Value::Text(s) => s,
                         _ => String::new(),
@@ -1651,7 +1648,7 @@ impl Lead {
             Value::Bpchar(s) => bytes(crate::types::unpadded(s).as_bytes()),
             Value::Bytea(b) => bytes(b),
             Value::Uuid(u) => bytes(u),
-            Value::Numeric(_) => (0, false),
+            Value::Numeric(_) | Value::Array(_) => (0, false),
         };
         let bits = if key.desc { !bits } else { bits };
         (Self { class: 1, bits }, exact)
@@ -2454,9 +2451,9 @@ fn sub_result(kind: &SubKind, op: &mut dyn Operator) -> Result<SubResult> {
         SubKind::Array => {
             let mut items = Vec::new();
             while let Some(row) = op.next()? {
-                items.push(row.first().and_then(format_value));
+                items.extend(row.into_iter().next());
             }
-            SubResult::Value(Value::Text(super::arrays::format(items)))
+            SubResult::Value(arrays::value(items))
         }
         SubKind::In(_) => {
             let mut keys = HashSet::new();

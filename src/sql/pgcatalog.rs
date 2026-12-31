@@ -4,8 +4,7 @@
 //! them with the statement's snapshot, so uncommitted DDL of the own
 //! transaction shows, as in PostgreSQL.
 //!
-//! Object identifiers are bigint and names, "char" and arrays are text (see
-//! [`super::arrays`]). Catalogs of things Tidemark does not have (policies,
+//! Object identifiers are bigint and names and "char" are text. Catalogs of things Tidemark does not have (policies,
 //! triggers, publications, ...) are there without rows.
 
 use std::collections::HashMap;
@@ -25,7 +24,7 @@ use crate::catalog::{
 use crate::storage::backend::RelFileId;
 use crate::storage::page::PAGE_SIZE;
 use crate::txn::Transaction;
-use crate::types::{DataType, Value};
+use crate::types::{Array, DataType, Elem, Value};
 use crate::wal::recovery::FIRST_OID;
 
 const PG_CATALOG: u32 = 11;
@@ -282,7 +281,8 @@ pub fn quote_ident(name: &str) -> String {
 
 /// Column names and types from their short form: `name:t`, with `o` for an
 /// oid, `t` text, `b` boolean, `2`, `4` and `8` the integers, `f` float8 and
-/// `z` timestamptz.
+/// `z` timestamptz; `a` for text[], `k` smallint[], `n` an array of oids, and
+/// `v` and `w` for int2vector and oidvector.
 pub(super) fn columns(spec: &'static str) -> Vec<(&'static str, DataType)> {
     spec.split_whitespace()
         .map(|c| {
@@ -294,6 +294,11 @@ pub(super) fn columns(spec: &'static str) -> Vec<(&'static str, DataType)> {
                 "4" => DataType::Int4,
                 "f" => DataType::Float8,
                 "z" => DataType::TimestampTz,
+                "a" => DataType::Array(Elem::TEXT),
+                "k" => DataType::Array(Elem::INT2),
+                "n" => DataType::Array(Elem::INT8),
+                "v" => DataType::Array(Elem::INT2_VECTOR),
+                "w" => DataType::Array(Elem::OID_VECTOR),
                 _ => DataType::Text,
             };
             (name, ty)
@@ -431,27 +436,47 @@ fn type_row(ty: DataType) -> Option<&'static TypeRow> {
 }
 
 /// The internal name of a type (`int4`).
-pub(super) fn type_name(ty: DataType) -> &'static str {
-    type_row(ty).map_or("?", |t| t.1)
+pub(super) fn type_name(ty: DataType) -> String {
+    match ty {
+        DataType::Array(e) if e.is_vector() => ty.to_string(),
+        DataType::Array(e) => format!("_{}", type_name(e.ty())),
+        _ => type_row(ty).map_or("?", |t| t.1).to_owned(),
+    }
 }
+
+/// The array types.
+fn array_types() -> impl Iterator<Item = (Elem, &'static TypeRow)> {
+    TYPES.iter().filter_map(|t| Some((Elem::new(t.0)?, t)))
+}
+
+const VECTORS: [Elem; 2] = [Elem::INT2_VECTOR, Elem::OID_VECTOR];
 
 /// The type with an internal name.
 pub fn type_named(name: &str) -> Option<DataType> {
-    TYPES.iter().find(|t| t.1 == name).map(|t| t.0)
-}
-
-/// atttypmod of a type.
-fn typmod(ty: DataType) -> i32 {
-    let length = |n: Option<u32>| n.map_or(-1, |n| i32::try_from(n).unwrap_or(i32::MAX - 4) + 4);
-    match ty {
-        DataType::Varchar(n) | DataType::Char(n) => length(n),
-        DataType::Numeric(Some((p, s))) => ((p << 16) | (s & 0x7ff)) + 4,
-        _ => -1,
+    if let Some(e) = VECTORS
+        .iter()
+        .find(|e| DataType::Array(**e).to_string() == name)
+    {
+        return Some(DataType::Array(*e));
     }
+    if let Some(of) = name.strip_prefix('_') {
+        let (e, _) = array_types().find(|(_, t)| t.1 == of)?;
+        return Some(DataType::Array(e));
+    }
+    TYPES.iter().find(|t| t.1 == name).map(|t| t.0)
 }
 
 /// format_type(): the SQL name of the type with an oid and a type modifier.
 pub fn format_type(oid: i64, typmod: Option<i32>) -> String {
+    let array = u32::try_from(oid)
+        .ok()
+        .and_then(|o| DataType::from_oid(o, -1));
+    if let Some(ty @ DataType::Array(e)) = array {
+        return match e.is_vector() {
+            true => ty.to_string(),
+            false => format_type(i64::from(e.ty().oid()), typmod) + "[]",
+        };
+    }
     let Some(&(ty, ..)) = TYPES.iter().find(|t| i64::from(t.0.oid()) == oid) else {
         return if oid == 0 { "-" } else { "???" }.to_owned();
     };
@@ -768,14 +793,14 @@ impl Objects {
             if letters.starts_with("ra") {
                 letters.replace_range(..2, "ar");
             }
-            Some(format!("{who}={letters}/{owner}"))
+            Value::Text(format!("{who}={letters}/{owner}"))
         };
         let mut items = vec![item(owner, all)];
         items.extend(grants.iter().map(|g| match g.grantee {
             PUBLIC_OID => item("", g.privileges),
             r => item(self.role(r).unwrap_or("?"), g.privileges),
         }));
-        Value::Text(arrays::format(items))
+        arrays::value(items)
     }
 }
 
@@ -837,18 +862,18 @@ pub fn view(name: &str, o: &Objects, cat: &Catalog) -> Result<Option<ViewRows>> 
         "pg_shdescription" => none("objoid:o classoid:o description:t"),
         "pg_extension" => none(
             "oid:o extname:t extowner:o extnamespace:o extrelocatable:b extversion:t \
-             extconfig:t extcondition:t",
+             extconfig:n extcondition:a",
         ),
         // The built-in functions are not listed.
         "pg_proc" => none(
             "oid:o proname:t pronamespace:o proowner:o prolang:o procost:f prorows:f \
              provariadic:o prokind:t prosecdef:b proleakproof:b proisstrict:b proretset:b \
              provolatile:t proparallel:t pronargs:2 pronargdefaults:2 prorettype:o \
-             proargtypes:t proargnames:t prosrc:t proacl:t",
+             proargtypes:w proargnames:a prosrc:t proacl:a",
         ),
         "pg_inherits" => none("inhrelid:o inhparent:o inhseqno:4 inhdetachpending:b"),
         "pg_policy" => none(
-            "oid:o polname:t polrelid:o polcmd:t polpermissive:b polroles:t polqual:t \
+            "oid:o polname:t polrelid:o polcmd:t polpermissive:b polroles:n polqual:t \
              polwithcheck:t",
         ),
         "pg_publication" => none(
@@ -862,7 +887,7 @@ pub fn view(name: &str, o: &Objects, cat: &Catalog) -> Result<Option<ViewRows>> 
              ev_action:t",
         ),
         "pg_statistic_ext" => none(
-            "oid:o stxrelid:o stxname:t stxnamespace:o stxowner:o stxkeys:t stxstattarget:2 \
+            "oid:o stxrelid:o stxname:t stxnamespace:o stxowner:o stxkeys:v stxstattarget:2 \
              stxkind:t stxexprs:t",
         ),
         "pg_trigger" => none(
@@ -887,7 +912,7 @@ fn pg_am() -> ViewRows {
 
 fn pg_tablespace() -> ViewRows {
     ViewRows {
-        columns: columns("oid:o spcname:t spcowner:o spcacl:t spcoptions:t"),
+        columns: columns("oid:o spcname:t spcowner:o spcacl:a spcoptions:a"),
         rows: vec![vec![
             oid(DEFAULT_TABLESPACE),
             text("pg_default"),
@@ -902,7 +927,7 @@ fn pg_tablespace() -> ViewRows {
 /// tables in `pg_catalog`).
 fn pg_namespace() -> ViewRows {
     ViewRows {
-        columns: columns("oid:o nspname:t nspowner:o nspacl:t"),
+        columns: columns("oid:o nspname:t nspowner:o nspacl:a"),
         rows: [
             (PG_CATALOG, "pg_catalog"),
             (PUBLIC, "public"),
@@ -928,8 +953,12 @@ pub fn namespace_names() -> HashMap<i64, Value> {
 
 /// Names of the types by oid (regtype).
 pub fn type_names() -> HashMap<i64, Value> {
-    let types = TYPES.iter().map(|t| i64::from(t.0.oid()));
-    types
+    let arrays = array_types().map(|(e, _)| e).chain(VECTORS);
+    TYPES
+        .iter()
+        .map(|t| t.0.oid())
+        .chain(arrays.map(Elem::array_oid))
+        .map(i64::from)
         .chain([0])
         .map(|o| (o, Value::Text(format_type(o, None))))
         .collect()
@@ -970,7 +999,7 @@ fn pg_database(o: &Objects) -> ViewRows {
         columns: columns(
             "oid:o datname:t datdba:o encoding:4 datlocprovider:t datistemplate:b \
              datallowconn:b dathasloginevt:b datconnlimit:4 dattablespace:o datcollate:t \
-             datctype:t datlocale:t daticurules:t datcollversion:t datacl:t",
+             datctype:t datlocale:t daticurules:t datcollversion:t datacl:a",
         ),
         rows: vec![vec![
             oid(DATABASE),
@@ -1016,7 +1045,7 @@ fn pg_roles(o: &Objects) -> ViewRows {
         columns: columns(
             "rolname:t rolsuper:b rolinherit:b rolcreaterole:b rolcreatedb:b rolcanlogin:b \
              rolreplication:b rolconnlimit:4 rolpassword:t rolvaliduntil:z rolbypassrls:b \
-             rolconfig:t oid:o",
+             rolconfig:a oid:o",
         ),
         rows: rows.collect(),
     }
@@ -1045,7 +1074,7 @@ fn pg_user(o: &Objects) -> ViewRows {
     ViewRows {
         columns: columns(
             "usename:t usesysid:o usecreatedb:b usesuper:b userepl:b usebypassrls:b passwd:t \
-             valuntil:z useconfig:t",
+             valuntil:z useconfig:a",
         ),
         rows: rows.collect(),
     }
@@ -1078,48 +1107,58 @@ fn pg_type() -> ViewRows {
         NULL,
         NULL,
     ];
-    let rows = TYPES.iter().map(
-        |&(ty, name, len, by_value, category, preferred, align, storage)| {
-            vec![
-                oid(ty.oid()),
-                text(name),
-                oid(PG_CATALOG),
-                oid(BOOTSTRAP_USER_OID),
-                Value::Int2(len),
-                Value::Bool(by_value),
-                text("b"),
-                text(category),
-                Value::Bool(preferred),
-                YES,
-                text(","),
-                oid(0),
-                oid(0),
-                oid(0),
-                text(align),
-                text(storage),
-                NO,
-                oid(0),
-                Value::Int4(-1),
-                Value::Int4(0),
-                oid(collation(ty)),
-                NULL,
-                NULL,
-            ]
-        },
-    );
+    let row = |ty: DataType, of: u32, array: u32, t: &TypeRow| {
+        let (_, _, len, by_value, category, preferred, align, storage) = *t;
+        vec![
+            oid(ty.oid()),
+            text(&type_name(ty)),
+            oid(PG_CATALOG),
+            oid(BOOTSTRAP_USER_OID),
+            Value::Int2(len),
+            Value::Bool(by_value),
+            text("b"),
+            text(category),
+            Value::Bool(preferred),
+            YES,
+            text(","),
+            oid(0),
+            oid(of),
+            oid(array),
+            text(align),
+            text(storage),
+            NO,
+            oid(0),
+            Value::Int4(-1),
+            Value::Int4(0),
+            oid(collation(ty)),
+            NULL,
+            NULL,
+        ]
+    };
+    let array = |e: Elem, align| {
+        let t = (e.ty(), "", -1, false, "A", false, align, "x");
+        row(DataType::Array(e), e.ty().oid(), 0, &t)
+    };
+    let mut rows = vec![name];
+    for (e, t) in array_types() {
+        rows.push(row(t.0, 0, e.array_oid(), t));
+        rows.push(array(e, if t.6 == "d" { "d" } else { "i" }));
+    }
+    rows.extend(VECTORS.map(|e| array(e, "i")));
     ViewRows {
         columns: columns(
             "oid:o typname:t typnamespace:o typowner:o typlen:2 typbyval:b typtype:t \
              typcategory:t typispreferred:b typisdefined:b typdelim:t typrelid:o typelem:o \
              typarray:o typalign:t typstorage:t typnotnull:b typbasetype:o typtypmod:4 \
-             typndims:4 typcollation:o typdefault:t typacl:t",
+             typndims:4 typcollation:o typdefault:t typacl:a",
         ),
-        rows: rows.chain([name]).collect(),
+        rows,
     }
 }
 
 fn collation(ty: DataType) -> u32 {
     match ty {
+        DataType::Array(e) => collation(e.ty()),
         DataType::Text | DataType::Varchar(_) | DataType::Char(_) => DEFAULT_COLLATION,
         _ => 0,
     }
@@ -1187,7 +1226,7 @@ fn pg_class(o: &Objects, cat: &Catalog) -> ViewRows {
              reltoastrelid:o relhasindex:b relisshared:b relpersistence:t relkind:t relnatts:2 \
              relchecks:2 relhasrules:b relhastriggers:b relhassubclass:b relrowsecurity:b \
              relforcerowsecurity:b relispopulated:b relreplident:t relispartition:b relrewrite:o \
-             relacl:t reloptions:t relpartbound:t",
+             relacl:a reloptions:a relpartbound:t",
         ),
         rows: rows.collect(),
     }
@@ -1205,14 +1244,18 @@ struct Attribute<'a> {
 fn attribute_row(relation: u32, n: usize, a: &Attribute<'_>) -> Vec<Value> {
     let (len, by_value, align, storage) =
         type_row(a.ty).map_or((-1, false, "i", "x"), |t| (t.2, t.3, t.6, t.7));
+    let align = match a.ty {
+        DataType::Array(e) if type_row(e.ty()).is_some_and(|t| t.6 == "d") => "d",
+        _ => align,
+    };
     vec![
         oid(relation),
         text(a.name),
         oid(a.ty.oid()),
         Value::Int2(len),
         small(n),
-        Value::Int4(typmod(a.ty)),
-        Value::Int2(0),
+        Value::Int4(a.ty.wire_typmod()),
+        Value::Int2(i16::from(matches!(a.ty, DataType::Array(_)))),
         Value::Bool(by_value),
         text(align),
         text(storage),
@@ -1279,7 +1322,7 @@ fn pg_attribute(o: &Objects) -> ViewRows {
             "attrelid:o attname:t atttypid:o attlen:2 attnum:2 atttypmod:4 attndims:2 \
              attbyval:b attalign:t attstorage:t attcompression:t attnotnull:b atthasdef:b \
              atthasmissing:b attidentity:t attgenerated:t attisdropped:b attislocal:b \
-             attinhcount:2 attcollation:o attstattarget:2 attacl:t attoptions:t attfdwoptions:t",
+             attinhcount:2 attcollation:o attstattarget:2 attacl:a attoptions:a attfdwoptions:a",
         ),
         rows,
     }
@@ -1308,18 +1351,24 @@ fn pg_attrdef(o: &Objects) -> ViewRows {
 }
 
 fn pg_index(o: &Objects) -> ViewRows {
-    let join = |v: Vec<String>| Value::Text(v.join(" "));
+    let vector = |items: Vec<Value>| {
+        Value::Array(Box::new(Array {
+            lower: 0,
+            vector: true,
+            items,
+        }))
+    };
     let rows = o.indexes().map(|(t, i)| {
         let of = |f: &dyn Fn(DataType) -> u32| {
             let tys = (i.columns.iter()).filter_map(|&c| {
                 let c = t.info.columns.get(usize::from(c).wrapping_sub(1))?;
-                Some(f(c.ty).to_string())
+                Some(oid(f(c.ty)))
             });
-            join(tys.collect())
+            vector(tys.collect())
         };
         // Bit 0: descending; bit 1: NULLs first.
         let options = (i.order.iter())
-            .map(|k| (u8::from(k.desc) | u8::from(k.nulls_first) << 1).to_string())
+            .map(|k| Value::Int2(i16::from(k.desc) | i16::from(k.nulls_first) << 1))
             .collect();
         vec![
             oid(i.oid),
@@ -1337,10 +1386,10 @@ fn pg_index(o: &Objects) -> ViewRows {
             YES,
             YES,
             NO,
-            join(i.columns.iter().map(u16::to_string).collect()),
+            vector(i.columns.iter().map(|c| small(usize::from(*c))).collect()),
             of(&collation),
             of(&|_| 0),
-            join(options),
+            vector(options),
             NULL,
             opt_text(i.predicate.as_ref().map(|p| p.text.as_str())),
         ]
@@ -1350,7 +1399,7 @@ fn pg_index(o: &Objects) -> ViewRows {
             "indexrelid:o indrelid:o indnatts:2 indnkeyatts:2 indisunique:b \
              indnullsnotdistinct:b indisprimary:b indisexclusion:b indimmediate:b \
              indisclustered:b indisvalid:b indcheckxmin:b indisready:b indislive:b \
-             indisreplident:b indkey:t indcollation:t indclass:t indoption:t indexprs:t indpred:t",
+             indisreplident:b indkey:v indcollation:w indclass:w indoption:v indexprs:t indpred:t",
         ),
         rows: rows.collect(),
     }
@@ -1363,7 +1412,7 @@ fn pg_constraint(o: &Objects) -> ViewRows {
         if c.is_empty() {
             return NULL;
         }
-        Value::Text(arrays::format(c.iter().map(|c| Some(c.to_string()))))
+        arrays::value(c.iter().map(|c| small(usize::from(*c))).collect())
     };
     let letter = |a: Option<FkAction>| {
         text(match a {
@@ -1409,7 +1458,7 @@ fn pg_constraint(o: &Objects) -> ViewRows {
             "oid:o conname:t connamespace:o contype:t condeferrable:b condeferred:b \
              conenforced:b convalidated:b conrelid:o contypid:o conindid:o conparentid:o \
              confrelid:o confupdtype:t confdeltype:t confmatchtype:t conislocal:b \
-             coninhcount:2 connoinherit:b conperiod:b conkey:t confkey:t conbin:t",
+             coninhcount:2 connoinherit:b conperiod:b conkey:k confkey:k conbin:t",
         ),
         rows: rows.collect(),
     }

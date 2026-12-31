@@ -118,6 +118,7 @@ impl Prepared {
 /// Rows of a portal not sent yet (Execute with a row limit).
 struct Pending {
     rows: VecDeque<Vec<Value>>,
+    types: Vec<DataType>,
     tag: String,
 }
 
@@ -896,8 +897,9 @@ impl Conn {
         {
             self.send(B::RowDescription(row_description(&r.columns, f)))?;
         }
+        let types: Vec<DataType> = r.columns.iter().map(|c| c.ty).collect();
         for row in &r.rows {
-            self.send(B::DataRow(data_row(row, formats)?))?;
+            self.send(B::DataRow(data_row(row, &types, formats)?))?;
         }
         if let Some(c) = &r.copy_out {
             self.copy_out(c)?;
@@ -1181,6 +1183,7 @@ impl Conn {
             }
             p.pending = Some(Pending {
                 rows: r.rows.into(),
+                types: r.columns.iter().map(|c| c.ty).collect(),
                 tag: r.tag,
             });
         }
@@ -1191,6 +1194,7 @@ impl Conn {
         let n = limit.unwrap_or(pending.rows.len()).min(pending.rows.len());
         let batch: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
         let done = pending.rows.is_empty();
+        let types = pending.types.clone();
         let tag = if pending.tag.starts_with("SELECT") {
             format!("SELECT {n}")
         } else {
@@ -1198,7 +1202,7 @@ impl Conn {
         };
         let _zone = session.enter_zone();
         for row in &batch {
-            let dr = data_row(row, &formats).map_err(io_to_sql)?;
+            let dr = data_row(row, &types, &formats).map_err(io_to_sql)?;
             self.send(B::DataRow(dr)).map_err(io_to_sql)?;
         }
         if done {
@@ -1342,20 +1346,13 @@ fn row_description(cols: &[OutCol], formats: &[i16]) -> RowDescription {
                     Some(n) => i16::try_from(n).unwrap_or(-1),
                     None => -1,
                 };
-                let typmod = match c.ty {
-                    DataType::Varchar(Some(n)) | DataType::Char(Some(n)) => {
-                        i32::try_from(n).map_or(-1, |n| n + 4)
-                    }
-                    DataType::Numeric(Some((p, s))) => crate::types::numeric::typmod_encode(p, s),
-                    _ => -1,
-                };
                 FieldDescription::new(
                     c.name.clone(),
                     0,
                     0,
                     c.ty.oid(),
                     size,
-                    typmod,
+                    c.ty.wire_typmod(),
                     format_of(formats, i),
                 )
             })
@@ -1363,14 +1360,15 @@ fn row_description(cols: &[OutCol], formats: &[i16]) -> RowDescription {
     )
 }
 
-fn data_row(row: &[Value], formats: &[i16]) -> Result<DataRow> {
+fn data_row(row: &[Value], types: &[DataType], formats: &[i16]) -> Result<DataRow> {
     let mut data = BytesMut::with_capacity(row.len() * 16);
     for (i, v) in row.iter().enumerate() {
         // The length goes in front, once the value is there.
         let start = data.len();
         data.put_i32(-1);
         let null = if format_of(formats, i) == 1 {
-            let bytes = binary(v);
+            let ty = types.get(i).copied().unwrap_or(DataType::Text);
+            let bytes = binary(ty, v);
             data.extend_from_slice(bytes.as_deref().unwrap_or_default());
             bytes.is_none()
         } else {
@@ -1417,8 +1415,8 @@ fn put_int(x: i64, out: &mut BytesMut) {
     out.extend_from_slice(&digits[at..]);
 }
 
-/// PostgreSQL's binary send format of a value.
-fn binary(v: &Value) -> Option<Vec<u8>> {
+/// PostgreSQL's binary send format of a value of type `ty`.
+fn binary(ty: DataType, v: &Value) -> Option<Vec<u8>> {
     Some(match v {
         Value::Null => return None,
         Value::Int2(x) => x.to_be_bytes().to_vec(),
@@ -1430,6 +1428,40 @@ fn binary(v: &Value) -> Option<Vec<u8>> {
         Value::Numeric(n) => n.to_binary(),
         Value::Uuid(u) => u.to_vec(),
         Value::Bytea(b) => b.clone(),
+        Value::Array(a) => {
+            let DataType::Array(elem) = ty else {
+                return None;
+            };
+            let int = |out: &mut Vec<u8>, n: usize| {
+                out.extend(i32::try_from(n).unwrap_or(i32::MAX).to_be_bytes());
+            };
+            // An oidvector's elements are oids, which are bigint here.
+            let oids = elem.is_vector() && elem.ty() == DataType::Int8;
+            let nulls = a.items.iter().any(Value::is_null);
+            let mut out = Vec::new();
+            int(&mut out, usize::from(!a.items.is_empty()));
+            int(&mut out, usize::from(nulls));
+            let oid = if oids { 26 } else { elem.ty().oid() };
+            out.extend(oid.to_be_bytes());
+            if !a.items.is_empty() {
+                int(&mut out, a.items.len());
+                out.extend(a.lower.to_be_bytes());
+            }
+            for v in &a.items {
+                match (v, binary(elem.ty(), v)) {
+                    (Value::Int8(x), _) if oids => {
+                        int(&mut out, 4);
+                        out.extend((*x as u32).to_be_bytes());
+                    }
+                    (_, Some(b)) => {
+                        int(&mut out, b.len());
+                        out.extend(b);
+                    }
+                    (_, None) => out.extend((-1i32).to_be_bytes()),
+                }
+            }
+            out
+        }
     })
 }
 
@@ -1443,6 +1475,7 @@ mod tests {
     /// A value sent in binary reads back as a binary parameter.
     #[test]
     fn binary_results_read_back_as_parameters() {
+        let array = |t| DataType::Array(crate::types::Elem::new(t).unwrap());
         for (ty, text, bytes) in [
             (DataType::Int2, "-2", Some(vec![0xFF, 0xFE])),
             (DataType::Date, "2000-01-02", Some(vec![0, 0, 0, 1])),
@@ -1458,10 +1491,26 @@ mod tests {
             (DataType::Bytea, "\\x00ff10", Some(vec![0, 0xFF, 0x10])),
             (DataType::Bytea, "\\x", Some(vec![])),
             (DataType::Numeric(None), "-1234.5678", None),
+            (
+                array(DataType::Int4),
+                "[0:1]={1,NULL}",
+                Some(vec![
+                    0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0,
+                    0, 1, 255, 255, 255, 255,
+                ]),
+            ),
+            (
+                array(DataType::Text),
+                "{}",
+                Some(vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 25]),
+            ),
+            (array(DataType::Text), "{a,\"b c\",NULL}", None),
+            (array(DataType::Numeric(None)), "{1.50,-2}", None),
+            (array(DataType::Bool), "{t,f}", None),
         ] {
             let v = parse_value(ty, text).unwrap();
             assert_eq!(format_value(&v).as_deref(), Some(text));
-            let b = binary(&v).unwrap();
+            let b = binary(ty, &v).unwrap();
             if let Some(bytes) = bytes {
                 assert_eq!(b, bytes, "{text}");
             }
@@ -1487,7 +1536,7 @@ mod tests {
             Value::Float8(1.5),
         ] {
             let text = format_value(&v).unwrap();
-            let row = data_row(&[Value::Null, v, Value::Text(String::new())], &[]).unwrap();
+            let row = data_row(&[Value::Null, v, Value::Text(String::new())], &[], &[]).unwrap();
             let mut expected = vec![0xff; 4];
             expected.extend((text.len() as i32).to_be_bytes());
             expected.extend(text.as_bytes());
